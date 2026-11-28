@@ -364,8 +364,8 @@ esp_err_t loggerStorePopulateRing(loggerMeterRing_t ring, const char* relativePa
 //-- separated csv file (the console's ring2csv command): the file lands at
 //-- the volume root as "YYMMDDhhmm-<hours|days|months>.csv" (the export
 //-- moment's wall-clock stamp plus the ring selector), carries the header
-//-- "YYMMDDHH;1-0:1.8.1*255;1-0:1.8.2*255;1-0:2.8.1*255;1-0:2.8.2*255;
-//-- 0-1:24.1.0*255;ti;te;tg;nc" and one line per retained record, newest
+//-- "YYMMDDHH;1-0:1.8.1;1-0:1.8.2;1-0:2.8.1;1-0:2.8.2;0-1:24.1.0;
+//-- ti;te;tg;nc" and one line per retained record, newest
 //-- period first, with the key as eight digits, the five counters at three
 //-- decimals, the three tariff amounts and the network costs at two.
 //-- The result re-imports through loggerStorePopulateRing() unchanged

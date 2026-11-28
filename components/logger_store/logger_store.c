@@ -2971,7 +2971,7 @@ esp_err_t loggerStorePopulateRing(loggerMeterRing_t ring, const char* relativePa
 //-- direction of the energy they value (ti, te and tg), and the network
 //-- and transport amount under the rubric nc.
 #define STORE_EXPORT_HEADER                                                                        \
-  "YYMMDDHH;1-0:1.8.1*255;1-0:1.8.2*255;1-0:2.8.1*255;1-0:2.8.2*255;0-1:24.1.0*255;ti;te;tg;"      \
+  "YYMMDDHH;1-0:1.8.1;1-0:1.8.2;1-0:2.8.1;1-0:2.8.2;0-1:24.1.0;ti;te;tg;"                          \
   "nc\r\n"
 
 //-- Default csv name of a ring2csv export: the wall-clock stamp YYMMDDhhmm

@@ -1,6 +1,6 @@
 # lastDSMRlogger
 <!--
-fileVersion: [64] - 27-11-2026 - 20:47
+fileVersion: [65] - 28-11-2026 - 17:32
 -->
 ESP-IDF application for the ESP32-S3 on the TFT LCD Display EC11 Piggyback
 Board v3. It reads P1 telegrams from a smart meter through parserDSMR and
@@ -959,7 +959,7 @@ root; it first asks for the file name — an empty answer keeps the default
 ring selector, so exports never overwrite each other), a plain name gets a
 `.csv` suffix, and a name that tries
 to leave the volume root is refused. The header
-`YYMMDDHH;1-0:1.8.1*255;1-0:1.8.2*255;1-0:2.8.1*255;1-0:2.8.2*255;0-1:24.1.0*255;ti;te;tg;nc`
+`YYMMDDHH;1-0:1.8.1;1-0:1.8.2;1-0:2.8.1;1-0:2.8.2;0-1:24.1.0;ti;te;tg;nc`
 is followed by one line per retained record, newest period first, the key as
 eight `YYMMDDHH` digits, the five counters at three decimals and the three
 tariff amounts and the network costs at two. Every field the ring file holds
