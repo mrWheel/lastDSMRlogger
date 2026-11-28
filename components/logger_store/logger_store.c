@@ -1440,6 +1440,98 @@ esp_err_t loggerStoreEditorSnapshot(loggerMeterRing_t ring, loggerStoreEditorMet
   return outcome;
 }
 
+//-- Marks the descent pairs of the runs that cannot be spread at the stored
+//-- three-decimal precision: a run of equal readings whose two correct
+//-- bounding readings sit closer than one stored 0.001 step per gap has no
+//-- valid spread at all (no strictly descending three-decimal sequence fits
+//-- between them), so its equal readings are the meter not measurably
+//-- advancing and stay valid. This mirrors ringEditAnalyzeRuns in the SPA
+//-- exactly (same first-row, blocking and thin rules, all computed on the
+//-- millivalue grid); runs the editor can spread or report stay invalid
+//-- until they are.
+static void editorThinRunZones(const MeterRingEntry* entries, const MeterRing* active,
+                               uint64_t openKey, const loggerMeterRecord* draft, uint32_t count,
+                               uint32_t channel, bool* allowed)
+{
+  long values[EDITOR_MAX_ENTRIES + 2u];
+
+  for (uint32_t index = 0u; index < count; index++)
+  {
+    values[index] = lroundf(*editorChannelFieldConst(&draft[index], channel) * 1000.0f);
+  }
+
+  memset(allowed, 0, sizeof allowed[0] * (size_t)count);
+
+  uint32_t start = 0u;
+
+  while (start + 1u < count)
+  {
+    if (values[start + 1u] != values[start])
+    {
+      start++;
+      continue;
+    }
+
+    uint32_t end = start;
+
+    while ((end + 1u < count) && (values[end + 1u] == values[start]))
+    {
+      end++;
+    }
+
+    uint32_t first =
+        (start == 0u) ? 2u : ((values[start] >= values[start - 1u]) ? start : start + 1u);
+    bool skip = false;
+    bool thin = false;
+
+    if ((end + 1u <= count - 1u) && (values[end + 1u] >= values[start]) && (first > start))
+    {
+      if (start == 0u)
+      {
+        //-- No newer correct reading to spread from: reported, not tolerated.
+        skip = true;
+      }
+      else
+      {
+        first = start;
+      }
+    }
+
+    if (!skip && (first <= end) && (end + 1u <= count - 1u))
+    {
+      bool blocked = false;
+
+      for (uint32_t row = first - 1u; row <= end - 1u; row++)
+      {
+        const uint64_t key = entries[row].keys.usedKey % active->centuryModulus;
+
+        if ((row == 0u) || (key == openKey) || (row > count - 2u))
+        {
+          blocked = true;
+          break;
+        }
+      }
+
+      if (!blocked)
+      {
+        const long steps = (long)(end - first + 1u);
+
+        thin = ((values[first - 1u] - values[end + 1u]) < (steps + 1L));
+      }
+    }
+
+    if (thin)
+    {
+      for (uint32_t pair = first - 1u; pair <= end; pair++)
+      {
+        allowed[pair] = true;
+      }
+    }
+
+    start = end + 1u;
+  }
+}
+
 //-- --------------------------------------------------------------------------
 //-- The Save transaction
 //-- --------------------------------------------------------------------------
@@ -1451,6 +1543,7 @@ typedef struct
   uint32_t editCount;
   uint32_t snapshotCount;
   uint64_t snapshotNewestKey;
+  bool force;
   char* outReason;
   size_t reasonSize;
   SemaphoreHandle_t done;
@@ -1696,8 +1789,15 @@ static void runEditorJob(EditorJob* job)
 
       //-- An edit to A's use keeps A's current draft reading and sets the
       //-- immediately older reading to A's reading minus the entered use.
-      *editorChannelField(&draft[index + 1u], channel) =
-          *editorChannelField(&draft[index], channel) - rowEdits[index].consumption[channel];
+      //-- The step runs on the stored millivalue grid (rounded integers,
+      //-- then one final divide): chaining raw float32 subtractions newest
+      //-- to oldest drifts enough for the rounding below to collapse two
+      //-- adjacent 0.001 steps onto the same stored value, which the
+      //-- browser (whose rebuild is exact on the same grid) never shows.
+      const long newerM = lroundf(*editorChannelField(&draft[index], channel) * 1000.0f);
+      const long useM = lroundf(rowEdits[index].consumption[channel] * 1000.0f);
+
+      *editorChannelField(&draft[index + 1u], channel) = (float)(newerM - useM) / 1000.0f;
     }
   }
 
@@ -1734,22 +1834,30 @@ static void runEditorJob(EditorJob* job)
     }
   }
 
-  for (uint32_t channel = 0u; channel < LOGGER_STORE_EDITOR_CHANNELS; channel++)
-  {
-    bool recorded = false;
+  bool thinAllowed[EDITOR_MAX_ENTRIES + 2u];
 
-    for (uint32_t index = 0u; (index < count) && !recorded; index++)
+  //-- A confirmed [Are you sure?] Save (force) is the operator explicitly
+  //-- accepting the non-descending candidate: only this check is skipped,
+  //-- every pin, bound and locked-row rule above still guards the write.
+  for (uint32_t channel = 0u; (channel < LOGGER_STORE_EDITOR_CHANNELS) && !job->force; channel++)
+  {
+    bool advances = false;
+
+    for (uint32_t index = 1u; (index < count) && !advances; index++)
     {
-      recorded = (*editorChannelFieldConst(&draft[index], channel) != 0.0f);
+      advances = (*editorChannelFieldConst(&draft[index], channel) !=
+                  *editorChannelFieldConst(&draft[0u], channel));
     }
 
-    if (!recorded)
+    if (!advances)
     {
-      //-- A channel no record ever used (an unused tariff register, a meter
-      //-- without gas) is not a recorded channel: equal zeros stay valid
-      //-- and the view shows the channel as unavailable.
+      //-- A channel no record ever advanced (an unused tariff register, a
+      //-- meter without gas) records no use at all: equal readings stay
+      //-- valid and the view shows the channel as unavailable.
       continue;
     }
+
+    editorThinRunZones(entries, active, openKey, draft, count, channel, thinAllowed);
 
     //-- The sign of a reading is free: a normalised populate history keeps
     //-- running below zero after an event like a meter exchange, so only
@@ -1761,6 +1869,24 @@ static void runEditorJob(EditorJob* job)
       const float older = *editorChannelFieldConst(&draft[index + 1u], channel);
       const uint64_t newerKey = entries[index].keys.usedKey % active->centuryModulus;
       const uint64_t olderKey = entries[index + 1u].keys.usedKey % active->centuryModulus;
+
+      //-- The pair under the locked newest row (the open period the logger
+      //-- keeps rewriting) cannot be repaired while it stays locked: the
+      //-- editor refuses every edit that leans on that record. It is
+      //-- checked again once the period closes instead of blocking the
+      //-- Save of all other rows.
+      if ((index == 0u) || (newerKey == openKey))
+      {
+        continue;
+      }
+
+      //-- A pair inside a run too thin to spread at three decimals reads
+      //-- as the meter not measurably advancing: valid (see the note on
+      //-- editorThinRunZones).
+      if (thinAllowed[index])
+      {
+        continue;
+      }
 
       if (!(older < newer))
       {
@@ -2036,7 +2162,8 @@ cleanup:
 
 esp_err_t loggerStoreApplyRingEdits(loggerMeterRing_t ring, const loggerStoreRowEdit* edits,
                                     uint32_t editCount, uint32_t snapshotCount,
-                                    uint64_t snapshotNewestKey, char* outReason, size_t reasonSize)
+                                    uint64_t snapshotNewestKey, bool force, char* outReason,
+                                    size_t reasonSize)
 {
   if ((ring >= LOGGER_RING_COUNT) || ((editCount > 0u) && (edits == NULL)))
   {
@@ -2077,6 +2204,7 @@ esp_err_t loggerStoreApplyRingEdits(loggerMeterRing_t ring, const loggerStoreRow
   job.editCount = editCount;
   job.snapshotCount = snapshotCount;
   job.snapshotNewestKey = snapshotNewestKey;
+  job.force = force;
   job.outReason = outReason;
   job.reasonSize = reasonSize;
   job.done = done;

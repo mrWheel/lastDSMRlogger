@@ -287,10 +287,13 @@ esp_err_t loggerStoreEditorSnapshot(loggerMeterRing_t ring, loggerStoreEditorMet
 //-- while the store is not running or another writer is active, an I/O
 //-- error when the replacement could not be published, and ESP_OK when the
 //-- new ring is durably in place (a Save that changes nothing answers ESP_OK
-//-- without writing).
+//-- without writing). force skips only the strictly descending reading
+//-- check (the page's confirmed [Are you sure?] Save); every other rule —
+//-- pins, bounds, locked rows, keys — still applies.
 esp_err_t loggerStoreApplyRingEdits(loggerMeterRing_t ring, const loggerStoreRowEdit* edits,
                                     uint32_t editCount, uint32_t snapshotCount,
-                                    uint64_t snapshotNewestKey, char* outReason, size_t reasonSize);
+                                    uint64_t snapshotNewestKey, bool force, char* outReason,
+                                    size_t reasonSize);
 
 //-- --------------------------------------------------------------------------
 //-- Populate import

@@ -2350,6 +2350,12 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
   const cJSON* newestItem = cJSON_GetObjectItemCaseSensitive(root, "newestKey");
   const cJSON* records = cJSON_GetObjectItemCaseSensitive(root, "records");
 
+  //-- Optional confirmation of descent issues: set by the page's second
+  //-- [Are you sure?] press, it lets the store accept a candidate whose
+  //-- readings are not strictly descending (everything else is still
+  //-- checked). Absent or any non-true JSON value means no confirmation.
+  const bool force = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "force"));
+
   if (!cJSON_IsString(ringItem) || !loggerStoreRingFromName(ringItem->valuestring, &ring))
   {
     refusal = ESP_ERR_INVALID_ARG;
@@ -2512,7 +2518,7 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
   if (refusal == ESP_OK)
   {
     refusal = loggerStoreApplyRingEdits(ring, edits, editCount, snapshotCount, snapshotNewestKey,
-                                        storeReason, sizeof storeReason);
+                                        force, storeReason, sizeof storeReason);
 
     if (refusal == ESP_OK)
     {

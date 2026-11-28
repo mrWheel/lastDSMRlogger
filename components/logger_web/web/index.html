@@ -407,6 +407,17 @@
         </div>
         <button id="ringEditLoad" type="button">Load</button>
         <button id="ringEditCancel" type="button">Cancel</button>
+        <!-- [Fill gaps] spreads the difference between the two correct
+             readings around every run of equal readings (periods that
+             stored the same value) over the empty periods in between, as
+             pending use edits the operator can still review, correct or
+             discard before [Save]. -->
+        <button id="ringEditFillGaps" type="button" disabled>Fill gaps</button>
+        <!-- Toolbar twin of the [Save] button below the table: same
+             control (identical label and enabled state, one handler), so
+             the Save — and its [Are you sure?] second press — is reachable
+             without scrolling past the whole table. -->
+        <button id="ringEditSaveTop" type="button" disabled>Save</button>
       </div>
       <div id="ringEditHint" class="message" hidden></div>
       <!-- One row per populated period, newest first (the store walks its
@@ -422,7 +433,7 @@
       <div class="tableWrap" id="ringEditTableWrap" hidden>
         <table id="ringEditTable">
           <thead>
-            <tr><th id="ringEditKeyHeader">Hour</th><th class="valueNumeric">Ed T1 kWh</th><th class="valueNumeric">Use kWh</th><th class="valueNumeric">Ed T2 kWh</th><th class="valueNumeric">Use kWh</th><th class="valueNumeric">Er T1 kWh</th><th class="valueNumeric">Use kWh</th><th class="valueNumeric">Er T2 kWh</th><th class="valueNumeric">Use kWh</th><th class="valueNumeric">Gas m³</th><th class="valueNumeric">Use m³</th><th class="valueNumeric">Import €</th><th class="valueNumeric">Export € (credit)</th><th class="valueNumeric">Gas €</th><th class="valueNumeric">Netw. €</th></tr>
+            <tr><th class="ringEditGapHeader" title="empty periods [Fill gaps] spreads the gap use over">Fill</th><th id="ringEditKeyHeader">Hour</th><th class="valueNumeric">Ed T1 kWh</th><th class="valueNumeric">Use kWh</th><th class="valueNumeric">Ed T2 kWh</th><th class="valueNumeric">Use kWh</th><th class="valueNumeric">Er T1 kWh</th><th class="valueNumeric">Use kWh</th><th class="valueNumeric">Er T2 kWh</th><th class="valueNumeric">Use kWh</th><th class="valueNumeric">Gas m³</th><th class="valueNumeric">Use m³</th><th class="valueNumeric">Import €</th><th class="valueNumeric">Export € (credit)</th><th class="valueNumeric">Gas €</th><th class="valueNumeric">Netw. €</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -430,7 +441,11 @@
       <!-- Save applies the whole candidate of the selected ring as one
            transaction on the device (validated, journalled and atomically
            published by the store task) and stays disabled until the draft
-           holds valid edits. -->
+           holds saveable edits. While descent issues remain (red readings
+           that are not strictly descending) the first press only turns the
+           button into [Are you sure?]; the second press saves the ring
+           anyway, confirmation flag included, so the store accepts the
+           candidate as it stands. -->
       <div class="ringEditActions">
         <button id="ringEditSave" type="button" disabled>Save</button>
       </div>

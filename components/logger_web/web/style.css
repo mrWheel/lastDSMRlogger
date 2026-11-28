@@ -382,6 +382,13 @@ select:hover
   margin-top: 6px;
 }
 
+/* The editor toolbar carries the ring radios plus four filled action
+   buttons; a small gap keeps them visually separate from each other. */
+#viewRingEdit .listToolbar
+{
+  gap: 8px;
+}
+
 #showTelegram,
 #refreshRingFile
 {
@@ -1538,6 +1545,42 @@ footer
   color: var(--secondary);
 }
 
+/* Gap selection column before the period key: a box on every empty period
+   [Fill gaps] spreads over (the standard accent fill; rows the pass never
+   touches stay empty). */
+#ringEditTable .ringEditGapCell
+{
+  width: 30px;
+  text-align: center;
+  padding-left: 6px;
+  padding-right: 2px;
+}
+
+.ringEditGapCheck
+{
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+/* The row carrying the correct (high) reading above a run of empty
+   periods: its use is what [Fill gaps] distributes over them. */
+#ringEditTable .ringEditHighBadge
+{
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 0.68rem;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
 /* Subtle tint while a field deviates from the loaded snapshot (use and
    tariff edits alike). */
 #ringEditTable .ringEditInput.modified
@@ -1579,36 +1622,15 @@ footer
   margin-top: 10px;
 }
 
+/* Every editor action button shares the SPA's standard button look: white
+   label on the filled accent, the style of the [Save] below the table (and
+   of [Save settings]). One rule for the whole family — the toolbar [Load],
+   [Cancel], [Fill gaps] and its [Save] twin, plus the [Save] in the row
+   below the table — so the buttons can never drift apart again. */
 #ringEditLoad,
-#ringEditCancel
-{
-  appearance: none;
-  font-family: inherit;
-  font-size: 0.85rem;
-  font-weight: 600;
-  color: var(--accent);
-  background: var(--controlFill);
-  border: none;
-  border-radius: 8px;
-  padding: 6px 14px;
-  cursor: pointer;
-}
-
-#ringEditLoad:active,
-#ringEditCancel:active,
-#ringEditSave:active
-{
-  transform: scale(0.97);
-}
-
-#ringEditLoad:disabled,
-#ringEditCancel:disabled,
-#ringEditSave:disabled
-{
-  opacity: 0.5;
-  cursor: default;
-}
-
+#ringEditCancel,
+#ringEditFillGaps,
+#ringEditSaveTop,
 #ringEditSave
 {
   appearance: none;
@@ -1621,4 +1643,33 @@ footer
   border-radius: 8px;
   padding: 7px 20px;
   cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+
+#ringEditLoad:hover,
+#ringEditCancel:hover,
+#ringEditFillGaps:hover,
+#ringEditSaveTop:hover,
+#ringEditSave:hover
+{
+  background: var(--accentPressed);
+}
+
+#ringEditLoad:active,
+#ringEditCancel:active,
+#ringEditFillGaps:active,
+#ringEditSaveTop:active,
+#ringEditSave:active
+{
+  transform: scale(0.97);
+}
+
+#ringEditLoad:disabled,
+#ringEditCancel:disabled,
+#ringEditFillGaps:disabled,
+#ringEditSaveTop:disabled,
+#ringEditSave:disabled
+{
+  opacity: 0.5;
+  cursor: default;
 }

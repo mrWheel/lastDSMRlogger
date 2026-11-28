@@ -157,6 +157,7 @@ function bindElements()
                "ringFileState", "refreshRingFile", "ringFileTable", "ringFileKeyHeader",
                "ringEditState", "ringEditHint", "ringEditTableWrap", "ringEditTable",
                "ringEditKeyHeader", "ringEditLoad", "ringEditCancel", "ringEditSave",
+               "ringEditSaveTop", "ringEditFillGaps",
                "hoursGraphState", "refreshHoursGraph", "hoursGraphCanvas",
                "hoursGraphCanvasWrap", "hoursGraphTableWrap", "hoursGraphTable",
                "daysGraphState", "refreshDaysGraph", "daysGraphCanvas",
@@ -1852,8 +1853,43 @@ function renderRingFileList(message)
 // store refuses its edit; the oldest row has no older baseline, so its use
 // cells stay unavailable. Cumulative readings must be strictly descending
 // per recorded channel: equal readings (zero-use periods included) and
-// reversed readings are invalid, shown red with a tooltip, and block Save.
-// Unused all-zero channels read as unavailable.
+// reversed readings are invalid, shown red with a tooltip. A channel that
+// never advances (every period holds the same reading) records no use at
+// all and reads as unavailable.
+//
+// Descent issues do not refuse a Save outright: the first [Save] press
+// turns the button into [Are you sure?] and the second posts the ring
+// anyway with a confirm flag, which makes the store accept the candidate
+// as it stands (the values themselves are still bound-checked). Fields
+// that can never be saved (unusable entries, broken keys, out-of-range
+// amounts) keep blocking the button.
+//
+// [Fill gaps] answers the runs this rule punishes: when periods between two
+// correct readings stored the same value, or only crept by one stored 0.001
+// step — the pattern left behind when the device stood switched off and the
+// meter value only resurfaces, relatively high, at the first reading after
+// it was plugged in again — the difference between the newer and the older
+// correct reading is spread evenly over the empty periods as pending use
+// edits, the spike above the run included: the high reading itself is the
+// correct newer anchor, its consumption to the run becomes one of the
+// spread steps. These are the same explicit consumption edits an operator
+// would type, reviewable in the table and discarded by [Cancel]. Runs the
+// editor cannot anchor (no correct reading above or below) are reported
+// instead of invented; a run whose two correct readings sit closer than one
+// stored 0.001 step per gap cannot be spread at all — no three-decimal
+// descent fits — so its equal readings stay valid as the meter not
+// measurably advancing (the store re-checks the same rule). A strict-
+// descending creep that reaches the oldest row has no lower anchor and is
+// valid history: it is left as it stands.
+//
+// At [Load] every row that an [Fill gaps] pass would move (its readings do
+// not advance on from the row below) gets a checked box in front of its
+// period key, and the row carrying the correct high reading above such a
+// run is badged "High". The operator can turn boxes off to keep single
+// empty periods empty: turning one off also turns off the older empty
+// periods below it (the spread simply stops there). [Fill gaps] then
+// spreads over the checked rows only, the high reading above them staying
+// the anchor as always.
 
 // Wire names of the five channels' consumption edits and the three period
 // amounts (the typed API's keys), in payload order.
@@ -1876,8 +1912,21 @@ const ringEditor =
   // with cell = {text, value, invalid}; value is the entered number and
   // invalid the field-level explanation (null when the entry is usable).
   drafts: {hours: null, days: null, months: null},
+  // Per-ring gap selection built at [Load] (null until then): checked[row]
+  // is true while the row's gap box is on, false once the operator turned
+  // it off, and undefined on rows without a box; high[row] marks the row
+  // carrying the correct (high) reading above a run of empty periods.
+  gapSelection: {hours: null, days: null, months: null},
   // True while a Save is in flight (buttons and inputs are frozen).
   saving: false,
+  // True while [Fill gaps] or [Save] runs: every editor control (radio
+  // group, all buttons and the gap checkboxes) is disabled until the
+  // operation is done, so nothing can be pressed underneath it.
+  busy: false,
+  // True after a [Save] press found descent issues left: the button reads
+  // [Are you sure?] and the next press posts the ring anyway (any typed
+  // edit, fill or load disarms it again).
+  confirmForce: false,
   // Token of the latest [Load] fetch; a [Cancel] or a newer load bumps it,
   // so a response that arrives after the table was cleared is dropped
   // instead of resurrecting the table.
@@ -2018,6 +2067,421 @@ function ringEditRebuild(snapshot, draft)
   return {readings: readings, edited: edited};
 }
 
+// True when the row's use input cannot be edited: the newest row and the
+// row carrying the open period are rewritten by the logger with every
+// store snapshot, so the store refuses any edit that leans on them.
+function ringEditIsLockedRow(snapshot, index)
+{
+  return (index === 0) || (snapshot.clockSynced &&
+                           (snapshot.records[index].key === snapshot.openPeriodKey));
+}
+
+// True when the pair at index advanced by no more than one stored step: the
+// older reading stored the same value (the gap itself) or sits exactly one
+// 0.001 below it — the creep a device outage leaves behind, where the logger
+// could not reach the meter and the period only advanced by the smallest
+// representable step. The two read the same to [Fill gaps]: periods the
+// meter never measurably advanced through.
+function ringEditGapPair(values, index)
+{
+  const newerM = Math.round(values[index] * 1000);
+  const olderM = Math.round(values[index + 1] * 1000);
+
+  return (olderM === newerM) || (olderM === (newerM - 1));
+}
+
+// Analyses one channel's maximal runs of readings that never measurably
+// advanced (a gap where the same value — or one stored 0.001 step lower —
+// was stored between two correct readings, the pattern left behind when the
+// device was switched off and the meter value only resurfaces at the next
+// correct reading) and classifies each run the way [Fill gaps] treats it —
+// the single classification both the fill pass and the Save validation
+// share, so they can never disagree:
+//  filled     — evenly spreadable; cells holds the use edits to enter
+//  minDescent — equal run reaching the oldest row; smallest-step spread
+//  thin       — the bounding correct readings sit closer than one stored
+//               step per gap, so no three-decimal spread exists: the
+//               equal readings inside the zone (the moved rows through
+//               the lower boundary pair) are tolerated as no measurable
+//               use, exactly what such history cannot distinguish
+//  blocked    — leans on a row the editor cannot move (locked, oldest)
+//  noAnchor   — the gap sits under no newer correct reading
+//  none       — nothing to move (its pair rides on the locked rule, or a
+//               strictly descending creep reaches the oldest row)
+// selection — optional row mask of the [Fill gaps] plan pass: rows whose
+//             gap box is turned off (false) take no part in the spread.
+// Pure — it reads the draft values and writes nothing.
+function ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection)
+{
+  const count = snapshot.records.length;
+  const values = rebuilt.readings.map((row) => row[channel]);
+  const runs = [];
+
+  let index = 0;
+
+  while (index + 1 < count)
+  {
+    if (!ringEditGapPair(values, index))
+    {
+      index++;
+      continue;
+    }
+
+    const start = index;
+    let end = index;
+
+    while ((end + 1 < count) && ringEditGapPair(values, end))
+    {
+      end++;
+    }
+
+    index = end + 1;
+
+    // True when any pair inside the run advanced by one stored step: a
+    // 0.001 creep rather than a frozen run of equal readings. Only the
+    // pairs between the run's own rows count — the pair under its last
+    // row bounds the run (it is what stopped the extension) and is not
+    // part of it, and does not exist at all when the run reaches the
+    // oldest row.
+    let creeps = false;
+
+    for (let row = start; row < end; row++)
+    {
+      creeps = creeps || (Math.round(values[row] * 1000) !== Math.round(values[row + 1] * 1000));
+    }
+
+    const value = values[start];
+    const hasBottom = (end + 1 <= count - 1);
+    const bottom = hasBottom ? values[end + 1] : null;
+
+    // The first moved row: the row under an already-sound pair keeps its
+    // reading, a broken pair (a spike, or the bottom reading sitting
+    // above the gap) drags the run's own row down with it, and a run
+    // starting on the locked newest row keeps its first two rows (its
+    // top pair cannot be edited and is not held against Save). A creep
+    // run never keeps its first row: the pair above it is the outage
+    // spike (the correct newer reading that advanced by more than one
+    // step), and that is exactly the use the operator wants spread over
+    // the empty periods — including the step into the run.
+    let first = (start === 0) ? 2 :
+                ((values[start] >= values[start - 1]) ? start : (creeps ? start : (start + 1)));
+    let status = "filled";
+    let reason = "";
+    let cells = [];
+
+    if ((status === "filled") && (bottom !== null) && (bottom >= value) && (first > start))
+    {
+      if (start === 0)
+      {
+        status = "noAnchor";
+        reason = "the gap sits under no newer correct reading, so there is nothing to spread";
+      }
+      else
+      {
+        first = start;
+      }
+    }
+
+    // The operator's gap checkboxes (the [Fill gaps] plan pass only): a
+    // row whose box was turned off takes no part in the spread. The run's
+    // moved rows are trimmed to the last checked one — turning a box off
+    // cascades to the older rows, so the checked rows of a run stay a
+    // newest-first prefix — and the stored reading directly under the
+    // last checked row becomes the lower bound the rest is spread towards
+    // (the periods left out keep their stored value).
+    let fillEnd = end;
+    let fillBottom = bottom;
+
+    if (selection !== undefined)
+    {
+      fillEnd = first - 1;
+
+      while ((fillEnd + 1 <= end) && (selection[fillEnd + 1] !== false))
+      {
+        fillEnd++;
+      }
+
+      if (fillEnd < first)
+      {
+        status = "none";
+      }
+      else
+      {
+        fillBottom = (fillEnd + 1 <= (count - 1)) ? values[fillEnd + 1] : null;
+      }
+    }
+
+    // A creep run reaching the oldest row has no lower correct reading to
+    // spread towards; being strictly descending it is valid history as it
+    // stands, so it is left alone (an equal run still takes the smallest
+    // descent below the newest reading). Trimming unchecked rows off the
+    // bottom supplies the missing lower bound.
+    if ((status === "filled") && creeps && (fillBottom === null))
+    {
+      status = "none";
+    }
+
+    if ((status === "filled") && (first > fillEnd))
+    {
+      status = "none";
+    }
+
+    // Every pair the fill produces leans on an edit of its newer row;
+    // those rows must all be editable.
+    if (status === "filled")
+    {
+      for (let row = first - 1; row <= fillEnd - 1; row++)
+      {
+        if (ringEditIsLockedRow(snapshot, row))
+        {
+          status = "blocked";
+          reason = "cannot be distributed because it touches the locked newest (open-period) " +
+                   "record";
+        }
+        else if ((row < 1) || (row > count - 2))
+        {
+          status = "blocked";
+          reason = "cannot be distributed because it touches the oldest baseline row";
+        }
+      }
+    }
+
+    // A run reaching the oldest row has no lower correct reading: it is
+    // spread with the smallest representable descent instead.
+    if ((status === "filled") && (fillBottom === null))
+    {
+      status = "minDescent";
+    }
+
+    if ((status === "filled") || (status === "minDescent"))
+    {
+      // The even spread computed in stored millivalues (exact, and exact
+      // the same way on the store side).
+      const topM = Math.round(values[first - 1] * 1000);
+      const bottomM = (fillBottom === null) ? null : Math.round(fillBottom * 1000);
+      const steps = fillEnd - first + 1;
+
+      // No three-decimal spread exists when the two correct readings sit
+      // closer than one stored step per gap: those equal readings are the
+      // meter not measurably advancing, and they stay valid.
+      if ((bottomM !== null) && ((topM - bottomM) < (steps + 1)))
+      {
+        status = "thin";
+        reason = "the difference between the two correct readings is too small to spread " +
+                 "over the empty periods";
+      }
+      else
+      {
+        const targets = [];
+
+        for (let step = 1; step <= steps; step++)
+        {
+          targets.push((bottomM === null) ? (topM - step)
+                     : (topM - Math.round((topM - bottomM) * step / (steps + 1))));
+        }
+
+        // The use edits: entered on the row above each moved reading, so
+        // the rebuild (newest to oldest) lands exactly on the targets.
+        let current = topM;
+
+        for (let row = first - 1; row <= fillEnd - 1; row++)
+        {
+          const useM = current - targets[row - (first - 1)];
+
+          if ((useM <= 0) || (useM > 99999999))
+          {
+            status = "thin";
+            reason = "the spread could not be expressed as use on the stored scale";
+            break;
+          }
+
+          cells.push({row: row, use: useM / 1000});
+          current = targets[row - (first - 1)];
+        }
+      }
+    }
+
+    runs.push({channel: channel, first: first, start: start, end: fillEnd, status: status,
+               reason: reason, cells: cells});
+  }
+
+  return runs;
+}
+
+// Plans the [Fill gaps] pass over the current draft readings: every run of
+// equal readings ringEditAnalyzeRuns classifies as spreadable is entered
+// as use edits; thin, blocked and unanchored runs are reported with their
+// reason instead of invented. The optional selection is the gap checkbox
+// mask (rows turned off are left empty). Pure — it writes nothing and
+// returns {fills: [run], skipped: [reason]} so the pass is reviewable in
+// tests.
+function ringEditPlanGapFills(snapshot, rebuilt, selection)
+{
+  const count = snapshot.records.length;
+  const digits = RINGS[snapshot.ring].digits;
+  const fills = [];
+  const skipped = [];
+
+  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+  {
+    const values = rebuilt.readings.map((row) => row[channel]);
+
+    // A channel that never advances records no use at all: it reads as
+    // unavailable and there is nothing to spread.
+    let advances = false;
+
+    for (let index = 1; index < count; index++)
+    {
+      if (values[index] !== values[0])
+      {
+        advances = true;
+        break;
+      }
+    }
+
+    if (!advances)
+    {
+      continue;
+    }
+
+    ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection).forEach((run) =>
+    {
+      if ((run.status === "filled") || (run.status === "minDescent"))
+      {
+        fills.push(run);
+      }
+      else if (run.reason !== "")
+      {
+        skipped.push(RING_EDIT_CHANNEL_NAMES[run.channel] + " " +
+                     formatRingKey(snapshot.records[run.start].key, digits) + ".." +
+                     formatRingKey(snapshot.records[run.end].key, digits) + ": " + run.reason);
+      }
+    });
+  }
+
+  return {fills: fills, skipped: skipped};
+}
+
+// Reads the gap selection of a fresh snapshot (built at [Load], the moment
+// the empty periods are constated): every row an [Fill gaps] pass would
+// move — a run's rows between two correct readings, on any channel that
+// advances — gets its box, initially on, and the row carrying the correct
+// (high) reading just above such a run is marked for the "High" badge.
+// The stored readings classify the rows, so the boxes stay put while the
+// operator types.
+function ringEditDetectGaps(snapshot)
+{
+  const count = snapshot.records.length;
+  const checked = new Array(count).fill(undefined);
+  const high = new Array(count).fill(false);
+  const stored = {readings: snapshot.records.map((record) => record.readings.slice())};
+
+  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+  {
+    const values = stored.readings.map((row) => row[channel]);
+
+    // A channel that never advances reads as unavailable: no boxes there.
+    let advances = false;
+
+    for (let index = 1; index < count; index++)
+    {
+      if (values[index] !== values[0])
+      {
+        advances = true;
+        break;
+      }
+    }
+
+    if (!advances)
+    {
+      continue;
+    }
+
+    ringEditAnalyzeRuns(snapshot, stored, channel).forEach((run) =>
+    {
+      if ((run.status === "filled") || (run.status === "minDescent"))
+      {
+        for (let row = run.first; row <= run.end; row++)
+        {
+          checked[row] = true;
+        }
+
+        if (run.start > 0)
+        {
+          high[run.start - 1] = true;
+        }
+      }
+    });
+  }
+
+  return {checked: checked, high: high};
+}
+
+// One gap checkbox changed. Turning a box off also turns off every older
+// gap row (the operator left that empty period out, so the spread simply
+// stops there — re-checking the older rows one by one re-arms them). The
+// pending automatic spreads no longer match the selection and are dropped
+// (typed use and amount edits stay kept): [Fill gaps] redoes them over the
+// checked rows only.
+function ringEditGapToggled(index, checked)
+{
+  if (ringEditor.saving || ringEditor.busy)
+  {
+    return;
+  }
+
+  const snapshot = ringEditor.snapshot;
+  const selection = ringEditor.gapSelection[snapshot.ring];
+
+  if (selection === null)
+  {
+    return;
+  }
+
+  selection.checked[index] = checked;
+
+  if (!checked)
+  {
+    for (let row = index + 1; row < selection.checked.length; row++)
+    {
+      if (selection.checked[row] !== undefined)
+      {
+        selection.checked[row] = false;
+      }
+    }
+  }
+
+  const draft = ringEditor.drafts[snapshot.ring];
+
+  if (draft !== null)
+  {
+    snapshot.records.forEach((record) =>
+    {
+      const rowDraft = draft.rows[String(record.key)];
+
+      if (rowDraft !== undefined)
+      {
+        Object.keys(rowDraft.consumption).forEach((channel) =>
+        {
+          if (rowDraft.consumption[channel].auto === true)
+          {
+            delete rowDraft.consumption[channel];
+          }
+        });
+      }
+    });
+  }
+
+  // The candidate changed under an armed confirmation: it has to be armed
+  // again.
+  ringEditor.confirmForce = false;
+  renderRingEditorTable();
+
+  setRingEditState("Gap selection changed — press [Fill gaps] to distribute the checked " +
+                   "empty periods.");
+  setRingEditHint("");
+}
+
 // Field-level validity of the whole candidate: entered values plus the
 // strictly descending rule over the rebuilt draft readings of every
 // recorded channel. Returns per-row maps of invalid explanations for the
@@ -2030,14 +2494,24 @@ function ringEditValidate(snapshot, draft, rebuilt)
   const invalidReading = snapshot.records.map(() => ({}));
   const invalidKey = new Array(count).fill(null);
 
+  // Split of the issues: fields that can never be saved at all (hard:
+  // unusable entries, amounts out of range, broken keys) versus the
+  // descent rule's own flags, which a confirmed [Save] may accept.
+  let hardIssues = 0;
+  let descentIssues = 0;
+
   for (let index = 0; index < count; index++)
   {
     const record = snapshot.records[index];
     const row = draft.rows[String(record.key)];
 
-    if (record.keyProblem !== "")
+    // A key the store previewed a repair for is not an issue: the Save
+    // relabels it itself (the row shows the preview instead). Only a key
+    // problem the anchor cannot resolve (no repair offered) blocks.
+    if ((record.keyProblem !== "") && !record.keyRepair)
     {
       invalidKey[index] = record.keyProblem;
+      hardIssues++;
     }
 
     if (row === undefined)
@@ -2052,6 +2526,7 @@ function ringEditValidate(snapshot, draft, rebuilt)
       if ((cell !== undefined) && (cell.invalid !== null))
       {
         invalidConsumption[index][channel] = cell.invalid;
+        hardIssues++;
       }
     }
 
@@ -2062,30 +2537,55 @@ function ringEditValidate(snapshot, draft, rebuilt)
       if ((cell !== undefined) && (cell.invalid !== null))
       {
         invalidAmount[index][amount] = cell.invalid;
+        hardIssues++;
       }
     }
   }
 
   for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
   {
-    let recorded = false;
+    let advances = false;
 
-    for (let index = 0; index < count; index++)
+    for (let index = 1; index < count; index++)
     {
-      if (rebuilt.readings[index][channel] !== 0.0)
+      if (rebuilt.readings[index][channel] !== rebuilt.readings[0][channel])
       {
-        recorded = true;
+        advances = true;
         break;
       }
     }
 
-    if (!recorded)
+    if (!advances)
     {
+      // A channel that never advances records no use at all (an unused
+      // tariff register, a meter without gas): unavailable, equal readings
+      // stay valid.
       continue;
     }
 
+    // Runs whose two correct readings sit closer than one stored step per
+    // gap cannot be spread at three decimals: their equal readings are the
+    // meter not measurably advancing and stay valid (the same run
+    // classification [Fill gaps] works from).
+    const thinZones = ringEditAnalyzeRuns(snapshot, rebuilt, channel).filter((run) =>
+                                                                      run.status === "thin");
+
     for (let index = 0; index + 1 < count; index++)
     {
+      // The pair under the locked newest row cannot be repaired while the
+      // logger keeps rewriting that record, so it is checked again (and
+      // fillable) once the period closes instead of blocking the Save of
+      // every other row.
+      if (ringEditIsLockedRow(snapshot, index))
+      {
+        continue;
+      }
+
+      if (thinZones.some((run) => (index >= run.first - 1) && (index <= run.end)))
+      {
+        continue;
+      }
+
       const newer = rebuilt.readings[index][channel];
       const older = rebuilt.readings[index + 1][channel];
 
@@ -2102,6 +2602,7 @@ function ringEditValidate(snapshot, draft, rebuilt)
 
         invalidReading[index][channel] = reason;
         invalidReading[index + 1][channel] = reason;
+        descentIssues++;
 
         //-- The use input of the newer row produced this pair: mark it too
         //-- unless its own entry already explained the field.
@@ -2114,16 +2615,7 @@ function ringEditValidate(snapshot, draft, rebuilt)
   }
 
   return {consumption: invalidConsumption, amounts: invalidAmount, readings: invalidReading,
-          key: invalidKey};
-}
-
-// True when no field of the candidate is invalid.
-function ringEditCandidateValid(invalid)
-{
-  return invalid.key.every((reason) => reason === null) &&
-         invalid.consumption.every((row) => Object.keys(row).length === 0) &&
-         invalid.amounts.every((row) => Object.keys(row).length === 0) &&
-         invalid.readings.every((row) => Object.keys(row).length === 0);
+          key: invalidKey, hard: hardIssues, descent: descentIssues};
 }
 
 // ---------------------------------------------------------------- Load / Cancel / Save
@@ -2137,11 +2629,17 @@ function ringEditShowEmpty(message)
   ringEditor.loadSeq++;
   ringEditor.snapshot = null;
   ringEditor.loadedRing = null;
+  ringEditor.gapSelection = {hours: null, days: null, months: null};
   el.ringEditTableWrap.hidden = true;
   el.ringEditTable.tBodies[0].textContent = "";
+  ringEditSetBusy(false);
   el.ringEditLoad.disabled = false;
   el.ringEditCancel.disabled = false;
+  el.ringEditFillGaps.disabled = true;
+  ringEditor.confirmForce = false;
+  ringEditUpdateSaveButtons(0);
   el.ringEditSave.disabled = true;
+  el.ringEditSaveTop.disabled = true;
   setRingEditHint("");
   setRingEditState(message);
 }
@@ -2150,6 +2648,10 @@ function ringEditLoad()
 {
   const ring = ringEditRing();
   const seq = ++ringEditor.loadSeq;
+
+  // A fresh snapshot is a fresh candidate: an armed [Are you sure?] from a
+  // previous table never carries over to it.
+  ringEditor.confirmForce = false;
 
   setRingEditState("Loading the " + ring + " ring from /api/v3/ringedit...");
   setRingEditHint("");
@@ -2179,6 +2681,11 @@ function ringEditLoad()
 
       ringEditor.snapshot = data;
       ringEditor.loadedRing = data.ring;
+
+      // The gap boxes are read off the stored readings of this very
+      // snapshot: [Load] is the moment the empty periods are constated.
+      ringEditor.gapSelection[data.ring] = ringEditDetectGaps(data);
+
       renderRingEditorTable();
     })
     .catch((error) =>
@@ -2311,19 +2818,38 @@ function ringEditSave()
   const rebuilt = ringEditRebuild(snapshot, draft);
   const invalid = ringEditValidate(snapshot, draft, rebuilt);
 
-  if (!ringEditCandidateValid(invalid))
+  if (invalid.hard > 0)
   {
     setRingEditState("Save blocked: fix the red fields first.");
     return;
   }
 
+  // Descent issues do not refuse the Save outright: the first press arms
+  // the confirmation (the button becomes [Are you sure?]) and the second
+  // posts the ring anyway, flag included, so the store accepts the
+  // non-descending candidate as it stands.
+  if ((invalid.descent > 0) && !ringEditor.confirmForce)
+  {
+    ringEditor.confirmForce = true;
+    ringEditUpdateSaveButtons(invalid.hard);
+    setRingEditState(invalid.descent + " descent issue(s) remain (readings not strictly " +
+                     "descending). Press [Are you sure?] to save the " + ring + " ring anyway.");
+    return;
+  }
+
   const request = ringEditBuildRequest(snapshot, draft);
+
+  if (ringEditor.confirmForce)
+  {
+    request.force = true;
+  }
+
+  ringEditor.confirmForce = false;
   const body = JSON.stringify(request);
 
   ringEditor.saving = true;
-  el.ringEditSave.disabled = true;
-  el.ringEditLoad.disabled = true;
-  el.ringEditCancel.disabled = true;
+  ringEditSetBusy(true);
+  ringEditUpdateSaveButtons(0);
   setRingEditState("Saving the " + ring + " ring...");
 
   fetch("/api/v3/ringedit", {method: "POST", cache: "no-store",
@@ -2353,12 +2879,31 @@ function ringEditSave()
     .catch((error) =>
     {
       // Validation, conflict or storage failure: the draft stays exactly
-      // as typed so the operator can correct it. Repaint first (restores
-      // the buttons and Save's enabled state), then report the reason —
-      // reporting first would let the repaint overwrite it.
+      // as typed so the operator can correct it. A refused confirmed Save
+      // has to be confirmed again. Repaint first (restores the buttons and
+      // Save's enabled state), then report the reason — reporting first
+      // would let the repaint overwrite it.
       ringEditor.saving = false;
+      ringEditor.confirmForce = false;
+      ringEditSetBusy(false);
       renderRingEditorTable();
-      setRingEditState("Save failed: " + error.message + " (your edits are kept).");
+
+      // A descent refusal for a candidate the browser itself validated as
+      // sound means the two sides classified the readings differently:
+      // arm the confirmation right away, so the very next press posts the
+      // ring anyway instead of refusing on every try.
+      const refusedDescent = (request.force !== true) &&
+                             (String(error.message).indexOf("must stay lower") >= 0);
+
+      if (refusedDescent)
+      {
+        ringEditor.confirmForce = true;
+        ringEditUpdateSaveButtons(0);
+      }
+
+      setRingEditState("Save failed: " + error.message +
+                       (refusedDescent ? " Press [Are you sure?] to save the " + ring +
+                                        " ring anyway." : " (your edits are kept)."));
     });
 }
 
@@ -2368,6 +2913,108 @@ function ringEditDirty()
 
   return (ring !== null) && (ringEditor.drafts[ring] !== null) &&
          ringEditHasEdits(ringEditor.drafts[ring]);
+}
+
+// [Fill gaps]: spreads the difference between the two correct readings
+// around every run of equal readings over the empty periods in between,
+// as ordinary pending use edits (reviewable in the table, undoable per
+// field or by [Cancel]). Runs the editor cannot anchor on both sides are
+// reported instead of guessed at.
+function ringEditFillGaps()
+{
+  const snapshot = ringEditor.snapshot;
+
+  if ((snapshot === null) || ringEditor.saving || ringEditor.busy ||
+      (snapshot.records.length < 2))
+  {
+    return;
+  }
+
+  // Every control is frozen until the pass is done and the table repainted.
+  ringEditSetBusy(true);
+
+  const ring = snapshot.ring;
+  const existing = ringEditor.drafts[ring] || {rows: {}};
+  const selection = ringEditor.gapSelection[ring];
+  const plan = ringEditPlanGapFills(snapshot, ringEditRebuild(snapshot, existing),
+                                    (selection !== null) ? selection.checked : undefined);
+
+  if (plan.fills.length === 0)
+  {
+    ringEditSetBusy(false);
+    setRingEditState(plan.skipped.length === 0 ?
+                     "No equal-reading gaps to distribute in the " + ring + " ring." :
+                     "No gaps could be distributed in the " + ring + " ring.");
+    setRingEditHint(plan.skipped.length > 0 ? ("Not distributed: " +
+                                               plan.skipped.join("; ")) : "");
+    return;
+  }
+
+  const draft = ringEditDraft(ring);
+  let cellsWritten = 0;
+
+  plan.fills.forEach((fill) =>
+  {
+    for (let row = fill.first - 1; row <= fill.end; row++)
+    {
+      const rowDraft = draft.rows[String(snapshot.records[row].key)];
+
+      if (rowDraft !== undefined)
+      {
+        delete rowDraft.consumption[fill.channel];
+      }
+    }
+
+    fill.cells.forEach((cell) =>
+    {
+      const rowDraft = ringEditDraftRow(draft, String(snapshot.records[cell.row].key));
+
+      // Tagged as an automatic spread: a gap checkbox change drops these
+      // cells (typed edits never carry the tag).
+      rowDraft.consumption[fill.channel] = {text: cell.use.toFixed(3), value: cell.use,
+                                            invalid: null, auto: true};
+      cellsWritten++;
+    });
+  });
+
+  const rebuilt = ringEditRebuild(snapshot, draft);
+  const invalid = ringEditValidate(snapshot, draft, rebuilt);
+
+  // The candidate changed under an armed confirmation: the operator has to
+  // arm [Are you sure?] again.
+  ringEditor.confirmForce = false;
+
+  const channels = new Set(plan.fills.map((fill) => fill.channel)).size;
+
+  // Release the freeze and repaint first (restores the buttons and Save's
+  // enabled state), then report what the pass did and what still blocks or
+  // needs a confirmation.
+  ringEditSetBusy(false);
+  renderRingEditorTable();
+
+  setRingEditState("Distributed " + plan.fills.length + " gap(s) over " + channels +
+                   " channel(s) — " + cellsWritten + " use value(s) entered, pending until " +
+                   "saved." + ((invalid.hard > 0) ? (" " + invalid.hard + " issue(s) block " +
+                                                     "Save.")
+                             : ((invalid.descent > 0) ? (" " + invalid.descent +
+                                                         " descent issue(s) remain: Save will " +
+                                                         "ask you to confirm them.")
+                                                      : " Save is ready.")));
+
+  const hints = [];
+
+  if (!snapshot.anchorOk && (snapshot.anchorProblem !== ""))
+  {
+    hints.push("Calendar keys: " + snapshot.anchorProblem + " — key repairs are blocked " +
+               "until it can be resolved.");
+  }
+
+  if (plan.skipped.length > 0)
+  {
+    hints.push("Not distributed: " + plan.skipped.join("; "));
+  }
+
+  setRingEditHint(hints.join(" "));
 }
 
 // ----------------------------------------------------------------------- rendering
@@ -2388,13 +3035,54 @@ function ringEditCell(text, className, tooltip)
 
 // (Re)paints the whole table of the loaded snapshot, layering the kept
 // draft of its ring over the stored values.
+// The Save control exists twice — above the table (toolbar) and below it —
+// and always as an identical pair: same label (Save / Are you sure?) and
+// the same enabled state, driven from one place so the two can never
+// disagree about what the next press will do.
+function ringEditUpdateSaveButtons(hardIssues)
+{
+  const label = ringEditor.confirmForce ? "Are you sure?" : "Save";
+
+  el.ringEditSave.textContent = label;
+  el.ringEditSaveTop.textContent = label;
+  el.ringEditSave.disabled = ringEditor.saving || ringEditor.busy || !ringEditDirty() ||
+                             (hardIssues > 0);
+  el.ringEditSaveTop.disabled = el.ringEditSave.disabled;
+}
+
+// Freezes (or releases) every ring editor control while [Fill gaps] or
+// [Save] is running: the ring radios, all five buttons and the gap
+// checkboxes are disabled until the operation is done, so no press can
+// slip in underneath it.
+function ringEditSetBusy(busy)
+{
+  ringEditor.busy = busy;
+  el.ringEditLoad.disabled = busy;
+  el.ringEditCancel.disabled = busy;
+  el.ringEditFillGaps.disabled = busy;
+  el.ringEditSave.disabled = busy;
+  el.ringEditSaveTop.disabled = busy;
+
+  document.querySelectorAll('input[name="ringEditChoice"]').forEach((radio) =>
+  {
+    radio.disabled = busy;
+  });
+
+  el.ringEditTable.querySelectorAll("input.ringEditGapCheck").forEach((box) =>
+  {
+    box.disabled = busy || ringEditor.saving;
+  });
+}
+
 function renderRingEditorTable()
 {
   const snapshot = ringEditor.snapshot;
   const tbody = el.ringEditTable.tBodies[0];
 
-  el.ringEditLoad.disabled = ringEditor.saving;
-  el.ringEditCancel.disabled = ringEditor.saving;
+  el.ringEditLoad.disabled = ringEditor.saving || ringEditor.busy;
+  el.ringEditCancel.disabled = ringEditor.saving || ringEditor.busy;
+  el.ringEditFillGaps.disabled = ringEditor.saving || ringEditor.busy ||
+                                 (snapshot.records.length < 2);
 
   tbody.textContent = "";
   el.ringEditTableWrap.hidden = false;
@@ -2406,14 +3094,25 @@ function renderRingEditorTable()
   const invalid = ringEditValidate(snapshot, draft, rebuilt);
   const digits = RINGS[ring].digits;
   const count = snapshot.records.length;
+  const selection = (ringEditor.gapSelection[ring] !== null) ? ringEditor.gapSelection[ring]
+                                                             : {checked: [], high: []};
 
   if (count === 0)
   {
     setRingEditState("The " + ring + " ring holds no records yet (is the clock synchronised?).");
+    ringEditor.confirmForce = false;
+    ringEditUpdateSaveButtons(0);
     el.ringEditSave.disabled = true;
+    el.ringEditSaveTop.disabled = true;
     ringEditApplyAnchorHint();
     return;
   }
+
+  // A channel that never advances (every period holds the same reading)
+  // records no use at all: it reads as unavailable, and the descent rule
+  // (and the store's check) skips such channels.
+  const channelUnavailable = RING_EDIT_CONSUMPTION_FIELDS.map((field, channel) =>
+    !rebuilt.readings.some((row) => row[channel] !== rebuilt.readings[0][channel]));
 
   let problems = 0;
 
@@ -2457,13 +3156,52 @@ function renderRingEditorTable()
       keyTooltip = (keyTooltip === "") ? lockedNote : (keyTooltip + " — " + lockedNote);
     }
 
-    tr.appendChild(ringEditCell(keyText, keyClass, keyTooltip));
+    //-- Gap selection column before the period key: a box on every empty
+    //-- period [Fill gaps] would move (on until the operator turns it off),
+    //-- nothing on the rows the pass never touches.
+    const gapCell = document.createElement("td");
+    gapCell.className = "ringEditGapCell";
+
+    if (selection.checked[index] !== undefined)
+    {
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.className = "ringEditGapCheck";
+      box.checked = (selection.checked[index] === true);
+      box.disabled = ringEditor.saving || ringEditor.busy;
+      box.title = "empty period (the readings do not advance on from the row below): keep the " +
+                  "box on to include it in [Fill gaps]; turning it off also turns off the " +
+                  "older empty periods below it";
+      box.addEventListener("change", () =>
+      {
+        ringEditGapToggled(index, box.checked);
+      });
+      gapCell.appendChild(box);
+    }
+
+    tr.appendChild(gapCell);
+
+    const keyCell = ringEditCell(keyText, keyClass, keyTooltip);
+
+    // The row carrying the correct high reading above a run of empty
+    // periods: its use (the outage spike) is what [Fill gaps] spreads.
+    if (selection.high[index] === true)
+    {
+      const badge = document.createElement("span");
+      badge.className = "ringEditHighBadge";
+      badge.textContent = "High";
+      badge.title = "the correct reading above the empty periods below: [Fill gaps] spreads " +
+                    "this row's use over the checked ones";
+      keyCell.appendChild(badge);
+    }
+
+    tr.appendChild(keyCell);
 
     for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
     {
       const stored = record.readings[channel];
       const draftReading = rebuilt.readings[index][channel];
-      const channelUnusable = rebuilt.readings.every((row) => row[channel] === 0.0);
+      const channelUnusable = channelUnavailable[channel];
       const cellDraft = (rowDraft !== undefined) ? rowDraft.consumption[channel] : undefined;
 
       let readingText = draftReading.toFixed(3);
@@ -2473,7 +3211,8 @@ function renderRingEditorTable()
       if (channelUnusable)
       {
         readingText = "—";
-        readingTooltip = "this channel is never used (every period is zero): unavailable";
+        readingTooltip = "this channel never advances (every period holds the same " +
+                         "reading): no use was ever recorded — unavailable";
       }
       else if (Math.abs(draftReading - stored) > 0.0005)
       {
@@ -2598,16 +3337,39 @@ function renderRingEditorTable()
     tbody.appendChild(tr);
   });
 
+  // Only hard issues refuse the Save; descent issues are reported as what
+  // the (second) Save press will confirm, key repair previews as what lands.
+  let issueNote = "";
+
+  if (invalid.hard > 0)
+  {
+    issueNote = " · " + invalid.hard + " issue(s) block Save";
+  }
+  else if (invalid.descent > 0)
+  {
+    issueNote = " · " + invalid.descent + " descent issue(s) — Save will ask to confirm";
+  }
+  else if (problems > 0)
+  {
+    issueNote = " · " + problems + " key repair(s) applied on Save";
+  }
+
   const stateLine = count + " " + RINGS[ring].unit + ((count === 1) ? " record" : " records") +
                     " loaded, newest first" + (snapshot.clockSynced ? "" : " (device clock not " +
-                    "synchronised)") + (ringEditDirty() ? " — pending edits" : "") +
-                    (problems > 0 ? " · " + problems + " issue(s) block Save" : "");
+                    "synchronised)") + (ringEditDirty() ? " — pending edits" : "") + issueNote;
 
   setRingEditState(stateLine);
 
   ringEditApplyAnchorHint();
 
-  el.ringEditSave.disabled = ringEditor.saving || !ringEditDirty() || !ringEditCandidateValid(invalid);
+  // An armed [Are you sure?] only survives while the very candidate it was
+  // armed on still shows descent issues.
+  if (ringEditor.confirmForce && ((invalid.hard > 0) || (invalid.descent === 0)))
+  {
+    ringEditor.confirmForce = false;
+  }
+
+  ringEditUpdateSaveButtons(invalid.hard);
 }
 
 // One entered value changed: update the draft and repaint (the repaint
@@ -2618,6 +3380,10 @@ function ringEditEdited(kind, index, field, input)
   {
     return;
   }
+
+  // Typing revises the candidate: an armed [Are you sure?] no longer
+  // describes what the operator saw and has to be armed again.
+  ringEditor.confirmForce = false;
 
   const snapshot = ringEditor.snapshot;
   const ring = snapshot.ring;
@@ -4980,6 +5746,18 @@ function boot()
   el.ringEditSave.addEventListener("click", () =>
   {
     ringEditSave();
+  });
+
+  // The toolbar twin of the Save button below the table: same handler, so
+  // the operator can reach [Save] / [Are you sure?] without scrolling.
+  el.ringEditSaveTop.addEventListener("click", () =>
+  {
+    ringEditSave();
+  });
+
+  el.ringEditFillGaps.addEventListener("click", () =>
+  {
+    ringEditFillGaps();
   });
 
   document.querySelectorAll('input[name="ringEditChoice"]').forEach((radio) =>
