@@ -577,9 +577,12 @@ static void extractPowerSnapshot(const loggerTelegramRecord* record, bool testDa
 //-- Time label of one bar history sample: the meter time of OBIS 0-0:1.0.0
 //-- ("HH:MM:SS"), or the device wall clock when the frame published none.
 //-- Empty when neither source is available; the SPA then shows a dash.
-//-- Refreshes the held gas rate from the frame's gas counter (OBIS
-//-- 0-1:24.1.0, with the 0-1:24.2.x readings accepted as fallbacks like on
-//-- the populate import): an increase since the last observation becomes
+//-- Refreshes the held gas rate from the frame's gas counter: the counter
+//-- rides on the M-Bus reading fields 0-1:24.2.1/0-1:24.2.3 (the same codes
+//-- the store collects — the parser maps the channel's device type onto
+//-- 0-1:24.1.0, a constant that must never be tracked as a counter), with
+//-- the legacy direct 0-1:24.1.0 gas field kept as the last fallback:
+//-- an increase since the last observation becomes
 //-- its rate per hour, an unchanged counter keeps the previous rate and a
 //-- decrease (a replaced meter) resets the base. The rate is held between
 //-- gas arrivals so the Actual Graph line does not collapse to zero on
@@ -590,9 +593,9 @@ static void updateGasRate(const loggerTelegramRecord* record, uint32_t receiveTi
   LoggerReceiver* self = &instance;
   float gasM3 = 0.0f;
 
-  if (!findNumericField(record, "0-1:24.1.0", &gasM3) &&
-      !findNumericField(record, "0-1:24.2.1", &gasM3) &&
-      !findNumericField(record, "0-1:24.2.3", &gasM3))
+  if (!findNumericField(record, "0-1:24.2.1", &gasM3) &&
+      !findNumericField(record, "0-1:24.2.3", &gasM3) &&
+      !findNumericField(record, "0-1:24.1.0", &gasM3))
   {
     return;
   }

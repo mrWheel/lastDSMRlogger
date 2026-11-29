@@ -26,7 +26,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v0.6.11";
+static const char* PROG_VERSION = "v0.6.12";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -921,6 +921,17 @@ static void wifiTask(void* argument)
   if (initialised != ESP_OK)
   {
     LOGGER_LOGE(tag, "Wi-Fi stack could not initialise: %s", esp_err_to_name(initialised));
+  }
+
+  //-- The station never dozes: in the default PWR_SAVE mode the radio
+  // sleeps between beacons and the bursty TX of a large SPA asset
+  // transfer (app.js is over 200 KB) backs up until the transfer dies
+  // mid-body. This logger runs on power, so throughput wins over saving.
+  esp_err_t powerSave = esp_wifi_set_ps(WIFI_PS_NONE);
+
+  if (powerSave != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "Wi-Fi power save could not be disabled: %s", esp_err_to_name(powerSave));
   }
 
   //-- The persistent link handlers are registered before the provisioner

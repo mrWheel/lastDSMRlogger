@@ -475,7 +475,31 @@ static esp_err_t sendAsset(httpd_req_t* req, const char* start, const char* end,
   //-- a firmware update.
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_set_type(req, contentType);
-  return httpd_resp_send(req, start, (end - start));
+
+  //-- Chunked transfer keeps every socket write small: on a noisy link one
+  //-- stalled burst then trips the per-send timeout on a single 4 KB chunk
+  //-- instead of abandoning a 200 KB block in one send, and the bytes the
+  //-- browser did receive never have to start over from a retry storm.
+  const size_t chunkSize = 4096u;
+  const char* cursor = start;
+
+  while (cursor < end)
+  {
+    size_t remaining = (size_t)(end - cursor);
+    size_t length = (remaining > chunkSize) ? chunkSize : remaining;
+    esp_err_t result = httpd_resp_send_chunk(req, cursor, (ssize_t)length);
+
+    if (result != ESP_OK)
+    {
+      LOGGER_LOGW(tag, "asset %s transfer stalled after %ld byte(s): %s", req->uri,
+                  (long)(cursor - start), esp_err_to_name(result));
+      return result;
+    }
+
+    cursor += length;
+  }
+
+  return httpd_resp_send_chunk(req, NULL, 0);
 }
 
 //-- --------------------------------------------------------------------------

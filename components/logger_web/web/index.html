@@ -481,17 +481,17 @@
         <canvas id="hoursGraphCanvas" class="graphCanvas"></canvas>
       </div>
       <!-- The table presentation of the same frame: one row per retained
-           period, newest first, with the per-period used/returned kWh and
-           gas m³ the bars are drawn from, plus the row's own money
-           columns: Used (€), Returned (€) and Gas (€) (the quantities
-           against the tariffs the ring stores) and Total (€) (used minus
-           the returned export credit plus gas plus the prorated network
-           amount) — every figure stands on its own row, the table never
+           period, newest first, each quantity directly followed by its own
+           money column — Import (kWh) then Import (€), Export (kWh) then
+           Export (€), Gas (m³) then Gas (€) (the quantities against the
+           tariffs the ring stores) — closing with Total (€) (import minus
+           the export credit plus gas plus the prorated network
+           amount); every figure stands on its own row, the table never
            carries a summed total row. Rows are built by app.js. -->
       <div class="tableWrap" id="hoursGraphTableWrap" hidden>
         <table id="hoursGraphTable">
           <thead>
-            <tr><th>Period</th><th class="valueNumeric">Used (kWh)</th><th class="valueNumeric">Returned (kWh)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Used (€)</th><th class="valueNumeric">Returned (€)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Total (€)</th></tr>
+            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Total (€)</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -520,17 +520,17 @@
         <canvas id="daysGraphCanvas" class="graphCanvas"></canvas>
       </div>
       <!-- The table presentation of the same frame: one row per retained
-           period, newest first, with the per-period used/returned kWh and
-           gas m³ the bars are drawn from, plus the row's own money
-           columns: Used (€), Returned (€) and Gas (€) (the quantities
-           against the tariffs the ring stores) and Total (€) (used minus
-           the returned export credit plus gas plus the prorated network
-           amount) — every figure stands on its own row, the table never
+           period, newest first, each quantity directly followed by its own
+           money column — Import (kWh) then Import (€), Export (kWh) then
+           Export (€), Gas (m³) then Gas (€) (the quantities against the
+           tariffs the ring stores) — closing with Total (€) (import minus
+           the export credit plus gas plus the prorated network
+           amount); every figure stands on its own row, the table never
            carries a summed total row. Rows are built by app.js. -->
       <div class="tableWrap" id="daysGraphTableWrap" hidden>
         <table id="daysGraphTable">
           <thead>
-            <tr><th>Period</th><th class="valueNumeric">Used (kWh)</th><th class="valueNumeric">Returned (kWh)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Used (€)</th><th class="valueNumeric">Returned (€)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Total (€)</th></tr>
+            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Total (€)</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -570,15 +570,18 @@
            the two retained years side by side — used, returned and gas
            each carry a year/value column pair for this year and for the
            year before; a year the ring no longer retains shows dashes.
-           The Total row sums the drawn rows per column, the Balance row
-           nets used against returned. Rows are built by app.js. -->
+           The Total row sums the drawn rows per column; the Balance row
+           prints the single amount of the drawn twelve months: the import
+           amount minus the export amount (the used kWh against the import
+           tariff minus the returned kWh against the export tariff). Rows
+           are built by app.js. -->
       <div class="tableWrap" id="monthsGraphTableWrap" hidden>
         <table id="monthsGraphTable">
           <thead>
             <tr>
               <th rowspan="2">Month</th>
-              <th colspan="4" class="graphGroupHeader">Used (kWh)</th>
-              <th colspan="4" class="graphGroupHeader">Returned (kWh)</th>
+              <th colspan="4" class="graphGroupHeader">Import (kWh)</th>
+              <th colspan="4" class="graphGroupHeader">Export (kWh)</th>
               <th colspan="4" class="graphGroupHeader">Gas (m³)</th>
             </tr>
             <tr>
@@ -590,30 +593,32 @@
           <tbody></tbody>
         </table>
       </div>
-      <!-- The Costs presentation of the same frame, styled after the old
-           DSMRlogger32 history page (assets/oldMonthsCosts.png): per month
+      <!-- The Costs presentation of the same frame, laid out after the old
+           DSMRlogger32 costs page (assets/DSMR32costsView.png): per month
            the money amounts, each the period's quantity times the tariff
-           the ring stores — the electricity amount (the used kWh times the
-           import tariff, what the used energy costs), the export amount
-           (the returned kWh times the export tariff, the credit the
-           delivered-back energy earns, subtracted in the total by the
-           shared periodCostsOf), the gas
-           amount (the gas m³ times the gas tariff) and the
-           network and transport amount the ring stores with the record —
-           the Settings month amount as saved when the record was written
-           (its Netw. column), with
-           the total, each month paired with the same month of the year
-           before. The Advance row prints each half's advance payment: the
-           sum of that column's totals over twelve (the old page's Voorschot
-           Bedrag). Rows are built by app.js. -->
+           the ring stores — Energy (the month's net energy amount, the
+           import and export tariff amounts added together: the used kWh
+           against the import tariff minus the returned kWh against the
+           export tariff), Gas (the gas m³ times the gas tariff) and
+           Netw. (the network and transport amount the ring stores with
+           the record — the Settings month amount as saved when the record
+           was written), closing with the bold euro-signed Total (Energy
+           plus Gas plus Netw., the old page's Totaal) — each month paired
+           with the same month of the year before. The Average monthly
+           amount row prints each half's average monthly amount: the sum
+           of that column's totals over twelve (the old page's Voorschot
+           Bedrag / Gemiddeld Maandbedrag), each label spanning the four
+           columns left of its total so the words always fit on one line
+           while the amount keeps its own Total column. Rows are built by
+           app.js. -->
       <div class="tableWrap" id="monthsGraphCostsTableWrap" hidden>
         <table id="monthsGraphCostsTable">
           <thead>
             <tr>
               <th>Month</th><th class="valueNumeric">Year</th>
-              <th class="valueNumeric">Electra (€)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th>
+              <th class="valueNumeric">Energy</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Netw.</th><th class="valueNumeric">Total</th>
               <th class="valueNumeric">Year</th>
-              <th class="valueNumeric">Electra (€)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th>
+              <th class="valueNumeric">Energy</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Netw.</th><th class="valueNumeric">Total</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -629,12 +634,12 @@
              on and off (see app.js); the watt scale follows the visible
              series only. -->
         <div class="ringRadioGroup" id="actualGraphChecks">
-          <label><span class="phaseSwatch" style="background:#ffc2c2"></span><input type="checkbox" data-series="used" data-phase="0" checked> Used L1</label>
-          <label><span class="phaseSwatch" style="background:#ff453a"></span><input type="checkbox" data-series="used" data-phase="1" checked> Used L2</label>
-          <label><span class="phaseSwatch" style="background:#b4000e"></span><input type="checkbox" data-series="used" data-phase="2" checked> Used L3</label>
-          <label><span class="phaseSwatch" style="background:#a7f3c0"></span><input type="checkbox" data-series="returned" data-phase="0" checked> Returned L1</label>
-          <label><span class="phaseSwatch" style="background:#34c759"></span><input type="checkbox" data-series="returned" data-phase="1" checked> Returned L2</label>
-          <label><span class="phaseSwatch" style="background:#0a7d2c"></span><input type="checkbox" data-series="returned" data-phase="2" checked> Returned L3</label>
+          <label><span class="phaseSwatch" style="background:#ffc2c2"></span><input type="checkbox" data-series="used" data-phase="0" checked> Import L1</label>
+          <label><span class="phaseSwatch" style="background:#ff453a"></span><input type="checkbox" data-series="used" data-phase="1" checked> Import L2</label>
+          <label><span class="phaseSwatch" style="background:#b4000e"></span><input type="checkbox" data-series="used" data-phase="2" checked> Import L3</label>
+          <label><span class="phaseSwatch" style="background:#a7f3c0"></span><input type="checkbox" data-series="returned" data-phase="0" checked> Export L1</label>
+          <label><span class="phaseSwatch" style="background:#34c759"></span><input type="checkbox" data-series="returned" data-phase="1" checked> Export L2</label>
+          <label><span class="phaseSwatch" style="background:#0a7d2c"></span><input type="checkbox" data-series="returned" data-phase="2" checked> Export L3</label>
         </div>
         <button id="refreshActualGraph" type="button">Refresh</button>
       </div>

@@ -1135,16 +1135,16 @@ footer
   white-space: nowrap;
 }
 
-/* Group caption of the months comparison table: the Used / Returned / Gas
+/* Group caption of the months comparison table: the Import / Export / Gas
    titles centre over the two-year column sets they span. */
 .graphGroupHeader
 {
   text-align: center;
 }
 
-/* The Total, Balance and Advance rows closing the months tables: bold
-   over a hairline, like the summary rows of the old DSMRlogger32 history
-   pages. */
+/* The Total, Balance and Average monthly amount rows closing the months
+   tables: bold over a hairline, like the summary rows of the old
+   DSMRlogger32 history pages. */
 #monthsGraphTable tr.tableFooterRow td,
 #monthsGraphCostsTable tr.tableFooterRow td
 {
@@ -1156,13 +1156,28 @@ footer
    stays visible inside the card. The tables spread over the full card
    width with a fixed layout (the twelve value columns and the month
    column share it equally), the digits ride a reduced size and padding
-   that follows the viewport width, the headers and the Advance labels
-   wrap over two lines instead of widening the table, and what a very
-   narrow screen still cannot show clips inside its own cell. */
+   that follows the viewport width, the headers wrap instead of widening
+   the table, and what a very narrow screen still cannot show clips
+   inside its own cell. */
 #monthsGraphTable,
 #monthsGraphCostsTable
 {
   table-layout: fixed;
+}
+
+/* The Average monthly amount labels of the Costs footer span the four
+   columns of their half: keep the words on one line (the amount itself
+   keeps its own single Total column). */
+#monthsGraphCostsTable tr.tableFooterRow td[colspan]
+{
+  white-space: nowrap;
+}
+
+/* The Costs Total columns ride bold beside their euro sign, like the
+   Totaal column of the old DSMRlogger32 costs page. */
+#monthsGraphCostsTable td.graphMoneyTotal
+{
+  font-weight: 700;
 }
 
 #monthsGraphTable th,
