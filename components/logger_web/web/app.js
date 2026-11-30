@@ -3487,7 +3487,8 @@ function ringEditViewOpened()
 // showPeriodGraphView): Graph draws the canvas above, Table lists the very
 // same per-period amounts as a newest-first table (period, each quantity
 // followed by its own money column — Import (kWh) and Import (€), Export
-// (kWh) and Export (€), Gas (m³) and Gas (€), closing with Total (€) —
+// (kWh) and Export (€), Gas (m³) and Gas (€), the four-decimal Netw. (€)
+// share, closing with Total (€) —
 // per row, never a summed row),
 // built by renderPeriodGraphTable from the
 // cached frame — like the old DSMRlogger32 history tables. The months
@@ -3722,9 +3723,10 @@ function periodGraphTableLabel(ring, key)
 // side: Import (kWh) then Import (€) (the imported kWh against the import
 // tariff), Export (kWh) then Export (€) (the exported kWh against the
 // export tariff, a positive compensation), Gas (m³) then Gas (€) (the gas
-// m³ against the gas tariff) and closing with Total (€) (import minus the
-// export credit plus gas plus the prorated network amount the ring
-// stores with the record). Every figure stands
+// m³ against the gas tariff), the Netw. (€) column of the prorated network
+// amount the ring stores with the record (four decimals, the share is
+// small) and closing with Total (€) (import minus the
+// export credit plus gas plus that network amount). Every figure stands
 // on its own row; no row sums the table. The months view's table is the
 // two-year comparison built by renderMonthsCompareTable. Rows are built
 // with textContent only.
@@ -3753,6 +3755,9 @@ function renderPeriodGraphTable(viewId)
 
     //-- Each quantity is followed by its own money amount, so the two
     // Import columns and the two Export columns stand next to each other.
+    // The network share prints over four decimals: the day's or hour's
+    // prorated slice of the monthly amount is small and the columns are
+    // read against the Total, where it is part of the sum.
     const cells = [
       periodGraphTableLabel(config.ring, record.key),
       (typeof record.used === "number") ? record.used.toFixed(3) : "-",
@@ -3761,6 +3766,7 @@ function renderPeriodGraphTable(viewId)
       graphCellNumber(costs.exported, 2),
       (typeof record.gas === "number") ? record.gas.toFixed(3) : "-",
       graphCellNumber(costs.gas, 2),
+      graphCellNumber(costs.netw, 4),
       graphCellNumber(costs.total, 2),
     ];
 
@@ -4073,10 +4079,11 @@ function periodGraphWindow(viewId, records)
 // the value columns (everything but the leading label) align right so the
 // digits of successive periods line up. A cell is plain text or an object
 // {text, colspan, cls} for the footer rows that merge several columns
-// (the single Balance amount, the Average monthly amount labels) and for
+// (the Average monthly amount labels of the Costs table) and for
 // cells that carry an extra style (the bold Costs totals). A footer row
-// (the Total, Balance and Average monthly amount rows of the months
-// tables) gets the .tableFooterRow style.
+// (the Totals, Difference Import/Export and Average monthly usage rows
+// of the months comparison table, the Average monthly amount row of the
+// Costs table) gets the .tableFooterRow style.
 function appendGraphTableRow(tbody, cells, footer)
 {
   const row = document.createElement("tr");
@@ -4162,12 +4169,12 @@ function monthsTableParts(key)
 // top, every row showing used, returned and gas twice — this month and
 // the same month one year back (the partner is looked up over all
 // retained records, so the year-ago months may live outside the window);
-// a year the ring no longer retains shows dashes. The Total row sums the
-// drawn rows column by column; the Balance row prints one single amount
-// for the drawn twelve months: the import amount minus the export amount
-// (the used kWh against the import tariff minus the returned kWh against
-// the export tariff, from the shared money formula). Rows are built with
-// textContent only.
+// a year the ring no longer retains shows dashes. The Totals row sums
+// the drawn rows column by column; the Difference Import/Export row
+// prints the net amount per year pair (the import total minus the export
+// total, signs kept: a net export prints with its minus sign); the
+// Average monthly usage row divides those nets and both gas totals by
+// twelve. Rows are built with textContent only.
 function renderMonthsCompareTable()
 {
   const tbody = el.monthsGraphTable.tBodies[0];
@@ -4177,11 +4184,6 @@ function renderMonthsCompareTable()
   const drawn = periodGraphWindow("monthsGraph", records).slice().reverse();
 
   const totals = {used: 0, returned: 0, gas: 0, yearAgoUsed: 0, yearAgoReturned: 0, yearAgoGas: 0};
-
-  //-- Balance amount of the drawn twelve months (null until a month
-  // carries at least one tariff): the import amount minus the export
-  // amount, gas and network not part of the balance.
-  let balanceEuro = null;
 
   const addTo = (value) => ((typeof value === "number") && Number.isFinite(value)) ? value : 0;
 
@@ -4204,18 +4206,6 @@ function renderMonthsCompareTable()
     totals.yearAgoReturned += addTo(previous ? previous.returned : null);
     totals.yearAgoGas += addTo(previous ? previous.gas : null);
 
-    //-- Month's share of the Balance amount: the used kWh against the
-    // import tariff minus the returned kWh against the export tariff; a
-    // month whose record carries neither tariff simply does not
-    // contribute.
-    const electra = monthsElectraEuro(record);
-    const exported = monthsExportEuro(record);
-
-    if ((electra !== null) || (exported !== null))
-    {
-      balanceEuro = (balanceEuro || 0) + (electra || 0) - (exported || 0);
-    }
-
     appendGraphTableRow(tbody,
     [
       parts.monthName,
@@ -4230,18 +4220,38 @@ function renderMonthsCompareTable()
 
   appendGraphTableRow(tbody,
   [
-    "Total",
+    "Totals",
     "", graphCellNumber(totals.used, 3), "", graphCellNumber(totals.yearAgoUsed, 3),
     "", graphCellNumber(totals.returned, 3), "", graphCellNumber(totals.yearAgoReturned, 3),
     "", graphCellNumber(totals.gas, 3), "", graphCellNumber(totals.yearAgoGas, 3),
   ], true);
 
-  //-- One single Balance amount for the drawn twelve months, spanning the
-  // value columns and right aligned at the end of the row.
+  //-- Net amount per year pair of the drawn twelve months: the import
+  // total minus the export total (signs kept, a net export prints with
+  // its minus sign); both figures sit under the Import value columns.
   appendGraphTableRow(tbody,
   [
-    "Balance (12 months, €)",
-    {text: graphCellNumber(balanceEuro, 2) + (balanceEuro === null ? "" : " €"), colspan: 12},
+    "Difference Import/Export",
+    "", graphCellNumber(totals.used - totals.returned, 3),
+    "", graphCellNumber(totals.yearAgoUsed - totals.yearAgoReturned, 3),
+    "", "", "", "",
+    "", "", "", "",
+  ], true);
+
+  //-- Average monthly usage: each net amount and each gas total of the
+  // drawn twelve months divided by twelve. The row keeps the sketched
+  // places: the current-year net under the Import value column, the
+  // year-ago net under the Export value column, the gas averages under
+  // their own value columns.
+  appendGraphTableRow(tbody,
+  [
+    "Average monthly usage",
+    "", graphCellNumber((totals.used - totals.returned) / 12, 3),
+    "", "",
+    "", graphCellNumber((totals.yearAgoUsed - totals.yearAgoReturned) / 12, 3),
+    "", "",
+    "", graphCellNumber(totals.gas / 12, 3),
+    "", graphCellNumber(totals.yearAgoGas / 12, 3),
   ], true);
 }
 

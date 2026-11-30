@@ -1142,6 +1142,63 @@ footer
   text-align: center;
 }
 
+/* Thin vertical divider between the Import / Export / Gas column
+   groups, running over the whole table: the cells that open a group
+   carry a left border (the header's first row counts its four group
+   cells, its second row the twelve column cells; body rows count all
+   thirteen cells, summary rows included). */
+#monthsGraphTable thead tr:first-child th:nth-child(2),
+#monthsGraphTable thead tr:first-child th:nth-child(3),
+#monthsGraphTable thead tr:first-child th:nth-child(4),
+#monthsGraphTable thead tr:nth-child(2) th:nth-child(1),
+#monthsGraphTable thead tr:nth-child(2) th:nth-child(5),
+#monthsGraphTable thead tr:nth-child(2) th:nth-child(9),
+#monthsGraphTable tbody td:nth-child(2),
+#monthsGraphTable tbody td:nth-child(6),
+#monthsGraphTable tbody td:nth-child(10)
+{
+  border-left: 1px solid var(--hairline);
+}
+
+/* Thin vertical dividers of the Hours and Days tables, running over the
+   whole table: one behind the Period column, then the quantity/money
+   pairs split at the openers of the Gas (m³), Netw. (€) and Total (€)
+   columns — between Export and Gas, between Gas and Netw. and between
+   Netw. and Total. */
+#hoursGraphTable th:nth-child(2),
+#hoursGraphTable td:nth-child(2),
+#hoursGraphTable th:nth-child(6),
+#hoursGraphTable td:nth-child(6),
+#hoursGraphTable th:nth-child(8),
+#hoursGraphTable td:nth-child(8),
+#hoursGraphTable th:nth-child(9),
+#hoursGraphTable td:nth-child(9),
+#daysGraphTable th:nth-child(2),
+#daysGraphTable td:nth-child(2),
+#daysGraphTable th:nth-child(6),
+#daysGraphTable td:nth-child(6),
+#daysGraphTable th:nth-child(8),
+#daysGraphTable td:nth-child(8),
+#daysGraphTable th:nth-child(9),
+#daysGraphTable td:nth-child(9)
+{
+  border-left: 1px solid var(--hairline);
+}
+
+/* The Costs table's dividers: one behind the Month column (in the
+   Average monthly amount row its merged first label opens that split
+   too) and one separating the drawn month's Total from the year-ago
+   half (the header and data rows count their eleven cells; the footer
+   row counts five, its second label opening that half). */
+#monthsGraphCostsTable thead th:nth-child(2),
+#monthsGraphCostsTable tbody td:nth-child(2),
+#monthsGraphCostsTable thead th:nth-child(7),
+#monthsGraphCostsTable tbody td:nth-child(7),
+#monthsGraphCostsTable tr.tableFooterRow td:nth-child(4)
+{
+  border-left: 1px solid var(--hairline);
+}
+
 /* The Total, Balance and Average monthly amount rows closing the months
    tables: bold over a hairline, like the summary rows of the old
    DSMRlogger32 history pages. */

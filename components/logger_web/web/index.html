@@ -484,14 +484,16 @@
            period, newest first, each quantity directly followed by its own
            money column — Import (kWh) then Import (€), Export (kWh) then
            Export (€), Gas (m³) then Gas (€) (the quantities against the
-           tariffs the ring stores) — closing with Total (€) (import minus
-           the export credit plus gas plus the prorated network
+           tariffs the ring stores), the Netw. (€) column of the prorated
+           network amount the total closes with (four decimals, the share
+           is small) — closing with Total (€) (import minus
+           the export credit plus gas plus that network
            amount); every figure stands on its own row, the table never
            carries a summed total row. Rows are built by app.js. -->
       <div class="tableWrap" id="hoursGraphTableWrap" hidden>
         <table id="hoursGraphTable">
           <thead>
-            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Total (€)</th></tr>
+            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -523,14 +525,16 @@
            period, newest first, each quantity directly followed by its own
            money column — Import (kWh) then Import (€), Export (kWh) then
            Export (€), Gas (m³) then Gas (€) (the quantities against the
-           tariffs the ring stores) — closing with Total (€) (import minus
-           the export credit plus gas plus the prorated network
+           tariffs the ring stores), the Netw. (€) column of the prorated
+           network amount the total closes with (four decimals, the share
+           is small) — closing with Total (€) (import minus
+           the export credit plus gas plus that network
            amount); every figure stands on its own row, the table never
            carries a summed total row. Rows are built by app.js. -->
       <div class="tableWrap" id="daysGraphTableWrap" hidden>
         <table id="daysGraphTable">
           <thead>
-            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Total (€)</th></tr>
+            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -570,11 +574,11 @@
            the two retained years side by side — used, returned and gas
            each carry a year/value column pair for this year and for the
            year before; a year the ring no longer retains shows dashes.
-           The Total row sums the drawn rows per column; the Balance row
-           prints the single amount of the drawn twelve months: the import
-           amount minus the export amount (the used kWh against the import
-           tariff minus the returned kWh against the export tariff). Rows
-           are built by app.js. -->
+           The Totals row sums the drawn rows per column; the Difference
+           Import/Export row prints the net amount per year (the import
+           total minus the export total); the Average monthly usage row
+           divides those nets and both gas totals by twelve. Rows are
+           built by app.js. -->
       <div class="tableWrap" id="monthsGraphTableWrap" hidden>
         <table id="monthsGraphTable">
           <thead>
