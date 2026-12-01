@@ -195,10 +195,14 @@ esp_err_t loggerTariffsAggregate(time_t from, time_t to, loggerTariffResolution_
 //-- 0-0:96.14.0, passed in by the store with the snapshot's counters) picks
 //-- which of the two manual prices of a direction applies; a meter that
 //-- names no active tariff (0) prices like tariff 1. The amounts accumulate
-//-- inside the current period (they restart when a new period opens or after
-//-- a reboot, as the staged record is rewritten anyway).
+//-- inside the current period: a new period starts from nothing, and a
+//-- reboot inside an open period continues the amounts the ring already
+//-- holds for the period (the store hands that row in as periodRecord on
+//-- the period's first snapshot since boot; NULL means the ring holds
+//-- nothing and the amounts start from zero).
 void loggerTariffsMeterAmountCalculator(loggerMeterRing_t ring, uint64_t ringKey,
-                                        uint8_t tariffIndicator, loggerMeterRecord* record);
+                                        uint8_t tariffIndicator, loggerMeterRecord* record,
+                                        const loggerMeterRecord* periodRecord);
 
 //-- --------------------------------------------------------------------------
 //-- MQTT topic and timestamp helpers

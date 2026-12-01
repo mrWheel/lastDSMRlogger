@@ -1777,12 +1777,17 @@ static uint64_t nextPeriodKey(loggerMeterRing_t ring, uint64_t key)
 
 //-- Emits one period graph frame under a caller-chosen type name: one line
 //-- per retained period (except the oldest) with the per-period
-//-- used/returned kWh and gas m³ plus that period's three tariff amounts
-//-- in EUR under the direction rubrics ti (import), te (export) and tG
-//-- (gas) (the fictional billing figures while no calculator is registered,
-//-- as the RingFile table prints them) and its stored network and transport
-//-- amount under the rubric nc, oldest first, plus the ring's
-//-- selector name as the walk echoed it.
+//-- used/returned kWh and gas m³ plus that period's three direction amounts
+//-- in EUR under the rubrics ti (import), te (export) and tG (gas) — the
+//-- figures the tariff calculator valued minute by minute against the
+//-- tariff active at each instant (the fictional billing figures while no
+//-- calculator is registered, as the RingFile table prints them) — and its
+//-- stored network and transport amount under the rubric nc, oldest first,
+//-- plus the ring's selector name as the walk echoed it. The two
+//-- electricity rubrics print on five decimals so the Hours and Days
+//-- tables can back-calculate the tariff the period was valued with
+//-- (amount ÷ kWh) on four decimals from full stored precision, and nc on
+//-- the four decimals its Netw. column reads.
 static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, const char* typeName)
 {
   PeriodGraphCollect* collect = calloc(1u, sizeof *collect);
@@ -1828,7 +1833,7 @@ static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, co
 
     sbAppendFmt(sb,
                 "%s{\"key\":%" PRIu64 ",\"used\":%.3f,\"returned\":%.3f,\"gas\":%.3f"
-                ",\"ti\":%.2f,\"te\":%.2f,\"tG\":%.2f,\"nc\":%.2f}",
+                ",\"ti\":%.5f,\"te\":%.5f,\"tG\":%.2f,\"nc\":%.4f}",
                 (emitted > 0u) ? "," : "", collect->keys[index - 1u], usedKwh, returnedKwh, gasM3,
                 newer->tariffAmountImportEuro, newer->tariffAmountExportEuro,
                 newer->tariffAmountGasEuro, newer->networkCostsEuro);

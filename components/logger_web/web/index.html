@@ -482,9 +482,12 @@
       </div>
       <!-- The table presentation of the same frame: one row per retained
            period, newest first, each quantity directly followed by its own
-           money column — Import (kWh) then Import (€), Export (kWh) then
-           Export (€), Gas (m³) then Gas (€) (the quantities against the
-           tariffs the ring stores), the Netw. (€) column of the prorated
+           money column — Import (kWh) then Import (€) (the EUR amount the
+           ring stores) then the electricity import tariff the period was
+           valued with (amount ÷ kWh, four decimals), Export (kWh) then
+           Export (€) then the electricity export tariff (amount ÷ kWh),
+           Gas (m³) then Gas (€) (the amounts the
+           ring stores), the Netw. (€) column of the prorated
            network amount the total closes with (four decimals, the share
            is small) — closing with Total (€) (import minus
            the export credit plus gas plus that network
@@ -493,7 +496,7 @@
       <div class="tableWrap" id="hoursGraphTableWrap" hidden>
         <table id="hoursGraphTable">
           <thead>
-            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th></tr>
+            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Import (€/kWh)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Export (€/kWh)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -523,9 +526,12 @@
       </div>
       <!-- The table presentation of the same frame: one row per retained
            period, newest first, each quantity directly followed by its own
-           money column — Import (kWh) then Import (€), Export (kWh) then
-           Export (€), Gas (m³) then Gas (€) (the quantities against the
-           tariffs the ring stores), the Netw. (€) column of the prorated
+           money column — Import (kWh) then Import (€) (the EUR amount the
+           ring stores) then the electricity import tariff the period was
+           valued with (amount ÷ kWh, four decimals), Export (kWh) then
+           Export (€) then the electricity export tariff (amount ÷ kWh),
+           Gas (m³) then Gas (€) (the amounts the
+           ring stores), the Netw. (€) column of the prorated
            network amount the total closes with (four decimals, the share
            is small) — closing with Total (€) (import minus
            the export credit plus gas plus that network
@@ -534,7 +540,7 @@
       <div class="tableWrap" id="daysGraphTableWrap" hidden>
         <table id="daysGraphTable">
           <thead>
-            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th></tr>
+            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Import (€/kWh)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Export (€/kWh)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th></tr>
           </thead>
           <tbody></tbody>
         </table>

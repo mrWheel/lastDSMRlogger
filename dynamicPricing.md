@@ -1,7 +1,7 @@
 # Dynamic pricing with lastDSMRlogger
 
-fileVersion: [4] - 23-11-2026 - 22:35
-Buildnumber: 4 - Last update-date: 23-11-2026
+fileVersion: [6] - 01-12-2026 - 12:43
+Buildnumber: 5 - Last update-date: 2026-12-01
 
 Who is this for: users who want the logger to show real energy costs (and the
 current kWh price) instead of fixed manual prices, and who are comfortable
@@ -56,24 +56,40 @@ flash volume and uses it to price the energy your meter reports.
 - The amounts become visible in the **Show RingFile** view
   (columns **Import €**, **Export €**, **Gas €**, **Netw. €**), in the
   **Hours** and **Days** views under **Presentation: Table** (the row's
-  own **Used (€)**, **Returned (€)**, **Gas (€)** and **Total (€)**
+  own **Import (€)**, **Import (€/kWh)**, **Export (€)**,
+  **Export (€/kWh)**, **Gas (€)**, **Netw. (€)** and **Total (€)**
   columns beside the quantities — every figure per row, these tables
   carry no summed rows) and in the
   **Months** view under **Presentation: Costs** (Electra, Export, Gas,
   Netw., Total
-  and the advance amount). Every money column shares one formula:
-  total = used kWh × import price − returned kWh × export price + gas
+  and the advance amount). The money columns print the EUR amounts stored
+  with the record exactly as the calculator valued them minute by minute,
+  so they are exact for fixed and variable tariffs alike — the sum behind
+  every column is the documented rule
+  used kWh × import price − returned kWh × export price + gas
   m³ × gas price + the record's prorated network amount (the Total
   subtracts the Export credit, and the Netw. column prints the network
   amount stored with the record — the fixed
   monthly **Network & transport costs** setting as it was when the record
-  was written). All prices — the manual Settings fields and the published
+  was written). The two **€/kWh** columns of the Hours and Days tables
+  show the tariff the period was valued with, back-calculated as stored
+  amount ÷ kWh on four decimals: under a fixed tariff that is the manual
+  price itself, under a variable tariff the **energy-weighted mean** of
+  the quarter-hour intervals that made up the period (a quarter hour that
+  used much energy against price X weighs more than a quiet one against
+  price Y); a dash prints when the direction saw no kWh. A reboot inside an
+  open period continues the stored amounts (the calculator seeds from the
+  ring's row for the period on its first snapshot after boot); energy used
+  while the logger was down stays unpriced and the minutes that were still
+  staged when the device died are lost, which is accepted. All prices — the manual Settings fields and the published
   feed prices alike — are positive amounts (per kWh, gas per m³); the
   export price is the net compensation received per delivered-back kWh,
   which the tables net as a credit. A `populate` import whose file carries no `ti`, `te`, `tg`
   or `nc` column (or leaves those values blank) stores them anyway: the
-  tariff amounts as the average tariffs of the manual **Tariff 1** prices
-  and the network costs prorated from the Settings month amount.
+  tariff amounts as the period's usage times the manual **Tariff 1**
+  prices (the usage is the counter difference with the directly
+  consecutive line in the file; a line without such a neighbour keeps
+  0.00) and the network costs prorated from the Settings month amount.
 
 The **Tariffs** view lists the stored schedule (it reads
 `GET /api/v3/tariffs?from=&to=&resolution=raw`); the interval that is

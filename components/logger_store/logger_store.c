@@ -143,6 +143,13 @@ static const char* tag = "meterStore";
 //-- once at boot (see loggerStoreSetTariffCalculator).
 static loggerStoreTariffCalculator tariffCalculator = NULL;
 
+//-- Period key the store task last handed to the calculator per ring (0 is
+//-- no key): on the first snapshot of a key the store looks the key up in
+//-- the ring and hands the row it finds (if any) to the calculator as the
+//-- period's seed, so a reboot inside an open period continues the amounts
+//-- the ring holds instead of restarting them from zero.
+static uint64_t calculatorPeriodKey[LOGGER_RING_COUNT];
+
 //-- Manual synchronisation request (the console's sync command): the flag
 //-- forces the next snapshot to commit all rings regardless of the interval,
 //-- the semaphore wakes the store task from its minute sleep so the commit
@@ -2553,6 +2560,310 @@ static const char* populateModeName(loggerPopulateMode_t mode)
   }
 }
 
+//-- Days of a 2-digit year (20YY) calendar, leap years included: the carry
+//-- rule the populate pair test uses to recognise directly consecutive
+//-- periods (the same calendar the graph frame walk steps on).
+static uint8_t importDaysInMonth(uint8_t year2, uint8_t month)
+{
+  static const uint8_t daysPerMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+
+  if ((month < 1u) || (month > 12u))
+  {
+    return 31u;
+  }
+
+  if ((month == 2u) && (((2000u + year2) % 4u) == 0u) &&
+      ((((2000u + year2) % 100u) != 0u) || (((2000u + year2) % 400u) == 0u)))
+  {
+    return 29u;
+  }
+
+  return daysPerMonth[month - 1u];
+}
+
+//-- The ring key of the period directly after one import key (YYMMDDhh,
+//-- YYMMDD or YYMM with the century stripped): two import lines name
+//-- directly consecutive periods when the older key's successor is the
+//-- newer key, the same step the graph frame uses to pair its bars.
+static uint64_t importNextPeriodKey(loggerMeterRing_t ring, uint64_t key)
+{
+  if (ring == LOGGER_RING_MONTHS)
+  {
+    uint64_t month = (key % 100u) + 1u;
+    uint64_t year2 = key / 100u;
+
+    if (month > 12u)
+    {
+      month = 1u;
+      year2 = (year2 + 1u) % 100u;
+    }
+
+    return (year2 * 100u) + month;
+  }
+
+  uint64_t hour = 0u;
+
+  if (ring == LOGGER_RING_HOURS)
+  {
+    hour = key % 100u;
+    key /= 100u;
+  }
+
+  uint64_t day = key % 100u;
+  uint64_t month = (key / 100u) % 100u;
+  uint64_t year2 = key / 10000u;
+
+  if (ring == LOGGER_RING_HOURS)
+  {
+    hour++;
+
+    if (hour > 23u)
+    {
+      hour = 0u;
+      day++;
+    }
+  }
+  else
+  {
+    day++;
+  }
+
+  if (day > importDaysInMonth((uint8_t)year2, (uint8_t)month))
+  {
+    day = 1u;
+    month++;
+
+    if (month > 12u)
+    {
+      month = 1u;
+      year2 = (year2 + 1u) % 100u;
+    }
+  }
+
+  if (ring == LOGGER_RING_HOURS)
+  {
+    return (((year2 * 100u) + month) * 100u + day) * 100u + hour;
+  }
+
+  return ((year2 * 100u) + month) * 100u + day;
+}
+
+//-- An import line parsed but not written yet. The import reads one line
+//-- ahead so a row whose ti, te or tg value is blank can still be valued
+//-- from the counters of the line beside it (files run newest first as
+//-- often as oldest first, so either neighbour may supply the pair).
+typedef struct
+{
+  bool valid;
+  uint64_t timeStamp;
+  loggerMeterRecord record;
+  bool missingImport;
+  bool missingExport;
+  bool missingGas;
+  char keyText[STORE_IMPORT_LINE_BYTES];
+} ImportPendingRow;
+
+//-- Values the blank period amounts of a freshly parsed line from its
+//-- neighbour in the file: when the two name directly consecutive periods,
+//-- the newer row's usage per direction is the counter difference of the
+//-- pair and a blank amount costs that usage times the manual tariff 1
+//-- price (an imported line names no tariff indicator, so it prices like
+//-- tariff 1; minutes of the past are not repriced against the dynamic
+//-- table here — every minute the logger saw live was already valued by
+//-- the calculator the instant it arrived). A blank the pair cannot
+//-- explain keeps no figure at all: the history simply does not carry one.
+static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending,
+                               bool* currentMissingImport, bool* currentMissingExport,
+                               bool* currentMissingGas, loggerMeterRecord* current,
+                               uint64_t currentTimeStamp, const loggerSettingsConfig* settings)
+{
+  uint64_t pendingKey = 0u;
+  uint64_t currentKey = 0u;
+
+  if (!meterRingKey(&rings[ring], pending->timeStamp, &pendingKey) ||
+      !meterRingKey(&rings[ring], currentTimeStamp, &currentKey))
+  {
+    return;
+  }
+
+  bool pendingIsNewer = (importNextPeriodKey(ring, currentKey) == pendingKey);
+  bool currentIsNewer = (importNextPeriodKey(ring, pendingKey) == currentKey);
+
+  if (!pendingIsNewer && !currentIsNewer)
+  {
+    return;
+  }
+
+  const loggerMeterRecord* newer = pendingIsNewer ? &pending->record : current;
+  const loggerMeterRecord* older = pendingIsNewer ? current : &pending->record;
+
+  float usedKwh = (newer->energyDeliveredTariff1Kwh + newer->energyDeliveredTariff2Kwh) -
+                  (older->energyDeliveredTariff1Kwh + older->energyDeliveredTariff2Kwh);
+  float returnedKwh = (newer->energyReturnedTariff1Kwh + newer->energyReturnedTariff2Kwh) -
+                      (older->energyReturnedTariff1Kwh + older->energyReturnedTariff2Kwh);
+  float gasM3 = newer->gasDeliveredM3 - older->gasDeliveredM3;
+
+  //-- Counters never fall: a negative difference is not use (the graph
+  //-- walk drops such pairs too), so it values as nothing.
+  if (usedKwh < 0.0f)
+  {
+    usedKwh = 0.0f;
+  }
+
+  if (returnedKwh < 0.0f)
+  {
+    returnedKwh = 0.0f;
+  }
+
+  if (gasM3 < 0.0f)
+  {
+    gasM3 = 0.0f;
+  }
+
+  if (pendingIsNewer)
+  {
+    if (pending->missingImport)
+    {
+      pending->record.tariffAmountImportEuro = usedKwh * settings->tariff1ImportPricePerKwh;
+      pending->missingImport = false;
+    }
+
+    if (pending->missingExport)
+    {
+      pending->record.tariffAmountExportEuro = returnedKwh * settings->tariff1ExportPricePerKwh;
+      pending->missingExport = false;
+    }
+
+    if (pending->missingGas)
+    {
+      pending->record.tariffAmountGasEuro = gasM3 * settings->tariffGasPricePerM3;
+      pending->missingGas = false;
+    }
+  }
+  else
+  {
+    if (*currentMissingImport)
+    {
+      current->tariffAmountImportEuro = usedKwh * settings->tariff1ImportPricePerKwh;
+      *currentMissingImport = false;
+    }
+
+    if (*currentMissingExport)
+    {
+      current->tariffAmountExportEuro = returnedKwh * settings->tariff1ExportPricePerKwh;
+      *currentMissingExport = false;
+    }
+
+    if (*currentMissingGas)
+    {
+      current->tariffAmountGasEuro = gasM3 * settings->tariffGasPricePerM3;
+      *currentMissingGas = false;
+    }
+  }
+}
+
+//-- Blanks no pair could explain land without a figure: a plain zero the
+//-- money columns print as such and the tariff columns answer with a dash.
+static void zeroPendingImportAmounts(ImportPendingRow* pending)
+{
+  if (pending->missingImport)
+  {
+    pending->record.tariffAmountImportEuro = 0.0f;
+  }
+
+  if (pending->missingExport)
+  {
+    pending->record.tariffAmountExportEuro = 0.0f;
+  }
+
+  if (pending->missingGas)
+  {
+    pending->record.tariffAmountGasEuro = 0.0f;
+  }
+}
+
+//-- Writes one parsed and valued import line into the ring (update mode
+//-- revises keys the ring already stores, merge and overwrite modes let
+//-- ringFileEdit backfill historical periods), counts the outcome into the
+//-- result and names the first refusal.
+static esp_err_t storeImportedRow(loggerMeterRing_t ring, uint64_t timeStamp,
+                                  const loggerMeterRecord* record, const char* keyText,
+                                  loggerPopulateMode_t mode, loggerStoreImportResult* result)
+{
+  esp_err_t edited;
+
+  if (mode == LOGGER_POPULATE_UPDATE)
+  {
+    //-- Update mode never adds a period: only keys the ring already
+    //-- stores get their values revised, everything else is refused.
+    uint64_t usedKey = 0u;
+    ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
+    MeterRingEntry stored;
+
+    if ((ringFileGranularityFromSchemaId(rings[ring].schemaId, &granularity) != ESP_OK) ||
+        (ringFileTimeStampToUsedKey(timeStamp, granularity, &usedKey) != ESP_OK))
+    {
+      edited = ESP_ERR_INVALID_ARG;
+    }
+    else
+    {
+      edited = ringFileReadByKey(rings[ring].handle, usedKey, &stored);
+
+      if (edited == ESP_OK)
+      {
+        edited = ringFileEdit(rings[ring].handle, timeStamp, record);
+      }
+    }
+  }
+  else
+  {
+    //-- ringFileEdit backfills historical periods (ringFileAdd would refuse
+    //-- anything older than the newest stored bucket) and keeps its
+    //-- position when the period is already active.
+    edited = ringFileEdit(rings[ring].handle, timeStamp, record);
+  }
+
+  if (edited == ESP_OK)
+  {
+    result->bucketsWritten++;
+  }
+  else
+  {
+    result->bucketsRefused++;
+
+    if (result->firstError[0] == '\0')
+    {
+      snprintf(result->firstError, sizeof result->firstError, "key %.20s refused: %s", keyText,
+               importErrName(edited));
+    }
+  }
+
+  return edited;
+}
+
+//-- Overwrite mode empties the ring just before the first line lands, so
+//-- an import that never reaches a valid data line leaves the ring
+//-- untouched. One-shot: a later call (the last line's flush) does nothing.
+static esp_err_t ensureImportRingCleared(loggerMeterRing_t ring, loggerPopulateMode_t mode,
+                                         bool* ringCleared, loggerStoreImportResult* result)
+{
+  if ((mode != LOGGER_POPULATE_OVERWRITE) || *ringCleared)
+  {
+    return ESP_OK;
+  }
+
+  *ringCleared = true;
+  esp_err_t cleared = ringFileClear(rings[ring].handle);
+
+  if (cleared != ESP_OK)
+  {
+    snprintf(result->firstError, sizeof result->firstError, "could not clear the ring: %s",
+             importErrName(cleared));
+  }
+
+  return cleared;
+}
+
 //-- The import itself, executed on the dedicated import task with the
 //-- arguments validated by the public wrapper.
 static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath,
@@ -2578,9 +2889,11 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
 
   //-- The stored settings name the tariffs and the network amount that
   //-- value every line whose ti, te, tg or nc value is blank or missing:
-  //-- the manual tariff 1 prices (the way a meter that names no active
-  //-- tariff prices) and the network and transport month amount prorated
-  //-- to the ring's period. Read once for the whole import.
+  //-- the blank tariff amounts become the period's usage times the manual
+  //-- tariff 1 prices (the way a meter that names no active tariff prices;
+  //-- the usage comes from the counters of the line beside it in the file,
+  //-- see completeImportPair), and the blank network amount the month
+  //-- amount prorated to the ring's period. Read once for the whole import.
   loggerSettingsConfig settings;
   bool haveSettings = (loggerSettingsLoad(&settings) == ESP_OK);
 
@@ -2593,6 +2906,12 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
   bool ringCleared = false;
   esp_err_t outcome = ESP_OK;
   char line[STORE_IMPORT_LINE_BYTES];
+
+  //-- The parsed line waiting one step for its pair (see completeImportPair):
+  //-- blank ti/te/tg values are valued from the counters of the line beside
+  //-- them in the file before the row lands.
+  ImportPendingRow pending;
+  memset(&pending, 0, sizeof pending);
 
   while (fgets(line, sizeof line, file) != NULL)
   {
@@ -2655,13 +2974,16 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
       //-- A header that names no known value column is almost always a
       //-- hand-written file using its own rubrics (EDT1, GDT, ...): the
       //-- import still lands every period, but every counter as 0.0 (the
-      //-- four amounts are still computed from the settings). Warn loudly
-      //-- instead of letting a ring silently fill with zeros.
+      //-- amounts are still derived: nc from the settings, ti/te/tg from
+      //-- usage times the manual prices where a consecutive period is
+      //-- present — which usage-less zero-counters answer as 0.00 too).
+      //-- Warn loudly instead of letting a ring silently fill with zeros.
       if (mappedColumns == 0u)
       {
         LOGGER_LOGW(tag,
                     "populate %s ring from %s: no value column of the header is known, every "
-                    "counter imports as 0.0 (ti, te, tg and nc are computed from the settings)",
+                    "counter imports as 0.0 (nc comes from the settings, ti/te/tg from usage "
+                    "times the manual prices where a consecutive period is present)",
                     rings[ring].name, path);
 
         if (result->firstError[0] == '\0')
@@ -2695,8 +3017,10 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     memset(&record, 0, sizeof record);
 
     //-- The four amount columns the line may leave blank: a blank (or a
-    //-- header without the column) is not a value and gets computed from
-    //-- the settings below instead of staying 0.0.
+    //-- header without the column) is not a value. The network amount is
+    //-- filled from the settings right away; the three tariff amounts wait
+    //-- for the pair valuation (usage times the manual tariff 1 price,
+    //-- which needs the counters of the line beside this one in the file).
     bool hasImportAmount = false;
     bool hasExportAmount = false;
     bool hasGasAmount = false;
@@ -2744,95 +3068,58 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
       }
     }
 
-    //-- The values the file did not carry are stored anyway (the Costs
-    //-- presentation needs them for imported history): the tariff amounts
-    //-- as the average tariffs of the manual tariff 1 prices (an imported
-    //-- line names no tariff indicator, so it prices like tariff 1) and
-    //-- the network amount as the month amount prorated to this ring.
-    if (!hasImportAmount)
-    {
-      record.tariffAmountImportEuro = settings.tariff1ImportPricePerKwh;
-    }
-
-    if (!hasExportAmount)
-    {
-      record.tariffAmountExportEuro = settings.tariff1ExportPricePerKwh;
-    }
-
-    if (!hasGasAmount)
-    {
-      record.tariffAmountGasEuro = settings.tariffGasPricePerM3;
-    }
-
+    //-- The network amount belongs to no usage: a blank lands as the month
+    //-- amount prorated to this ring right away. The three tariff amounts
+    //-- keep waiting for the pair valuation below.
     if (!hasNetworkAmount)
     {
       record.networkCostsEuro = networkCostsForRing(ring, settings.networkCostsPerMonthEuro);
     }
 
-    esp_err_t edited;
-
-    if (mode == LOGGER_POPULATE_UPDATE)
+    //-- Read one line ahead: pair the waiting line with this one (either
+    //-- of them may name the older period) so the newer one's blank amounts
+    //-- are valued from the pair's usage, then let the waiting line land.
+    if (pending.valid)
     {
-      //-- Update mode never adds a period: only keys the ring already
-      //-- stores get their values revised, everything else is refused.
-      uint64_t usedKey = 0u;
-      ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
-      MeterRingEntry stored;
+      completeImportPair(ring, &pending, &hasImportAmount, &hasExportAmount, &hasGasAmount, &record,
+                         timeStamp, &settings);
+      zeroPendingImportAmounts(&pending);
 
-      if ((ringFileGranularityFromSchemaId(rings[ring].schemaId, &granularity) != ESP_OK) ||
-          (ringFileTimeStampToUsedKey(timeStamp, granularity, &usedKey) != ESP_OK))
-      {
-        edited = ESP_ERR_INVALID_ARG;
-      }
-      else
-      {
-        edited = ringFileReadByKey(rings[ring].handle, usedKey, &stored);
+      esp_err_t cleared = ensureImportRingCleared(ring, mode, &ringCleared, result);
 
-        if (edited == ESP_OK)
-        {
-          edited = ringFileEdit(rings[ring].handle, timeStamp, &record);
-        }
+      if (cleared != ESP_OK)
+      {
+        outcome = cleared;
+        break;
       }
+
+      storeImportedRow(ring, pending.timeStamp, &pending.record, pending.keyText, mode, result);
+    }
+
+    pending.valid = true;
+    pending.timeStamp = timeStamp;
+    pending.record = record;
+    pending.missingImport = !hasImportAmount;
+    pending.missingExport = !hasExportAmount;
+    pending.missingGas = !hasGasAmount;
+    snprintf(pending.keyText, sizeof pending.keyText, "%s", fields[0]);
+  }
+
+  //-- The last line never met a next line to pair with: value what stayed
+  //-- blank as figureless and let it land too.
+  if (pending.valid && (outcome == ESP_OK))
+  {
+    zeroPendingImportAmounts(&pending);
+
+    esp_err_t cleared = ensureImportRingCleared(ring, mode, &ringCleared, result);
+
+    if (cleared != ESP_OK)
+    {
+      outcome = cleared;
     }
     else
     {
-      //-- Overwrite mode empties the ring just before the first valid
-      //-- data line, so an import that never reaches one leaves the ring
-      //-- untouched. An empty ring accepts any bucket, which lets the whole
-      //-- file land without retained-window refusals.
-      if ((mode == LOGGER_POPULATE_OVERWRITE) && !ringCleared)
-      {
-        ringCleared = true;
-        esp_err_t cleared = ringFileClear(rings[ring].handle);
-
-        if (cleared != ESP_OK)
-        {
-          outcome = cleared;
-          snprintf(result->firstError, sizeof result->firstError, "could not clear the ring: %s",
-                   importErrName(cleared));
-          break;
-        }
-      }
-
-      //-- ringFileEdit backfills historical periods (ringFileAdd would refuse
-      //-- anything older than the newest stored bucket) and keeps its
-      //-- position when the period is already active.
-      edited = ringFileEdit(rings[ring].handle, timeStamp, &record);
-    }
-
-    if (edited == ESP_OK)
-    {
-      result->bucketsWritten++;
-    }
-    else
-    {
-      result->bucketsRefused++;
-
-      if (result->firstError[0] == '\0')
-      {
-        snprintf(result->firstError, sizeof result->firstError, "key %.20s refused: %s", fields[0],
-                 importErrName(edited));
-      }
+      storeImportedRow(ring, pending.timeStamp, &pending.record, pending.keyText, mode, result);
     }
   }
 
@@ -3400,6 +3687,31 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
     uint64_t ringKey = 0u;
     (void)meterRingKey(&rings[ring], timeStamp, &ringKey);
 
+    //-- The row the ring already holds for this period, handed to the
+    //-- calculator on the period's first snapshot since boot only (a reboot
+    //-- inside an open period then continues the stored amounts instead of
+    //-- restarting them from zero).
+    const loggerMeterRecord* periodRecord = NULL;
+    MeterRingEntry periodRow;
+
+    if ((tariffCalculator != NULL) && (calculatorPeriodKey[ring] != ringKey))
+    {
+      //-- The lookup key is the usedKey the component derives from the
+      //-- timestamp (the century digits kept); the calculator's own ringKey
+      //-- is that key with the century stripped, so it cannot be used here.
+      ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
+      uint64_t usedKey = 0u;
+
+      calculatorPeriodKey[ring] = ringKey;
+
+      if ((ringFileGranularityFromSchemaId(rings[ring].schemaId, &granularity) == ESP_OK) &&
+          (ringFileTimeStampToUsedKey(timeStamp, granularity, &usedKey) == ESP_OK) &&
+          (ringFileReadByKey(rings[ring].handle, usedKey, &periodRow) == ESP_OK))
+      {
+        periodRecord = &periodRow.meter;
+      }
+    }
+
     //-- The network amount belongs to the ring's own period: every ring
     //-- stores the month amount prorated to its granularity.
     ringRecord.networkCostsEuro =
@@ -3407,7 +3719,7 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
 
     if (tariffCalculator != NULL)
     {
-      tariffCalculator(ring, ringKey, tariffIndicator, &ringRecord);
+      tariffCalculator(ring, ringKey, tariffIndicator, &ringRecord, periodRecord);
     }
     else
     {

@@ -1161,26 +1161,30 @@ footer
 }
 
 /* Thin vertical dividers of the Hours and Days tables, running over the
-   whole table: one behind the Period column, then the quantity/money
-   pairs split at the openers of the Gas (m³), Netw. (€) and Total (€)
-   columns — between Export and Gas, between Gas and Netw. and between
-   Netw. and Total. */
+   whole table: one behind the Period column, one between the three
+   Import and the three Export columns, then splits at the openers of the
+   Gas (m³), Netw. (€) and Total (€) columns — between Export and Gas,
+   between Gas and Netw. and between Netw. and Total. */
 #hoursGraphTable th:nth-child(2),
 #hoursGraphTable td:nth-child(2),
-#hoursGraphTable th:nth-child(6),
-#hoursGraphTable td:nth-child(6),
+#hoursGraphTable th:nth-child(5),
+#hoursGraphTable td:nth-child(5),
 #hoursGraphTable th:nth-child(8),
 #hoursGraphTable td:nth-child(8),
-#hoursGraphTable th:nth-child(9),
-#hoursGraphTable td:nth-child(9),
+#hoursGraphTable th:nth-child(10),
+#hoursGraphTable td:nth-child(10),
+#hoursGraphTable th:nth-child(11),
+#hoursGraphTable td:nth-child(11),
 #daysGraphTable th:nth-child(2),
 #daysGraphTable td:nth-child(2),
-#daysGraphTable th:nth-child(6),
-#daysGraphTable td:nth-child(6),
+#daysGraphTable th:nth-child(5),
+#daysGraphTable td:nth-child(5),
 #daysGraphTable th:nth-child(8),
 #daysGraphTable td:nth-child(8),
-#daysGraphTable th:nth-child(9),
-#daysGraphTable td:nth-child(9)
+#daysGraphTable th:nth-child(10),
+#daysGraphTable td:nth-child(10),
+#daysGraphTable th:nth-child(11),
+#daysGraphTable td:nth-child(11)
 {
   border-left: 1px solid var(--hairline);
 }

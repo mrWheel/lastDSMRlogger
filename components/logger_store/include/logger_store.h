@@ -126,8 +126,16 @@ typedef struct
 //-- calculator's own concern; the store only asks. Registering the tariff
 //-- component's calculator replaces the fictional demo amounts the store
 //-- would otherwise write.
+//-- periodRecord points to the row the ring already holds for this ringKey
+//-- on the first snapshot the store task meets for that period since boot,
+//-- and is NULL on every other snapshot (and when the ring holds no row for
+//-- the key). A calculator that accumulates amounts across the period seeds
+//-- them from this row, so a reboot inside an open period continues the
+//-- amounts the ring holds instead of restarting them from zero; energy used
+//-- while the logger was down is not priced and is simply lost.
 typedef void (*loggerStoreTariffCalculator)(loggerMeterRing_t ring, uint64_t ringKey,
-                                            uint8_t tariffIndicator, loggerMeterRecord* record);
+                                            uint8_t tariffIndicator, loggerMeterRecord* record,
+                                            const loggerMeterRecord* periodRecord);
 
 //-- Registers (or with NULL, unregisters) the calculator used for every
 //-- snapshot from now on. Called once at boot, before or after the store

@@ -3486,8 +3486,10 @@ function ringEditViewOpened()
 // is interpreted. The toolbar radio group picks the presentation (see
 // showPeriodGraphView): Graph draws the canvas above, Table lists the very
 // same per-period amounts as a newest-first table (period, each quantity
-// followed by its own money column — Import (kWh) and Import (€), Export
-// (kWh) and Export (€), Gas (m³) and Gas (€), the four-decimal Netw. (€)
+// followed by its own money column — Import (kWh) and Import (€) and the
+// electricity import tariff (amount ÷ kWh, four decimals), Export (kWh)
+// and Export (€) and the electricity export tariff (amount ÷ kWh),
+// Gas (m³) and Gas (€), the four-decimal Netw. (€)
 // share, closing with Total (€) —
 // per row, never a summed row),
 // built by renderPeriodGraphTable from the
@@ -3720,13 +3722,19 @@ function periodGraphTableLabel(ring, key)
 // cached array is walked reversed), carrying the same per-period amounts
 // the bars are drawn from, each quantity directly followed by its own
 // money column so the two Import and the two Export columns sit side by
-// side: Import (kWh) then Import (€) (the imported kWh against the import
-// tariff), Export (kWh) then Export (€) (the exported kWh against the
-// export tariff, a positive compensation), Gas (m³) then Gas (€) (the gas
-// m³ against the gas tariff), the Netw. (€) column of the prorated network
+// side: Import (kWh) then Import (€) (the EUR amount the ring stores for
+// the import) then the electricity import tariff the period was valued
+// with on four decimals (back-calculated: stored amount ÷ used kWh),
+// Export (kWh) then Export (€)
+// (the exported EUR amount, a positive compensation) then the electricity
+// export tariff (stored amount ÷ returned kWh), Gas (m³) then Gas (€) (the gas
+// EUR amount the ring stores), the Netw. (€) column of the prorated network
 // amount the ring stores with the record (four decimals, the share is
 // small) and closing with Total (€) (import minus the
-// export credit plus gas plus that network amount). Every figure stands
+// export credit plus gas plus that network amount). The two electricity
+// tariff columns divide the stored amounts by the period's kWh, so a
+// fixed tariff returns the manual price and a variable tariff its
+// energy-weighted mean. Every figure stands
 // on its own row; no row sums the table. The months view's table is the
 // two-year comparison built by renderMonthsCompareTable. Rows are built
 // with textContent only.
@@ -3745,16 +3753,21 @@ function renderPeriodGraphTable(viewId)
   periodGraphs[viewId].records.slice().reverse().forEach((record) =>
   {
     //-- The row's money amounts from the shared periodCostsOf — the very
-    // same formula the months Costs table prints (the used kWh against
-    // the import tariff, the returned kWh against the export tariff as a
-    // positive credit the total nets, the gas m³ against the gas tariff
-    // and the period's prorated network share; total used minus returned
-    // plus gas plus network). A dash prints only when the record carries
+    // rule the months Costs table prints: the ring stores each
+    // direction's EUR amount with the record (valued minute by minute
+    // against the tariff active at that instant), so electra, exported
+    // (a positive credit the total nets), gas and the prorated network
+    // share are the stored figures as they are. A dash prints only when
+    // the record carries
     // none of the four figures.
     const costs = periodCostsOf(record);
 
-    //-- Each quantity is followed by its own money amount, so the two
-    // Import columns and the two Export columns stand next to each other.
+    //-- Each quantity is followed by its own money amount and, for the
+    // two electricity directions, by the tariff the period was valued
+    // with on four decimals: back-calculated from the stored amount
+    // (amount ÷ kWh), which is the manual price under a fixed tariff and
+    // the energy-weighted mean of the intervals under a variable one; a
+    // dash when the direction saw no kWh.
     // The network share prints over four decimals: the day's or hour's
     // prorated slice of the monthly amount is small and the columns are
     // read against the Total, where it is part of the sum.
@@ -3762,8 +3775,10 @@ function renderPeriodGraphTable(viewId)
       periodGraphTableLabel(config.ring, record.key),
       (typeof record.used === "number") ? record.used.toFixed(3) : "-",
       graphCellNumber(costs.electra, 2),
+      graphCellNumber(periodTariffEuroPerKwh(record.ti, record.used), 4),
       (typeof record.returned === "number") ? record.returned.toFixed(3) : "-",
       graphCellNumber(costs.exported, 2),
+      graphCellNumber(periodTariffEuroPerKwh(record.te, record.returned), 4),
       (typeof record.gas === "number") ? record.gas.toFixed(3) : "-",
       graphCellNumber(costs.gas, 2),
       graphCellNumber(costs.netw, 4),
@@ -4255,35 +4270,49 @@ function renderMonthsCompareTable()
   ], true);
 }
 
-// One Costs money column: the period's quantity times the tariff the ring
-// stores for that direction (kWh against the EUR/kWh tariff, gas m³ against
-// the EUR/m³ tariff) — the amount the month's energy costs or earns. Null
-// when either figure is missing, so the row prints dashes instead of
-// inventing a figure.
-function monthsProductEuro(quantity, tariff)
+// One stored money rubric of a record (ti, te, tG or nc): the EUR figure
+// exactly as the ring keeps it — the calculator valued every minute of the
+// period against the tariff active at that instant, so the stored figure
+// already is the period's amount (its weighted mean tariff shows up in
+// amount ÷ usage). Null when the record carries no figure, so the row
+// prints dashes instead of inventing one.
+function monthsStoredEuro(value)
 {
-  const isFigure = (value) => ((typeof value === "number") && Number.isFinite(value));
-
-  return (isFigure(quantity) && isFigure(tariff)) ? quantity * tariff : null;
+  return ((typeof value === "number") && Number.isFinite(value)) ? value : null;
 }
 
-// The month's import amount in EUR: the used kWh times the import tariff
-// the ring stores under the ti rubric (what the grid delivered to the home
-// costs), or null when the record carries neither figure.
+// The month's import amount in EUR: the figure the ring stores under the
+// ti rubric (what the grid delivered to the home cost in the period), or
+// null when the record carries none.
 function monthsElectraEuro(record)
 {
-  return monthsProductEuro(record.used, record.ti);
+  return monthsStoredEuro(record.ti);
 }
 
-// The month's export credit in EUR: the returned kWh times the export
-// tariff the ring stores under the te rubric (what the delivered-back
-// energy earns — the net compensation per delivered-back kWh, a positive
-// figure), or null when the record carries neither figure. The Costs
+// The month's export credit in EUR: the figure the ring stores under the
+// te rubric (what the delivered-back energy earned — the net compensation
+// per delivered-back kWh, a positive figure), or null when the record
+// carries none. The Costs
 // Energy column and periodCostsOf net it as a credit against the import
 // amount.
 function monthsExportEuro(record)
 {
-  return monthsProductEuro(record.returned, record.te);
+  return monthsStoredEuro(record.te);
+}
+
+// The electricity tariff the period was valued with, back-calculated from
+// the amount the ring stores: the direction's EUR amount divided by its
+// kWh. Under a fixed tariff this returns the manual price itself; under a
+// variable tariff it is the energy-weighted mean of the intervals that
+// made up the period (a quarter hour that used much energy against
+// tariff X weighs more than a quiet quarter hour against tariff Y). Null
+// when either figure is missing or no energy flowed through the
+// direction: there is nothing to divide.
+function periodTariffEuroPerKwh(amountEuro, kwh)
+{
+  const isFigure = (value) => ((typeof value === "number") && Number.isFinite(value));
+
+  return (isFigure(amountEuro) && isFigure(kwh) && (kwh > 0)) ? (amountEuro / kwh) : null;
 }
 
 // The month's network and transport amount in EUR (the Netw. column): the
@@ -4295,21 +4324,21 @@ function monthsNetworkCostsEuro(record)
   return ((typeof record.nc === "number") && Number.isFinite(record.nc)) ? record.nc : null;
 }
 
-// The single money formula every period view shares (the months Costs
-// table and the Hours and Days tables' four amount columns alike): the
-// used kWh against the import tariff (electra), the returned kWh against
-// the export tariff (exported — the net compensation per delivered-back
-// kWh, a positive figure), the gas m³ against the gas tariff (gas) and
-// the period's prorated network share the ring stores with the record
-// (netw). The total nets the export credit from the costs, exactly the
-// rule dynamicPricing.md documents for the Costs presentations: used
-// minus returned plus gas plus network. All five fields are null when
-// the record carries none of the figures.
+// The single money rule every period view shares (the months Costs table
+// and the Hours and Days tables' amount columns alike): the ring stores
+// each direction's EUR amount with the record (import, export credit and
+// gas, each valued minute by minute against the tariff active at that
+// instant), so the columns print the stored figures as they are —
+// electra (ti), exported (te, a positive credit), gas (tG) and the
+// period's prorated network share (netw). The total nets the export
+// credit from the costs, exactly the rule dynamicPricing.md documents for
+// the Costs presentations: import minus export plus gas plus network. All
+// five fields are null when the record carries none of the figures.
 function periodCostsOf(record)
 {
   const electra = monthsElectraEuro(record);
   const exported = monthsExportEuro(record);
-  const gas = monthsProductEuro(record.gas, record.tG);
+  const gas = monthsStoredEuro(record.tG);
   const netw = monthsNetworkCostsEuro(record);
 
   if ((electra === null) && (exported === null) && (gas === null) && (netw === null))
@@ -4327,10 +4356,10 @@ function periodCostsOf(record)
 }
 
 // The month's Energy amount in EUR (the Costs table's Energy column):
-// the import and export tariff amounts added together — the used kWh
-// against the import tariff minus the returned kWh against the export
-// tariff (the credit the delivered-back energy earns nets against the
-// cost) — or null when the record carries neither figure, so the column
+// the import and export amounts added together — the stored import amount
+// minus the stored export amount (the credit the delivered-back energy
+// earned nets against the cost) — or null when the record carries neither
+// figure, so the column
 // prints dashes instead of inventing a figure.
 function monthsEnergyEuro(costs)
 {
@@ -4341,8 +4370,8 @@ function monthsEnergyEuro(costs)
 
 // The months view's Costs presentation, laid out after the old
 // DSMRlogger32 costs page (assets/DSMR32costsView.png): per drawn month
-// the money amounts, each the period's quantity times the tariff the ring
-// stores — Energy (the import and export tariff amounts added together:
+// the money amounts, each the EUR figure the ring stores with the record
+// — Energy (the import and export amounts added together:
 // the used kWh against the import tariff minus the returned kWh against
 // the export tariff), Gas (the gas m³ times the gas tariff), Netw. (the
 // network and transport amount the ring stores with the record, the

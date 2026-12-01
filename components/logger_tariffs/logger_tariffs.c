@@ -1760,7 +1760,8 @@ static float counterDelta(float now, float previous, float maxPerSnapshot)
 }
 
 void loggerTariffsMeterAmountCalculator(loggerMeterRing_t ring, uint64_t ringKey,
-                                        uint8_t tariffIndicator, loggerMeterRecord* record)
+                                        uint8_t tariffIndicator, loggerMeterRecord* record,
+                                        const loggerMeterRecord* periodRecord)
 {
   if ((record == NULL) || (ring >= LOGGER_RING_COUNT))
   {
@@ -1819,13 +1820,17 @@ void loggerTariffsMeterAmountCalculator(loggerMeterRing_t ring, uint64_t ringKey
 
   if (!state->haveState || (state->ringKey != ringKey))
   {
-    //-- A new period opened (or the first snapshot after a reboot): the
-    //-- amounts restart together with the period.
+    //-- A new period opened (or the first snapshot after a reboot). The
+    //-- store hands in the row the ring already holds for this key on the
+    //-- period's first snapshot since boot: a reboot inside an open period
+    //-- continues the amounts it stored (the energy used while the logger
+    //-- was down is not priced and is simply lost, which is acceptable);
+    //-- any other new period starts from nothing.
     state->haveState = true;
     state->ringKey = ringKey;
-    state->amountImportEuro = 0.0f;
-    state->amountExportEuro = 0.0f;
-    state->amountGasEuro = 0.0f;
+    state->amountImportEuro = (periodRecord != NULL) ? periodRecord->tariffAmountImportEuro : 0.0f;
+    state->amountExportEuro = (periodRecord != NULL) ? periodRecord->tariffAmountExportEuro : 0.0f;
+    state->amountGasEuro = (periodRecord != NULL) ? periodRecord->tariffAmountGasEuro : 0.0f;
     state->lastEdT1Kwh = record->energyDeliveredTariff1Kwh;
     state->lastEdT2Kwh = record->energyDeliveredTariff2Kwh;
     state->lastErT1Kwh = record->energyReturnedTariff1Kwh;

@@ -1,6 +1,6 @@
 # lastDSMRlogger
 <!--
-fileVersion: [65] - 28-11-2026 - 17:32
+fileVersion: [67] - 01-12-2026 - 12:43
 -->
 ESP-IDF application for the ESP32-S3 on the TFT LCD Display EC11 Piggyback
 Board v3. It reads P1 telegrams from a smart meter through parserDSMR and
@@ -327,9 +327,18 @@ Phase Load view is the default screen at every start and reload of the page.
   same cached frame between presentations without asking the device again:
   **Graph** draws the panels described above, **Table** lists the same
   per-period amounts newest first. The Hours and Days tables show one row
-  per retained period (period, used kWh, returned kWh, gas m³) plus the
-  row's own money columns *Used (€)*, *Returned (€)*, *Gas (€)* and
-  *Total (€)* — every figure stands on its own row, these tables never
+  per retained period: period, then each electricity quantity followed by
+  its own money column and the tariff that valued it — *Import (kWh)*,
+  *Import (€)* and *Import (€/kWh)*, *Export (kWh)*, *Export (€)* and
+  *Export (€/kWh)* — then *Gas (m³)*, *Gas (€)*, *Netw. (€)* and
+  *Total (€)*. The money columns print the EUR amounts stored with the
+  record (the tariff calculator valued every minute of the period against
+  the tariff active at that instant); the two electricity tariff columns
+  back-calculate what the period was valued with — stored amount ÷ kWh on
+  four decimals: the manual price itself under a fixed tariff, the
+  energy-weighted mean of the price intervals under a variable one, a dash
+  when the direction saw no kWh. Every figure stands on its own row, these
+  tables never
   carry a summed row. The months
   Table is the two-year comparison of the old DSMRlogger32 history page
   (`assets/oldMonthsTabel.png`): the drawn twelve months, newest on top,
@@ -338,11 +347,11 @@ Phase Load view is the default screen at every start and reload of the page.
   closing with a **Total** row that sums the drawn rows column by column
   and a **Balance** row that nets used against returned per year. The
   months view has a third option **Costs** (`assets/oldMonthsCosts.png`):
-  per drawn month the *Electra* amount (the used kWh times the import
-  tariff the ring stores, what the used energy costs), the *Export* amount
-  (the returned kWh times the export tariff, the positive compensation the
-  delivered-back energy earns), the *Gas* amount (the gas m³ times the
-  gas tariff), *Netw.* (the network and transport amount stored with the
+  per drawn month the *Electra* amount (the import EUR amount the ring
+  stores with the record, what the used energy cost), the *Export* amount
+  (the stored export EUR amount, the positive compensation the
+  delivered-back energy earned), the *Gas* amount (the stored gas EUR
+  amount), *Netw.* (the network and transport amount stored with the
   record: the Settings month amount as saved when the record was written)
   and their
   *Total* (Electra minus Export plus Gas plus Netw. — the very rule the
@@ -849,10 +858,15 @@ prices like tariff 1. Both registers of a direction (the tariff 1 and
 tariff 2 counters) grow into the one amount of their direction, so meters
 that publish everything in a single register per direction price correctly
 too. The
-amounts accumulate inside the current period and restart when a new period
-opens (or after a reboot, when the staged record is rewritten anyway);
-counter jumps (a meter replacement, or a meter that never published a
-telegram) move the baseline instead of producing a giant amount.
+amounts accumulate inside the current period; a new period starts from
+nothing, and a reboot inside an open period continues the amounts the ring
+already holds for that period (the store hands the stored row to the
+calculator on the period's first snapshot since boot — energy used while the
+logger was down is not priced and is simply lost, and the row only carries
+what reached storage at the last ring synchronisation, so a reboot can also
+drop the few minutes that were still staged); counter jumps (a meter
+replacement, or a meter that never published a telegram) move the baseline
+instead of producing a giant amount.
 
 **Persistence and retention.** The accepted schedule is stored on the
 meter store's LittleFS volume and reloaded after every reboot. At ingest
@@ -921,9 +935,11 @@ Unknown columns — including the `#` and the empty trailing columns
 handwritten files may carry — are skipped. Every data line starts with the
 period key (8, 6 or 4 digits) and carries its values in header order; **a
 blank or missing counter value becomes 0**. A blank or missing `ti`, `te`,
-`tg` or `nc` is stored anyway: the tariff amounts are filled with the
-average tariffs of the manual **Tariff 1** prices (an imported line names no
-tariff indicator, so it prices like tariff 1) and `nc` with the Settings
+`tg` or `nc` is stored anyway: the tariff amounts become the period's usage
+(counter difference with the directly consecutive line in the file) times
+the manual **Tariff 1** prices — an imported line names no tariff
+indicator, so it prices like tariff 1, and a line whose consecutive period
+the file does not carry keeps 0.00 — and `nc` becomes the Settings
 **Network & transport costs (month)** amount prorated to the ring's period
 (days a thirtieth of the month, hours a thirtieth of a day). Several lines
 of one period update the
