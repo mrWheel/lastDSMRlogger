@@ -11,9 +11,10 @@
 //-- each after a typed confirmation), settings save/load (export every
 //-- settings field as a plain ascii ini file on the volume and read one
 //-- back into NVS),
-//-- sync (commits all ring files at once) and restart (first
-//-- synchronises the ring files and then reboots the device, all after a
-//-- typed confirmation)). The verbose {0,1,2,3} command sets
+//-- sync (commits all ring files at once), restart (first synchronises the
+//-- ring files and then reboots the device) and zerocounters (sets the
+//-- accepted and rejected telegram counters to zero), all after a typed
+//-- confirmation). The verbose {0,1,2,3} command sets
 //-- the reporting level at which the background event lines the store, MQTT
 //-- and API paths send through the control arbiter reach the console (at
 //-- level 3 the arbiter additionally mirrors the serial console log into the
@@ -110,6 +111,12 @@ static const char* tag = "loggerTelnet";
   "input file on LittleFS (e.g. RINGmonths.csv, "                                                  \
   "empty line cancels): "
 
+//-- Question the populate command asks when the column names of the chosen
+//-- csv file are not the standard OBIS ones; y/yes takes the columns in the
+//-- ring's own order, anything else (empty line included) cancels.
+#define TELNET_POPULATE_COLUMN_QUESTION                                                            \
+  "Import file column names are not standard - Continue (N/y)? "
+
 //-- Minimal telnet negotiation: the console echoes and is full duplex, so
 //-- the client can switch local echo off. Incoming negotiation sequences are
 //-- skipped by the input state machine.
@@ -128,14 +135,28 @@ static volatile bool taskRunning = false;
 //-- taken as the answer instead of as a command. One session at a time, so
 //-- plain file-scope variables are enough; a fresh client resets them. The
 //-- ring2csv export awaits its csv file name the same way (empty keeps the
-//-- default YYMMDDhhmm-<name>.csv), the restart command awaits a typed
-//-- y/yes.
+//-- default YYMMDDhhmm-<name>.csv), the restart and zerocounters commands
+//-- each await a typed y/yes.
 static bool populateAwaitingFile = false;
 static loggerMeterRing_t populateRing = LOGGER_RING_HOURS;
 static loggerPopulateMode_t populateMode = LOGGER_POPULATE_MERGE;
+
+//-- Second populate question: a file whose column names are not the standard
+//-- OBIS ones asks a Continue (N/y) before anything is imported; while the
+//-- answer is pending the next line typed is it (y/yes imports the columns in
+//-- the ring's own order, anything else cancels), populatePendingFile keeps
+//-- the file the answer belongs to.
+static bool populateAwaitingColumnConfirm = false;
+static char populatePendingFile[TELNET_LINE_MAX];
 static bool exportAwaitingName = false;
 static loggerMeterRing_t exportRing = LOGGER_RING_HOURS;
 static bool restartAwaitingConfirm = false;
+
+//-- Pending zerocounters confirmation: while set the next typed line is the
+//-- (N/y) answer of the counter-zeroing question and never a command; the
+//-- question defaults to no, anything but y/yes (empty line included)
+//-- cancels like the restart question does.
+static bool zeroAwaitingConfirm = false;
 
 //-- Pending filesystem and settings questions (the filesystem and settings
 //-- commands below): while one is pending the next typed line is its answer
@@ -163,9 +184,9 @@ static char pendingQuestion[TELNET_LINE_MAX];
 //-- (raw for the raw telegram dump, ringfile and exit as older spellings)
 //-- so a shortened word can name them too.
 static const char* const telnetCommands[] = {
-    "help",  "status",   "version",  "telegrams",  "telegram", "raw",
-    "power", "showring", "ringfile", "filesystem", "settings", "populate",
-    "quit",  "exit",     "ring2csv", "sync",       "verbose",  "restart",
+    "help",     "status",   "version",    "telegram", "raw",      "power",
+    "showring", "ringfile", "filesystem", "settings", "populate", "quit",
+    "exit",     "ring2csv", "sync",       "verbose",  "restart",  "zerocounters",
 };
 
 //-- The option words of the commands that take them: the unique leading-part
@@ -182,6 +203,7 @@ static const char* const verboseLevelNames[] = {"0", "1", "2", "3"};
 static bool telnetPrintf(int fd, const char* format, ...);
 static void printState(int fd);
 static void printComponentVersions(int fd);
+static void printLatestTelegrams(int fd);
 
 //-- Resolves one typed command word to the command it names: a
 //-- case-insensitive exact match always wins, otherwise the word must be an
@@ -215,7 +237,9 @@ static const char* findCommand(const char* typed, bool* ambiguous)
 
   if (ambiguous != NULL)
   {
-    *ambiguous = (hits != 1u);
+    //-- Only more than one leading-part hit is ambiguous; no hit at all is
+    //-- an unknown word.
+    *ambiguous = (hits > 1u);
   }
 
   return (hits == 1u) ? found : NULL;
@@ -267,7 +291,9 @@ static const char* matchOption(const char* typed, const char* const* names, size
 
   if (ambiguous != NULL)
   {
-    *ambiguous = (hits != 1u);
+    //-- Only more than one leading-part hit is ambiguous; no hit at all is
+    //-- an unknown word.
+    *ambiguous = (hits > 1u);
   }
 
   return (hits == 1u) ? found : NULL;
@@ -529,13 +555,12 @@ static void printHelp(int fd)
   telnetSendText(
       fd, "\r\navailable commands:\r\n"
           "  help               this command list\r\n"
-          "  status             reception, counters, clock, Wi-Fi, control owner\r\n"
-          "                     and device state: copyright, identity, versions,\r\n"
-          "                     memory, flash\r\n"
-          "  version            firmware, parser and managed component versions\r\n"
-          "  telegrams          the telegrams retained in RAM\r\n"
-          "  telegram [seq]     decoded fields of one telegram (latest accepted)\r\n"
-          "  raw [seq]          exact bytes of one telegram (latest accepted)\r\n"
+          "  status             reception, counters, clock, Wi-Fi, control owner,\r\n"
+          "                     device state (copyright, identity, versions,\r\n"
+          "                     memory, flash) and the last processed telegrams\r\n"
+          "  version            firmware and managed component versions\r\n"
+          "  telegram           decoded fields of the last accepted telegram\r\n"
+          "  raw                exact bytes of the last accepted telegram\r\n"
           "  power              the realtime power frame of the newest telegram\r\n"
           "  showring {month|days|hours}\r\n"
           "                     the stored records of one meter ring (default hours)\r\n"
@@ -547,7 +572,9 @@ static void printHelp(int fd)
           "                     import a LittleFS csv file into one meter ring: merge\r\n"
           "                     (default) fills free slots, overwrite clears the ring\r\n"
           "                     first, update only revises stored periods; the file\r\n"
-          "                     may follow the command directly\r\n"
+          "                     may follow the command directly; a file whose column\r\n"
+          "                     names are not the standard OBIS ones asks Continue\r\n"
+          "                     (N/y) and then takes the columns in the ring's order\r\n"
           "  filesystem {list|delete|rename|show} [file]\r\n"
           "                     LittleFS volume: list files with sizes, capacity\r\n"
           "                     and free space; delete and rename ask the file\r\n"
@@ -572,6 +599,8 @@ static void printHelp(int fd)
                      "                     (3 also mirrors the serial console log)\r\n"
                      "  restart            synchronise the ring files and reboot the device\r\n"
                      "                     (asks for confirmation)\r\n"
+                     "  zerocounters       set the accepted and rejected telegram counters to\r\n"
+                     "                     zero (asks for confirmation)\r\n"
                      "  quit               close this session\r\n\n");
 }
 
@@ -664,11 +693,17 @@ static void printStatus(int fd)
   //-- The former separate state command is part of status now: reception
   //-- and device identity in one answer.
   printState(fd);
+
+  //-- The former separate telegrams command is part of status too: the
+  //-- retained (processed) telegrams, newest first.
+  printLatestTelegrams(fd);
 }
 
 static void printVersion(int fd)
 {
-  telnetPrintf(fd, "\r\nfirmware %s, parserDSMR %s\r\n", getAppVersion(), dsmrParserVersion());
+  //-- Only the application version here; the parser and the other managed
+  //-- components are named by the table below the line.
+  telnetPrintf(fd, "\r\nfirmware %s\r\n", getAppVersion());
 
   printComponentVersions(fd);
 }
@@ -911,8 +946,10 @@ static void printState(int fd)
   telnetPrintf(fd, "hostname       : %s\r\n", info.hostname);
   telnetPrintf(fd, "firmware       : %s (%s)\r\n", info.firmwareVersion, info.compileDate);
   telnetPrintf(fd, "compiled       : %s\r\n", info.compileStamp);
-  telnetPrintf(fd, "compiled with  : ESP-IDF %s, parserDSMR %s, gcc %s\r\n", info.idfVersion,
-               info.parserVersion, info.compilerVersion);
+  //-- The parser is not named here: the version command (and the component
+  //-- table below) already reports it.
+  telnetPrintf(fd, "compiled with  : ESP-IDF %s, gcc %s\r\n", info.idfVersion,
+               info.compilerVersion);
   telnetPrintf(fd, "sdk version    : %s\r\n", info.idfVersion);
 
   printComponentVersions(fd);
@@ -971,12 +1008,15 @@ static void printState(int fd)
   }
 }
 
-static void printTelegramList(int fd)
+//-- The processed telegrams the status command reports: the whole retained
+//-- history (two entries), newest first — the lines the former telegrams
+//-- command printed, now folded into status.
+static void printLatestTelegrams(int fd)
 {
   loggerTelegramMeta records[LOGGER_HISTORY_CAPACITY];
   uint16_t count = loggerReceiverListRecords(records, LOGGER_HISTORY_CAPACITY);
 
-  telnetPrintf(fd, "\r\n%u telegram(s) retained (newest first):\r\n", (unsigned)count);
+  telnetPrintf(fd, "\r\nlast telegrams (newest first):\r\n");
 
   for (uint16_t index = 0u; index < count; index++)
   {
@@ -1472,10 +1512,12 @@ static void buildSettingsFileName(const char* requested, char* outName, size_t o
 }
 
 //-- Runs the populate import of one csv file into the pending ring and
-//-- reports the outcome. The import runs on the console task: ring_file_store
+//-- reports the outcome. byColumn true takes the value columns in the ring's
+//-- own order (the operator confirmed a non-standard header), false maps them
+//-- by their names. The import runs on the console task: ring_file_store
 //-- serialises the edits against the store task on the shared handle, so the
 //-- ring keeps serving reads and snapshots while the file is imported.
-static void runPopulate(int fd, const char* fileName)
+static void runPopulate(int fd, const char* fileName, bool byColumn)
 {
   loggerStoreImportResult result;
   memset(&result, 0, sizeof result);
@@ -1483,7 +1525,9 @@ static void runPopulate(int fd, const char* fileName)
   telnetPrintf(fd, "\r\nimporting '%s' into the %s ring%s ...", fileName,
                loggerStoreRingName(populateRing), populateModeLabel(populateMode));
 
-  esp_err_t outcome = loggerStorePopulateRing(populateRing, fileName, populateMode, &result);
+  esp_err_t outcome =
+      byColumn ? loggerStorePopulateRingByColumn(populateRing, fileName, populateMode, &result)
+               : loggerStorePopulateRing(populateRing, fileName, populateMode, &result);
 
   if (outcome != ESP_OK)
   {
@@ -1501,6 +1545,29 @@ static void runPopulate(int fd, const char* fileName)
   {
     telnetPrintf(fd, "first refusal: %s\r\n", result.firstError);
   }
+}
+
+//-- Entry of both populate paths (the typed file-name answer and a file that
+//-- follows the command directly): checks the column names of the file
+//-- before importing. A header whose names are not the standard OBIS ones
+//-- asks the operator first; y/yes on the next line takes the columns in the
+//-- ring's own order, anything else cancels. A file that cannot be inspected
+//-- (missing, unmounted volume) goes straight to the import, which reports
+//-- the real error the way it always did.
+static void startPopulate(int fd, const char* fileName)
+{
+  bool standard = true;
+
+  if ((loggerStoreCsvHeaderStandard(fileName, &standard) == ESP_OK) && !standard)
+  {
+    populateAwaitingColumnConfirm = true;
+    snprintf(populatePendingFile, sizeof populatePendingFile, "%s", fileName);
+    loggerControlConsoleSetPrompt(NULL);
+    telnetPrintf(fd, "\r\n%s", TELNET_POPULATE_COLUMN_QUESTION);
+    return; //-- the answer replaces the next prompt
+  }
+
+  runPopulate(fd, fileName, false);
 }
 
 //-- --------------------------------------------------------------------------
@@ -2041,7 +2108,34 @@ static bool handleLine(int fd, char* line)
     }
     else
     {
-      runPopulate(fd, line);
+      startPopulate(fd, line);
+
+      //-- The file named non-standard columns: the Continue question is now
+      //-- open and replaces the prompt until it is answered.
+      if (populateAwaitingColumnConfirm)
+      {
+        return true;
+      }
+    }
+
+    telnetShowPrompt(fd);
+    return true;
+  }
+
+  //-- The populate Continue question awaits its answer: y/yes imports the
+  //-- columns in the ring's own order, anything else (empty line included)
+  //-- cancels the import.
+  if (populateAwaitingColumnConfirm)
+  {
+    populateAwaitingColumnConfirm = false;
+
+    if ((strcasecmp(line, "y") == 0) || (strcasecmp(line, "yes") == 0))
+    {
+      runPopulate(fd, populatePendingFile, true);
+    }
+    else
+    {
+      telnetPrintf(fd, "populate cancelled\r\n");
     }
 
     telnetShowPrompt(fd);
@@ -2092,6 +2186,26 @@ static bool handleLine(int fd, char* line)
     }
 
     telnetPrintf(fd, "restart cancelled\r\n");
+    telnetShowPrompt(fd);
+    return true;
+  }
+
+  //-- The zerocounters command awaits a typed yes the same way; the question
+  //-- defaults to no, so anything but y/yes (an empty line included) cancels.
+  if (zeroAwaitingConfirm)
+  {
+    zeroAwaitingConfirm = false;
+
+    if ((strcasecmp(line, "y") == 0) || (strcasecmp(line, "yes") == 0))
+    {
+      loggerReceiverZeroCounters();
+      telnetPrintf(fd, "\r\nthe accepted and rejected telegram counters are zeroed\r\n");
+    }
+    else
+    {
+      telnetPrintf(fd, "zerocounters cancelled\r\n");
+    }
+
     telnetShowPrompt(fd);
     return true;
   }
@@ -2284,29 +2398,15 @@ static bool handleLine(int fd, char* line)
   {
     printVersion(fd);
   }
-  else if (strcmp(command, "telegrams") == 0)
-  {
-    printTelegramList(fd);
-  }
   else if ((strcmp(command, "telegram") == 0) || (strcmp(command, "raw") == 0))
   {
+    //-- No sequence: these commands always show the last accepted telegram
+    //-- (the retained list is newest first); the former [seq] argument is
+    //-- gone, the status command shows the two telegrams it retains.
     bool rawRequest = (strcmp(command, "raw") == 0);
     uint32_t sequence = 0u;
-    bool haveSequence;
 
-    if ((arguments != NULL) && (arguments[0] != '\0'))
-    {
-      sequence = (uint32_t)strtoul(arguments, NULL, 10);
-      haveSequence = true;
-    }
-    else
-    {
-      //-- No sequence typed: show the most recently accepted telegram, the
-      //-- same default the sequence-less v3 endpoints use.
-      haveSequence = latestAcceptedSequence(&sequence);
-    }
-
-    if (!haveSequence)
+    if (!latestAcceptedSequence(&sequence))
     {
       telnetPrintf(fd, "no accepted telegram yet - try again after the next one\r\n");
     }
@@ -2443,6 +2543,15 @@ static bool handleLine(int fd, char* line)
     restartAwaitingConfirm = true;
     loggerControlConsoleSetPrompt(NULL);
     telnetPrintf(fd, "\r\nrestart the device now? are you sure (N/y)? ");
+    return true; //-- the answer replaces the next prompt
+  }
+  else if (strcmp(command, "zerocounters") == 0)
+  {
+    //-- Zeroing the reception counters is a write: like restart it first
+    //-- asks for a typed confirmation; the answer block above takes it.
+    zeroAwaitingConfirm = true;
+    loggerControlConsoleSetPrompt(NULL);
+    telnetPrintf(fd, "\r\nzero the accepted and rejected telegram counters? are you sure (N/y)? ");
     return true; //-- the answer replaces the next prompt
   }
   else if (strcmp(command, "filesystem") == 0)
@@ -2673,7 +2782,14 @@ static bool handleLine(int fd, char* line)
 
       if (fileName[0] != '\0')
       {
-        runPopulate(fd, fileName);
+        startPopulate(fd, fileName);
+
+        //-- The file named non-standard columns: the Continue question is
+        //-- now open and replaces the prompt until it is answered.
+        if (populateAwaitingColumnConfirm)
+        {
+          return true;
+        }
       }
       else
       {
@@ -2978,6 +3094,7 @@ static void telnetTaskLoop(void* argument)
         populateMode = LOGGER_POPULATE_MERGE;
         exportAwaitingName = false;
         restartAwaitingConfirm = false;
+        zeroAwaitingConfirm = false;
         fsAwaitingDeleteName = false;
         fsAwaitingOldName = false;
         fsAwaitingNewName = false;

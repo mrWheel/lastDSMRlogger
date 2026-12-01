@@ -217,6 +217,13 @@ esp_err_t loggerReceiverApplyConfig(const loggerSettingsConfig* config);
 //-- Copies a consistent status snapshot. Safe from any task.
 void loggerReceiverGetStatus(loggerReceiverStatus* status);
 
+//-- Sets the accepted and rejected telegram counters back to zero (the
+//-- telnet zerocounters command): both running totals are cleared and the
+//-- zeroed pair is written to NVS at once, so a reboot cannot restore the
+//-- old values. The data loss counter and the telegram sequence numbers
+//-- stay untouched; counting simply continues from zero. Safe from any task.
+void loggerReceiverZeroCounters(void);
+
 //-- Copies the configuration the receiver is currently running with. False
 //-- when no configuration has been activated yet.
 bool loggerReceiverGetActiveConfig(loggerSettingsConfig* config);

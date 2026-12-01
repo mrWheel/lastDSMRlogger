@@ -364,6 +364,31 @@ typedef struct
 esp_err_t loggerStorePopulateRing(loggerMeterRing_t ring, const char* relativePath,
                                   loggerPopulateMode_t mode, loggerStoreImportResult* result);
 
+//-- Same import with the value columns taken in the ring's own order instead
+//-- of by their header names (the console asks the operator before importing
+//-- a file whose column names are not the standard ones): column one feeds
+//-- tariff 1 import, two tariff 2 import, three tariff 1 export, four tariff 2
+//-- export, five gas, six ti, seven te, eight tg and nine nc; columns past
+//-- the ninth are ignored. The data lines still start with their period key
+//-- and blank counters still land as 0.0. Same arguments, modes and return
+//-- codes as loggerStorePopulateRing().
+esp_err_t loggerStorePopulateRingByColumn(loggerMeterRing_t ring, const char* relativePath,
+                                          loggerPopulateMode_t mode,
+                                          loggerStoreImportResult* result);
+
+//-- Reads only the header line of a volume csv file and reports whether its
+//-- column names are the standard ones: the first column names the period key
+//-- ("YYMMDDHH", "YYMMDD" or "YYMM") and every other non-empty column names a
+//-- known value column (the OBIS counter codes and the ti, te, tg and nc
+//-- rubrics, case-insensitive, with the optional "*255" suffix). *outStandard
+//-- receives the answer; empty columns never make a header non-standard. The
+//-- path rules are those of loggerStorePopulateRing(). Returns
+//-- ESP_ERR_INVALID_ARG for a missing argument or a path that climbs out of
+//-- the volume, ESP_ERR_INVALID_STATE while the volume is not mounted,
+//-- ESP_ERR_NOT_FOUND when the file cannot be opened, ESP_ERR_INVALID_ARG
+//-- when it holds no header line and ESP_OK when the answer was made.
+esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStandard);
+
 //-- --------------------------------------------------------------------------
 //-- Csv export (ring2csv)
 //-- --------------------------------------------------------------------------

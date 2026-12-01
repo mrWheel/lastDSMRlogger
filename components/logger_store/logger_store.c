@@ -939,8 +939,8 @@ static float* editorAmountField(loggerMeterRecord* record, uint32_t amount)
 //-- The payload field a channel names for the validation messages.
 static const char* editorChannelName(uint32_t channel)
 {
-  static const char* const names[LOGGER_STORE_EDITOR_CHANNELS] = {"Ed T1", "Ed T2", "Er T1",
-                                                                  "Er T2", "gas"};
+  static const char* const names[LOGGER_STORE_EDITOR_CHANNELS] = {"Import T1", "Import T2",
+                                                                  "Export T1", "Export T2", "gas"};
 
   return (channel < LOGGER_STORE_EDITOR_CHANNELS) ? names[channel] : "channel";
 }
@@ -2535,12 +2535,15 @@ static const char* importErrName(esp_err_t err)
   }
 }
 
-//-- Work item of one import; the calling task waits on done.
+//-- Work item of one import; the calling task waits on done. byColumn true
+//-- maps the value columns by position (the operator confirmed a header that
+//-- does not name the standard columns); false maps them by their names.
 typedef struct
 {
   loggerMeterRing_t ring;
   const char* relativePath;
   loggerPopulateMode_t mode;
+  bool byColumn;
   loggerStoreImportResult* result;
   SemaphoreHandle_t done;
   esp_err_t outcome;
@@ -2867,7 +2870,8 @@ static esp_err_t ensureImportRingCleared(loggerMeterRing_t ring, loggerPopulateM
 //-- The import itself, executed on the dedicated import task with the
 //-- arguments validated by the public wrapper.
 static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath,
-                                loggerPopulateMode_t mode, loggerStoreImportResult* result)
+                                loggerPopulateMode_t mode, bool byColumn,
+                                loggerStoreImportResult* result)
 {
   char path[STORE_IMPORT_PATH_BYTES];
   snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
@@ -2950,6 +2954,27 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     if (!headerRead)
     {
       headerRead = true;
+
+      if (byColumn)
+      {
+        //-- The operator confirmed a header whose names are not the standard
+        //-- OBIS ones (the console's Continue (N/y) question): the value
+        //-- columns then land in the ring's own order — the two import
+        //-- counters, the two export counters, gas, and the ti, te, tg and
+        //-- nc amounts — exactly as the ring2csv export prints them, no
+        //-- matter what the header calls them. The data lines still carry
+        //-- the period key in their first column; a line with an unusable
+        //-- key is rejected as usual. Columns past the ninth value column
+        //-- are ignored.
+        for (uint8_t index = 1u; index < columnCount; index++)
+        {
+          fieldOfColumn[index] = (index <= ((uint8_t)IMPORT_FIELD_AMOUNT_NETWORK + 1u))
+                                     ? (ImportField)(index - 1u)
+                                     : IMPORT_FIELD_NONE;
+        }
+
+        continue;
+      }
 
       if (!isImportKeyName(fields[0]))
       {
@@ -3177,14 +3202,20 @@ static void importRingTask(void* argument)
     return;
   }
 
-  job->outcome = importRingFile(job->ring, job->relativePath, job->mode, job->result);
+  job->outcome =
+      importRingFile(job->ring, job->relativePath, job->mode, job->byColumn, job->result);
   storeReleaseLocks();
   xSemaphoreGive(job->done);
   vTaskDelete(NULL);
 }
 
-esp_err_t loggerStorePopulateRing(loggerMeterRing_t ring, const char* relativePath,
-                                  loggerPopulateMode_t mode, loggerStoreImportResult* result)
+//-- Shared body of the two populate entry points: byColumn false maps the
+//-- value columns by their header names (the standard OBIS spelling), true
+//-- takes them in the ring's own column order (the console confirmed a
+//-- non-standard header).
+static esp_err_t populateRingCommon(loggerMeterRing_t ring, const char* relativePath,
+                                    loggerPopulateMode_t mode, bool byColumn,
+                                    loggerStoreImportResult* result)
 {
   if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (relativePath == NULL) ||
       (relativePath[0] == '\0') || (result == NULL) || (mode < LOGGER_POPULATE_MERGE) ||
@@ -3218,6 +3249,7 @@ esp_err_t loggerStorePopulateRing(loggerMeterRing_t ring, const char* relativePa
   job.ring = ring;
   job.relativePath = relativePath;
   job.mode = mode;
+  job.byColumn = byColumn;
   job.result = result;
   job.done = done;
   job.outcome = ESP_FAIL;
@@ -3236,6 +3268,93 @@ esp_err_t loggerStorePopulateRing(loggerMeterRing_t ring, const char* relativePa
   vSemaphoreDelete(done);
 
   return job.outcome;
+}
+
+esp_err_t loggerStorePopulateRing(loggerMeterRing_t ring, const char* relativePath,
+                                  loggerPopulateMode_t mode, loggerStoreImportResult* result)
+{
+  return populateRingCommon(ring, relativePath, mode, false, result);
+}
+
+esp_err_t loggerStorePopulateRingByColumn(loggerMeterRing_t ring, const char* relativePath,
+                                          loggerPopulateMode_t mode,
+                                          loggerStoreImportResult* result)
+{
+  return populateRingCommon(ring, relativePath, mode, true, result);
+}
+
+esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStandard)
+{
+  if ((relativePath == NULL) || (relativePath[0] == '\0') || (outStandard == NULL))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if ((relativePath[0] == '/') || (strstr(relativePath, "..") != NULL))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (loggerStoreMountPoint() == NULL)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  *outStandard = false;
+
+  char path[STORE_IMPORT_PATH_BYTES];
+  snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
+
+  FILE* file = fopen(path, "r");
+
+  if (file == NULL)
+  {
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  esp_err_t outcome = ESP_ERR_INVALID_ARG;
+  char line[STORE_IMPORT_LINE_BYTES];
+
+  //-- The first non-blank line is the header, exactly as the import reads
+  //-- it; the check answers how the import would map its columns.
+  while (outcome != ESP_OK && (fgets(line, sizeof line, file) != NULL))
+  {
+    char copy[STORE_IMPORT_LINE_BYTES];
+    snprintf(copy, sizeof copy, "%s", line);
+    char* text = trimText(copy);
+
+    if (text[0] == '\0')
+    {
+      continue;
+    }
+
+    char* fields[STORE_IMPORT_MAX_COLUMNS];
+    uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS);
+
+    for (uint8_t index = 0u; index < columnCount; index++)
+    {
+      fields[index] = trimText(fields[index]);
+    }
+
+    bool standard = isImportKeyName(fields[0]);
+
+    for (uint8_t index = 1u; standard && (index < columnCount); index++)
+    {
+      //-- Empty columns are ignored by the import (they feed no field), so
+      //-- they never make a header non-standard either.
+      if ((fields[index][0] != '\0') && (importFieldForColumn(fields[index]) == IMPORT_FIELD_NONE))
+      {
+        standard = false;
+      }
+    }
+
+    *outStandard = standard;
+    outcome = ESP_OK;
+  }
+
+  fclose(file);
+
+  return outcome;
 }
 
 //-- --------------------------------------------------------------------------

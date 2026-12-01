@@ -1734,6 +1734,28 @@ static void telegramCounterTaskLoop(void* argument)
   }
 }
 
+//-- Zeroes both telegram totals on operator request (the telnet zerocounters
+//-- command): the running counters are cleared under the data mutex and the
+//-- counter task is notified straight away, so the zeroed pair reaches NVS
+//-- before any reboot could restore the old values. The data loss counter
+//-- and the telegram sequence are untouched; counting continues from zero.
+void loggerReceiverZeroCounters(void)
+{
+  LoggerReceiver* self = &instance;
+
+  xSemaphoreTake(self->mutex, portMAX_DELAY);
+  self->acceptedCount = 0u;
+  self->rejectedCount = 0u;
+  xSemaphoreGive(self->mutex);
+
+  if (counterTaskHandle != NULL)
+  {
+    xTaskNotifyGive(counterTaskHandle);
+  }
+
+  LOGGER_LOGI(tag, "telegram counters zeroed by the console: accepted and rejected are 0 again");
+}
+
 //-- --------------------------------------------------------------------------
 //-- Receiver start / stop (callers hold the mutex)
 //-- --------------------------------------------------------------------------

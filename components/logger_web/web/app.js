@@ -1898,7 +1898,7 @@ const RING_EDIT_AMOUNT_FIELDS = ["ti", "te", "tg"];
 
 // Where the values come from and go: per-channel units for the tooltips.
 const RING_EDIT_CHANNEL_UNITS = ["kWh", "kWh", "kWh", "kWh", "m³"];
-const RING_EDIT_CHANNEL_NAMES = ["Ed T1", "Ed T2", "Er T1", "Er T2", "gas"];
+const RING_EDIT_CHANNEL_NAMES = ["Import T1", "Import T2", "Export T1", "Export T2", "gas"];
 const RING_EDIT_AMOUNT_NAMES = ["Import €", "Export € (credit)", "Gas €"];
 
 const ringEditor =
@@ -2747,8 +2747,12 @@ function ringEditChoiceChanged()
     return;
   }
 
-  setRingEditHint("The table still shows the " + ringEditor.loadedRing + " ring; press Load to " +
-                  "read the " + ring + " ring. Its pending edits stay kept.");
+  // Switching to another ring empties the screen: the table of the shown
+  // ring is dropped and the view waits for a fresh [Load] of the newly
+  // named ring (its typed draft stays kept in memory and reappears when
+  // that ring is loaded again; a [Load] still in flight is dropped).
+  ringEditShowEmpty("Screen cleared: press Load to read the " + ring +
+                    " ring (its pending edits stay kept).");
 }
 
 function ringEditBuildRequest(snapshot, draft)
