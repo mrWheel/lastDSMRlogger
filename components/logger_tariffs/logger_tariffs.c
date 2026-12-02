@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_tariffs.c - dynamic electricity tariff schedules
-//-- Date: 2026-11-24 · Build: 6
+//-- Date: 2026-12-02 · Build: 7
 //--
 //-- One sorted interval array in PSRAM is the live schedule; the same
 //-- content lands in a binary file on the meter store's LittleFS volume so
@@ -68,8 +68,13 @@ static const char* tag = "loggerTariffs";
 //-- accepts both versions: version 1 intervals are imported-price intervals.
 #define TARIFF_FILE_MAGIC "LDTF"
 #define TARIFF_FILE_VERSION 2u
-#define TARIFF_FILE_NAME "tariffs.bin"
-#define TARIFF_FILE_TMP_NAME "tariffs.tmp"
+#define TARIFF_FILE_NAME "tariffs.dat"
+#define TARIFF_FILE_TMP_NAME "tariffs.dat.tmp"
+
+//-- The file's previous name. A schedule still stored under it is migrated
+//-- once to the new name and the leftover is removed: the storage volume is
+//-- small and must not keep orphaned files behind.
+#define TARIFF_FILE_LEGACY_NAME "tariffs.bin"
 
 //-- Worst-case bytes of one serialised record: two 10-byte varints, three
 //-- floats and the presence byte, rounded up.
@@ -567,6 +572,16 @@ static void ensureLoaded(void)
   char path[96];
   tariffFilePath(path, sizeof path, false);
   FILE* file = fopen(path, "rb");
+  bool fromLegacy = false;
+
+  if (file == NULL)
+  {
+    //-- One-time migration: a schedule persisted under the previous name
+    //-- is still readable and lands under the new name below.
+    snprintf(path, sizeof path, "%s/%s", loggerStoreMountPoint(), TARIFF_FILE_LEGACY_NAME);
+    file = fopen(path, "rb");
+    fromLegacy = (file != NULL);
+  }
 
   if (file == NULL)
   {
@@ -727,6 +742,15 @@ static void ensureLoaded(void)
   free(payload);
 
   LOGGER_LOGI(tag, "loaded %u tariff interval(s) from %s", (unsigned)loadedCount, path);
+
+  if (fromLegacy)
+  {
+    if (persistSchedule(store, storeCount))
+    {
+      remove(path);
+      LOGGER_LOGI(tag, "migrated %s to %s", TARIFF_FILE_LEGACY_NAME, TARIFF_FILE_NAME);
+    }
+  }
 }
 
 //-- --------------------------------------------------------------------------

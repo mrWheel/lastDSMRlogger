@@ -1,7 +1,7 @@
 # Dynamic pricing with lastDSMRlogger
 
-fileVersion: [6] - 01-12-2026 - 12:43
-Buildnumber: 5 - Last update-date: 2026-12-01
+fileVersion: [7] - 02-12-2026 - 13:45
+Buildnumber: 6 - Last update-date: 2026-12-02
 
 Who is this for: users who want the logger to show real energy costs (and the
 current kWh price) instead of fixed manual prices, and who are comfortable
@@ -149,8 +149,19 @@ is the designed conflict rule, not a bug.
 the public EnergyZero endpoint
 `https://public.api.energyzero.nl/public/v1/prices` — quarter-hour
 electricity and daily gas, both `base_with_vat` — adds your contract
-surcharges and publishes the same document to your broker. Again standard
-library only.
+surcharges and then delivers the schedule on two paths: it publishes the
+same document to your broker **and** writes the very same records to a
+`tariffs.dat` file beside the config file. Again standard library only.
+
+The script is split into two parts you can adapt to the supplier your
+prices come from. Part 1 (`fetch_supplier_prices()` and
+`build_price_schedule()`) pulls the raw data from the supplier API; every
+supplier detail — URL, energy types, expected dates, time zone — is a
+standard setting in the configuration blocks at the top of the script.
+Part 2 (`write_tariff_records()`) writes the actual records to
+`tariffs.dat` through one standard function; the layout of the records is
+documented in that function's docstring and is the only contract between
+the two parts.
 
 `configEnergy.cfg`:
 
@@ -203,12 +214,20 @@ Dutch time), for example from cron:
 
 Script behaviour worth knowing (all visible in the code):
 
-- `--dry-run` prints the exact JSON without publishing — inspect it first.
+- `--dry-run` prints the exact JSON without publishing and without writing
+  the file — inspect it first.
+- Every other run also writes `tariffs.dat` beside `configEnergy.cfg`
+  (`--output <path>` overrides the location). The file is the same binary
+  schedule the logger keeps on its own volume (magic `LDTF`, varint
+  records — the layout is documented in `write_tariff_records()`), so you
+  can copy it onto the `DSMRLOGGER` SMB share: the device reads it from the
+  storage volume on the next boot. This is the path for users without a
+  broker — publishing to MQTT stays the normal route.
 - Electricity and gas are requested for "today"; the feed also returns
   tomorrow once published. Coverage spans two local days.
 - A quarter-hour only gets a gas price when one gas day **fully covers** it;
   quarter-hours without gas coverage are dropped and the script reports
-  *"Kwartieren zonder geldig gastarief zijn overgeslagen"*.
+  *"Quarter-hours without a valid gas price were skipped"*.
 - `export_surcharge_kwh` is mandatory in the config (empty aborts with an
   error); there is no way to omit the export price — set `0` if your feed
   has no real export compensation and you accept the market price as is.
@@ -282,8 +301,9 @@ curl -s -X POST -H 'Content-Type: application/json' \
   partial updates.
 - Everything that ended before the start of the **previous local calendar
   month** is pruned at ingest; the accepted schedule is persisted to
-  `tariffs.bin` on the device's LittleFS volume and reloaded after every
-  reboot.
+  `tariffs.dat` on the device's LittleFS volume and reloaded after every
+  reboot (a schedule still stored under the former name `tariffs.bin` is
+  migrated once on the first load after the rename).
 
 So a normal supplier flow (publish today+tomorrow every day) replaces the
 intervals it published before only when their boundaries are identical;
