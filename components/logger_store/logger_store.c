@@ -3046,9 +3046,13 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     //-- filled from the settings right away; the three tariff amounts wait
     //-- for the pair valuation (usage times the manual tariff 1 price,
     //-- which needs the counters of the line beside this one in the file).
-    bool hasImportAmount = false;
-    bool hasExportAmount = false;
-    bool hasGasAmount = false;
+    //-- The three waiting figures travel as missing flags: completeImportPair
+    //-- clears a flag when it values that amount, and the row landing below
+    //-- keeps the flag as its own missing marker (an inverted polarity here
+    //-- would let zeroPendingImportAmounts erase a freshly valued amount).
+    bool missingImport = false;
+    bool missingExport = false;
+    bool missingGas = false;
     bool hasNetworkAmount = false;
 
     for (uint8_t index = 1u; index < columnCount; index++)
@@ -3074,15 +3078,15 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
         break;
       case IMPORT_FIELD_AMOUNT_IMPORT:
         record.tariffAmountImportEuro = (float)atof(fields[index]);
-        hasImportAmount = fieldGiven;
+        missingImport = !fieldGiven;
         break;
       case IMPORT_FIELD_AMOUNT_EXPORT:
         record.tariffAmountExportEuro = (float)atof(fields[index]);
-        hasExportAmount = fieldGiven;
+        missingExport = !fieldGiven;
         break;
       case IMPORT_FIELD_AMOUNT_GAS:
         record.tariffAmountGasEuro = (float)atof(fields[index]);
-        hasGasAmount = fieldGiven;
+        missingGas = !fieldGiven;
         break;
       case IMPORT_FIELD_AMOUNT_NETWORK:
         record.networkCostsEuro = (float)atof(fields[index]);
@@ -3106,7 +3110,7 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     //-- are valued from the pair's usage, then let the waiting line land.
     if (pending.valid)
     {
-      completeImportPair(ring, &pending, &hasImportAmount, &hasExportAmount, &hasGasAmount, &record,
+      completeImportPair(ring, &pending, &missingImport, &missingExport, &missingGas, &record,
                          timeStamp, &settings);
       zeroPendingImportAmounts(&pending);
 
@@ -3124,9 +3128,9 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     pending.valid = true;
     pending.timeStamp = timeStamp;
     pending.record = record;
-    pending.missingImport = !hasImportAmount;
-    pending.missingExport = !hasExportAmount;
-    pending.missingGas = !hasGasAmount;
+    pending.missingImport = missingImport;
+    pending.missingExport = missingExport;
+    pending.missingGas = missingGas;
     snprintf(pending.keyText, sizeof pending.keyText, "%s", fields[0]);
   }
 
