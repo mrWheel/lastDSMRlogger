@@ -1,27 +1,35 @@
 # lastDSMRlogger
 <!--
-fileVersion: [67] - 01-12-2026 - 12:43
+fileVersion: [69] - 02-12-2026 - 17:05
 -->
 ESP-IDF application for the ESP32-S3 on the TFT LCD Display EC11 Piggyback
 Board v3. It reads P1 telegrams from a smart meter through parserDSMR and
-shows recent telegrams in a single-page web application with nine views:
+shows recent telegrams in a single-page web application with eleven views:
 Settings, Telegrams, Phase Load (a web replica of the on-device power
-panel), Show RingFile, Hours Graph, Days Graph, Months Graph, Actual
-Graph and Tariffs. Configuration is stored in NVS and survives a power cycle; the recent
-telegram history lives in RAM.
+panel), Show RingFile, Edit (the meter-ring history editor), Hours Graph,
+Days Graph, Months Graph, Actual Graph, Tariffs and API. Configuration is
+stored in NVS and survives a power cycle; the recent telegram history lives
+in RAM and the long-term meter history in three LittleFS ring files. The
+device also runs a telnet console, a read/write SMB share of the storage
+volume, an MQTT client (telegram publication plus tariff ingestion) and an
+on-device TFT panel with power and system screens.
 
 ## 1. Project layout
 
 |Path                              |Role                                                                                   |
 |----------------------------------|---------------------------------------------------------------------------------------|
-|`main/`                           |Application entry, NVS init, Wi-Fi provisioner and recovery manager task, P1 interface Kconfig |
-|`components/logger_settings/`     |Versioned NVS settings service, validation against parser profiles, data source and interval rules |
-|`components/logger_receiver/`     |Receive task ownership of UART adapter + parser, diagnostics, RAM telegram history     |
-|`components/logger_web/`          |esp_http_server: SPA assets and JSON API                                               |
-|`components/logger_tariffs/`      |Dynamic electricity tariffs: JSON validation, atomic apply, LittleFS persistence, aggregation |
-|`components/logger_board/`        |On-device TFT debug lines through the esp32_s3_piggyback component                     |
+|`main/`                           |Application entry, NVS init, Wi-Fi provisioner and recovery manager task, board bring-up, SMB share, SNTP and mDNS |
+|`components/logger_settings/`     |Versioned NVS settings service, validation against parser profiles, data source and interval rules, telnet ini export/import |
+|`components/logger_receiver/`     |Receive task ownership of UART adapter + parser, diagnostics, RAM telegram history, power history, UART0 TX forwarding, test-data generator |
+|`components/logger_store/`        |Meter store: three LittleFS ring files (hours, days, months), snapshot task, ring2csv/populate, ring editor transactions |
+|`components/logger_web/`          |esp_http_server: SPA assets, JSON API under `/api/v3/` and the WebSocket transport     |
+|`components/logger_tariffs/`      |Dynamic electricity tariffs: JSON validation, atomic merge, LittleFS persistence (`tariffs.dat`), aggregation, per-minute tariff calculator |
+|`components/logger_mqtt/`         |MQTT client: telegram publication and the retained tariff subscription                 |
+|`components/logger_telnet/`       |Telnet console on port 23: operator commands plus the verbose event channel            |
+|`components/logger_control/`      |Per-channel control slots (one web page, one telnet session), console event lines and the verbose-level serial mirror |
+|`components/logger_board/`        |On-device TFT panels (power, tariff and system screens) plus boot debug lines through the esp32_s3_piggyback component |
 |`components/esp32_s3_piggyback/`  |Vendored board component from mrWheel (pinned, see section 3)                          |
-|`managed_components/mrwheel__parserdsmr/` |Parser dependency from the ESP Component Registry (see section 3)                |
+|`managed_components/`             |Registry dependencies resolved at configure time: parserDSMR, ring_file_store, littlefs, smb_server, mqtt, cjson, mdns, esp-idf-wifi-provisioner (see section 3) |
 
 ## 2. Build, flash, monitor
 
@@ -40,19 +48,17 @@ idf.py build
 idf.py -p PORT flash monitor
 ```
 
-Flash and upload are performed by the user; this project never flashes
-automatically.
-
 ## 3. Dependencies and pinned revisions
 
 |Dependency                |Source                                                                                                     |Pin                                                          |
 |--------------------------|-----------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
 |parserDSMR                |ESP Component Registry `mrwheel/parserdsmr`, published from `https://github.com/mrWheel/parserDSMR`           |`^0.9.2` — added with `idf.py add-dependency "mrwheel/parserDSMR^0.9.2"` (registry names are lowercase; the `REQUIRES` name and the status console report the lowercase `parserdsmr`) |
-|esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |commit `912fa25b86fdb62d8f1005ae57e227c5803db373` (v1.3.0), vendored under `components/` |
+|esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |component version `v1.6.0` (the `PROG_VERSION` string in `esp32_s3_piggyback.c`), vendored under `components/` |
 |esp-idf-wifi-provisioner  |ESP Component Registry `michmich/esp-idf-wifi-provisioner`                                                  |version `0.4.0` (upstream commit `2c7aaa6aa0e319a429186ee470e137b8579f632f`) |
 |ring_file_store           |ESP Component Registry `mrwheel/ring_file_store`                                                            |`^0.1.3` |
 |littlefs                  |ESP Component Registry `joltwallet/littlefs`                                                                |`^1.23.1` |
-|smb_server                |ESP Component Registry `mrwheel/smb_server`                                                                 |`^0.3.1` (GPL-3.0, guest-only SMB2/SMB3 file server) |
+|smb_server                |ESP Component Registry `mrwheel/smb_server`                                                                 |`^0.3.1` (GPL-3.0, guest-only read/write SMB2/SMB3 file server) |
+|mqtt                      |ESP Component Registry `espressif/mqtt`                                                                     |`^1.1.0` (MQTT client for telegram publication and the tariff subscription) |
 |cjson                     |ESP Component Registry `espressif/cjson`                                                                    |`^1.7.19` (tariff document parsing) |
 |mdns                      |ESP Component Registry `espressif/mdns`                                                                     |`^1.15.1` (hostname and `_http._tcp` discovery on the local network) |
 
@@ -140,10 +146,10 @@ provisioner's first join (design in `recoveryWiFi.md`): persistent station
 and IP event handlers feed a queue that one task serialises. On a runtime
 drop the station reconnects with exponential backoff (2 s first delay,
 doubling to a 60 s cap, plus jitter); the backoff resets as soon as an
-address is in hand again. SNTP, the SPA server, the telnet console, the SMB
-share and MQTT publication are re-armed through the same idempotent startup
-path as the first join, so a duplicate signal can never start a second
-anything. Association and IP assignment have separate 15 s deadlines: a
+address is in hand again. The SPA server, the telnet console, the SMB share
+and MQTT publication are re-armed through the same idempotent startup path
+on every join (SNTP starts once per boot), so a duplicate signal can never
+start a second anything. Association and IP assignment have separate 15 s deadlines: a
 missing address is retried once through a DHCP re-request and then through a
 fresh connection attempt. When attempts keep failing, the manager escalates
 with a rate-limited adapter restart (at most one per 10 minutes, always
@@ -169,12 +175,12 @@ form-urlencoded commands, and raw telegram bytes arrive as a binary frame.
 The HTTP API is versioned: the only surface is `/api/v3/` (see API below),
 there are no unversioned `/api/` paths, so a future v4 can introduce its
 own syntax without an unversioned layer beside it. The SPA opens with the
-**Telegrams** view. Embedded
+**Phase Load** view at every start and reload of the page. Embedded
 assets are served with `Cache-Control: no-store` so a browser reload never
 runs a stale `app.js` after a firmware update. The web server task runs on
-an 8 KB stack: WebSocket command handling builds the telegram detail JSON
-(string builders plus `vsnprintf`) on that stack and the 4 KB default
-overflows, which previously killed the server and blanked the detail panes.
+a 10 KB stack: WebSocket command handling builds its JSON answers (string
+builders plus `vsnprintf`) on that stack and the 4 KB default overflowed,
+which previously killed the server and blanked the detail panes.
 
 The interface uses an iOS/macOS look and feel (system fonts, translucent
 header, grouped cards, an iOS blue accent, automatic light/dark mode). The
@@ -185,21 +191,26 @@ answer to the view's command on the device. The registry's `group` property
 assigns every view to one of the two bars: the **logger bar** shows the
 feature views (Telegrams, Phase Load, Hours, Days, Months, Actual) and ends
 with a **System** button, the **system bar** shows the settings views
-(Settings, Show RingFile, Tariffs, API) and ends with a **Back** button.
-Pressing System swaps to the system bar and opens its first view; pressing
-Back swaps to the logger bar and restores the logger screen last shown. Each
+(Settings, Show RingFile, Edit, Tariffs, API) and ends with a **Back**
+button.
+Pressing System swaps to the system bar and opens its first view (Settings);
+pressing Back swaps to the logger bar and restores the logger screen last
+shown. Each
 bar is named by a macOS-style leading caption left of the pills: **Logger:**
-before the feature buttons and **System:** before the settings buttons. The
-Phase Load view is the default screen at every start and reload of the page.
+before the feature buttons and **System:** before the settings buttons.
 
 - **Settings**: prefilled with the configuration currently stored in NVS and
   refilled after every save, so the form always shows the settings in force.
+  The form is switched by a radio-style group bar — **P1 port**, **Display**,
+  **M-Bus**, **MQTT**, **Network**, **Store** and **Tariffs** — the same
+  groups the telnet settings ini writes; one **Save** button submits the
+  whole configuration.
   A *Data source* toggle (iOS-style switch) switches between **Live data**
   (the fixed P1 input on UART0, GPIO43/44) and **Test data** (the internal
   generator); a *P1 RX polarity* toggle (iOS-style switch) selects **Normal**
   or **Inverted** reading of the live signal (ignored by the test generator);
   a *P1 Tx polarity (Forwarding Data)* toggle (iOS-style switch) selects
-  **Normal** or **Inverted** for both copies each forwarding burst sends out
+  **Normal** or **Inverted** for the copy each forwarding burst sends out
   on the UART0 TX pin (see *UART0 TX forwarding*);
   an **Interval** field in seconds sets how often a telegram is
   read: only one telegram is accepted per interval. The interval is
@@ -207,8 +218,13 @@ Phase Load view is the default screen at every start and reload of the page.
   becomes 600 — so a save never fails over the interval alone. Country, protocol
   profile (human-readable label, stable ID persisted, kept separate from the
   version reported by the meter), and M-Bus channels 1–4 with Auto, Disabled
-  or an explicit device type. All dropdowns are filled from the valid
-  choices the device reports. An **MQTT** group enters the broker IP/URL,
+  or an explicit device type (gas, water, heat, cooling, electricity or
+  other). All dropdowns are filled from the valid
+  choices the device reports. A **Display** group holds the **Board display**
+  toggle (**Piggyback board** / **No Display**), the **Display orientation**
+  toggle (**Normal** / **Upside down**) and the **Display timeout
+  (minutes)** field (1–60, default 10 — the backlight goes off that many
+  minutes after the last physical button action); an **MQTT** group enters the broker IP/URL,
   broker port, user, password, top topic, **Client ID** (the device segment
   of the tariff topic and the id the broker sees; empty leaves the segment
   out) and **Sub topic** of the tariff topic (empty selects `newTariffs`)
@@ -225,10 +241,11 @@ Phase Load view is the default screen at every start and reload of the page.
   a **Tariffs** group carries the **Dynamic Tariffs** switch, the manual
   prices **Tariff 1 Delivered (kWh)**, **Tariff 2 Delivered (kWh)**,
   **Tariff 1 Received (kWh)**, **Tariff 2 Received (kWh)** and **Tariff Gas
-  Delivered (m3)** in EUR, each accepted to five decimals (see *Dynamic
+  Delivered (m3)** in EUR, each accepted to five decimals and validated
+  within ±5 EUR (negative spot prices are valid; see *Dynamic
   electricity tariffs*), and a fixed
   monthly **Network &
-  transport costs (month)** amount in EUR — every ring record stores this
+  transport costs (month)** amount in EUR (validated 0..1000) — every ring record stores this
   amount prorated to its period (the days ring a thirtieth of the month,
   the hours ring a thirtieth of a day) and the *Netw.* column of the
   Months Graph *Costs* presentation prints the figure stored with the
@@ -247,32 +264,36 @@ Phase Load view is the default screen at every start and reload of the page.
   shown.
 - **Telegrams**: a read-only **scrolling log window** over the retained
   records, newest on top. Rows are plain lines and carry no click selection.
-  Each row shows the sequence number and the **meter time of OBIS
+  Each row shows the sequence number, the **meter time of OBIS
   `0-0:1.0.0`** — the `YYMMDDHHMMSSW` stamp (for example `260208173738S`,
-  `2026-02-08T17:37:38`) shown as `17:37:38`; `--:--:--` when the frame
-  publishes no usable timestamp. The detail pane fills once automatically
-  and then stays frozen on that record — new telegrams refresh the log rows
-  only, so the decoded summary and the raw telegram never blink away. The
-  **Show Last** button always (re)shows the last telegram that was read in. Each record shows sequence, meter time, receive
-  time (uptime and age: wall clock time is unavailable in this release),
+  `2026-02-08T17:37:38`) shown as `17:37:38`, `--:--:--` when the frame
+  publishes no usable timestamp — the active profile, the meter-reported
+  version and the CRC verdict. The detail pane follows the newest telegram
+  while it is following; the toolbar button **Pause** freezes the shown
+  record (new telegrams then refresh the log rows only, so the decoded
+  summary and the raw telegram never blink away) and **Show** returns to
+  following the last telegram that was read in. Each record shows sequence, meter time, receive
+  time (uptime since boot and age; once SNTP has set the clock the header
+  also prints the device's wall clock),
   active profile, reported meter version, validation status, the decoded
   summary (parser-supplied values, units and timestamps; disabled channels
   omitted; a channel without a reading shows `(unavailable)` while a
   measured zero stays visible) and the raw frame shown as plain text with
   original line endings and trailer.
-- **Realtime**: a web replica of the on-device power panel, opening with a
-  blue name bar that prints **RealtimePower** left aligned and the
+- **Phase Load**: a web replica of the on-device power panel, opening with a
+  blue name bar that prints **Phase Load** left aligned and the
   telegram counter right aligned. One centre-zero bar per phase plus
-  **Totaal** — consumption red to the left of centre, feed-in green to the
+  **Total** — consumption red to the left of centre, feed-in green to the
   right — on the very same scale ladder the display uses
-  (100/250/500/1000/1700/2400/3100/3800 W, the device picks the step and
-  sends it), each row carrying its current and voltage chips and its
+  (100/200/400/800/1500/3000/6000/12000/18000 W, the device picks the step
+  and sends it), each row carrying its current and voltage chips and its
   signed watt value centred above the bar with animated fills. Below
   the bars a vertical-bar history follows the total power across the last
   100 accepted measurements kept by the device (one sample per accepted
   telegram, so the history survives page reloads, reconnects and view
-  switches): one centre-zero bar per telegram with a brighter cap at the
-  value end, drawn over very thin scale division lines every quarter step
+  switches): one centre-zero bar per telegram — consumption red growing
+  upward, feed-in green hanging down — with a glowing dot on the newest
+  value, drawn over very thin scale division lines every quarter step
   and a zero line. The view refreshes
   at least every five seconds, and every read interval when the interval
   is shorter: the device pushes the newest power frame the moment a
@@ -281,22 +302,22 @@ Phase Load view is the default screen at every start and reload of the page.
 - **Show RingFile**: the stored records of one on-device meter ring (hours,
   days or months; a radio group picks the ring, a Refresh button re-requests
   it), newest period first: one table row per stored period with the five
-  meter counters (kWh and m³) and the three tariff amounts (EUR) per
-  direction of the energy: *Import* (what the used energy costs), *Export*
+  meter counters (kWh and m³), the three tariff amounts (EUR) per
+  direction of the energy — *Import* (what the used energy costs), *Export*
   (what the delivered-back energy earns) and *Gas* — fictional billing cents
-  while no tariff calculator runs.
+  while no tariff calculator runs — and the stored *Netw. €* figure.
   `cmd=ringfile&ring=<period>` on the WebSocket, `GET /api/v3/ringfile` with
   the optional `?ring=` query serve the same JSON.
 - **Hours Graph / Days Graph / Months Graph**: the usage overview of one
-  meter ring, styled after the `assets/hoursGraph.png`,
-  `assets/daysGraph.png` and `assets/monthsGraph.png` mockups: two stacked
+  meter ring (the months view styled after the `assets/MonthlyNew.png` and
+  `assets/MonthlyOld.png` mockups): two stacked
   panels on one shared period axis (oldest period left, newest right). The
   upper panel carries bars for the used (red) and returned (green) kWh on a
   zero line with a centred legend; the lower panel a blue line of the gas
-  m³ per period with its own legend. On the months view every period is
-  paired with the same month of the year before — YY-MM against
-  (YY-1)-MM, so each pair compares the month against last year (like the
-  monthsGraph mockup): the used pair — red this period, orange previous —
+  m³ per period with its own legend. The months view draws the newest
+  twelve months and pairs every period with the same month of the year
+  before — YY-MM against
+  (YY-1)-MM, so each pair compares the month against last year: the used pair — red this period, orange previous —
   stands side by side above the zero line, the returned pair — dark green
   this period, light green previous — below it, and the gas panel draws
   both lines (blue this period, light blue previous); a month whose
@@ -340,28 +361,34 @@ Phase Load view is the default screen at every start and reload of the page.
   when the direction saw no kWh. Every figure stands on its own row, these
   tables never
   carry a summed row. The months
-  Table is the two-year comparison of the old DSMRlogger32 history page
-  (`assets/oldMonthsTabel.png`): the drawn twelve months, newest on top,
-  each row showing used, returned and gas twice — this month and the same
-  month one year back (a year the ring no longer retains shows dashes) —
-  closing with a **Total** row that sums the drawn rows column by column
-  and a **Balance** row that nets used against returned per year. The
-  months view has a third option **Costs** (`assets/oldMonthsCosts.png`):
-  per drawn month the *Electra* amount (the import EUR amount the ring
-  stores with the record, what the used energy cost), the *Export* amount
-  (the stored export EUR amount, the positive compensation the
-  delivered-back energy earned), the *Gas* amount (the stored gas EUR
+  Table is the two-year comparison of the old DSMRlogger32 history page:
+  the drawn twelve months, newest on top, grouped under
+  *Import (kWh)*, *Export (kWh)* and *Gas (m³)* — each group showing this
+  month and the same month one year back (a year the ring no longer retains
+  shows dashes) —
+  closing with a **Totals** row that sums the drawn rows column by column,
+  a **Difference Import/Export** row that nets used against returned per
+  year pair, and an **Average monthly usage** row (those nets and the gas
+  totals divided by twelve). The
+  months view has a third option **Costs**, the old costs page:
+  per drawn month the *Energy* amount (the import EUR amount the ring
+  stores with the record minus the stored export EUR amount — what the used
+  energy cost, the delivered-back energy netted out as a credit), the
+  *Gas* amount (the stored gas EUR
   amount), *Netw.* (the network and transport amount stored with the
   record: the Settings month amount as saved when the record was written)
   and their
-  *Total* (Electra minus Export plus Gas plus Netw. — the very rule the
+  *Total* (Energy plus Gas plus Netw. — the very rule the
   Hours and Days *Total (€)* columns share), each month paired
   with the same month one year back, and an
-  **Advance** row printing each half's advance payment: that column's
-  total sum divided by twelve (the old page's *Voorschot Bedrag*).
-- **Actual Graph**: the realtime per-phase power overview, styled after the
-  `assets/actualGraph.png` mockup. The device keeps an internal rolling
-  table of the newest ~100 accepted telegrams in RAM: per sample the
+  **Average monthly amount** row printing each half's monthly amount: that
+  column's total sum divided by twelve (the old page's *Gemiddeld
+  Maandbedrag*).
+- **Actual Graph**: the realtime per-phase power overview. The device keeps
+  an internal rolling
+  table of the newest accepted telegrams in RAM — 100 slots baseline,
+  doubled to 200 when the heap allowed it at boot (the real slot count is
+  published as `capacity`): per sample the
   unsigned delivered and returned watts of each phase (OBIS
   `1-0:21/41/61.7.0` and `1-0:22/42/62.7.0`), the gas m³/h rate of the last
   observed gas-counter increase (held between gas arrivals) and the sample
@@ -370,11 +397,12 @@ Phase Load view is the default screen at every start and reload of the page.
   L1, red L2, dark red L3) and the returned watts downwards (light green
   L1, green L2, dark green L3), every phase keeping its own colour and its
   own slab with a white hairline on each phase boundary; six checkboxes
-  switch each phase series on and off and the watt scale follows the
+  (*Import L1..L3*, *Export L1..L3*) switch each phase series on and off and
+  the watt scale follows the
   visible series only. The lower panel carries the blue gas line. The
   rotated time labels hang under the plotted bars, not under the empty
   left of the plot. The newest sample always sits at the
-  right edge of the 100-slot plot: the graph fills from the right and
+  right edge of the plot: the graph fills from the right and
   shifts one slot left with every accepted telegram once the table is
   full. The view polls on the Phase Load timer; hovering a slot pops up a
   chip with the sample time, the per-phase kW and the gas m³/h.
@@ -384,65 +412,90 @@ Phase Load view is the default screen at every start and reload of the page.
   Delivered*, *Tariff Returned* and *Tariff Gas* (prices per kWh and per m³ in
   the document currency; an unknown price shows a dash and the row
   covering the present moment is highlighted). Expired intervals are not
-  shown. The table reads `GET /api/v3/tariffs?from=&to=&resolution=raw`
+  shown. The table reads `GET /api/v3/tariffs?from=<now-7d>&to=<now+366d>&resolution=raw`
   over plain HTTP when the view opens and on **Refresh** (like the API
   view the tariff table needs no WebSocket command), so it always shows
   what the tariff store holds right now.
 
-On-device TFT debug lines show the active browser screen, the last accepted
-telegram, and the Wi-Fi portal/connected state. With the first accepted
-telegram the screen is cleared and fully taken over by the **power screens**
-(no debug lines remain). Every screen opens with a light blue **heading
-row** carrying the screen name left aligned in black text — `PHASE LOAD`,
-`PHASE POWER` or `SYSTEM INFO` — and the screen function right aligned, and
-closes with a light blue **status row** carrying the reception note with the
-meter date and time of OBIS `0-0:1.0.0` (`DD-MM-YYYY HH:MM` without
-seconds) on the left and the `AUX: back` hint right aligned; the body of
-every screen stays white and all texts are English with no line wrapping.
-All panel text is rendered by the logger itself: it stretches the
-component's 5×7 font into a per-text cell size, so sizes like 9×14 or 7×11
-are possible instead of only the two integer font scales of the component.
-The [PHASE LOAD] screen shows one row per phase plus **Total**. Each row
-has a header band (phase current left and phase voltage right larger than
-the centred phase label; the total row shows the summed current and the
-average voltage) and a centre-zero watt bar carrying its integer scale
-labels (`-3800`, `0`, `3800`) inside the bar, with the whole bar track a
-few pixels away from both panel edges, followed by the watt value. Like the
-DSMRlogger32 power bars, the net power is *returned minus delivered*:
-consumption reads negative and is drawn **red** to the left of centre,
-feed-in reads positive and is drawn **green** to the right. The bar scale
-adapts to the size of the largest absolute watt of the frame: the smallest
-step of
-3800 → 3100 → 2400 → 1700 → 1000 → 500 → 250 → 100 W that fits it (a frame above
-3800 W fills the bar at the 3800 W step). The [PHASE POWER] screen lists
-the consumption of `Phase 1`, `Phase 2`, `Phase 3` and `Total` as four
-labelled signed watt values. The [SYSTEM INFO] screen groups the device
-facts in the sections `TELEGRAMS` (accepted and rejected counts), `P1
-INPUT` (country/protocol, RX polarity and meter time), `NETWORK` (SSID and
-IP) and `DEVICE` (uptime and firmware version). The panel layout adapts to
+On-device TFT debug lines show the parserDSMR version, the active browser
+screen, the P1 input note, and the Wi-Fi portal/connected state with the
+assigned IP address. With the first accepted
+telegram the screen is cleared and fully taken over by the **nine user
+screens** (no debug lines remain). Every screen opens with a light blue
+**heading row** carrying the screen name left aligned in black text —
+`PHASE LOAD`, `PHASE 1`/`PHASE 2`/`PHASE 3`/`TOTAL` or `SYSTEM INFO` — and
+the screen function right aligned, and closes with a light blue **status
+row** carrying only the reception counters, left aligned, as
+`Telegrms <n> | Err. <n>` (no date/time, no button hints); the body of
+every screen stays fully white and all texts are English, drawn in the
+component's bold rendering. All panel text uses the component's
+pixel-height font API (`tft_ec11_draw_text_px_bold`, heights 10..18 px),
+so each text carries exactly the size its role asks for instead of integer
+scales of one bitmap face.
+The [PHASE LOAD] screen (heading function `Watt bars`) shows one row per
+phase plus **Total**, labelled `Phase 1`, `Phase 2`, `Phase 3` and
+`Total`. Each row has a header band (phase current `…A` left, the phase
+label centred and phase voltage `…V` right, all in the 10 px face; the
+total row shows the summed current and the average voltage) and a
+centre-zero watt bar carrying its integer scale labels (`-<scale>`, `0`,
+`<scale>`) inside the bar, with the whole bar track a few pixels away from
+both panel edges; below the bar the signed value `%.1f Watt` in the 14 px
+face, coloured like the bar. Like the DSMRlogger32 power bars, the net
+power is *returned minus delivered*: consumption reads negative and is
+drawn **red** to the left of centre, feed-in reads positive and is drawn
+**green** to the right. The bar scale adapts to the size of the largest
+absolute watt of the frame: the smallest step of
+100/200/400/800/1500/3000/6000/12000/18000 W that fits it (a frame above
+18000 W stays on the 18000 W step, covering the theoretical maximum of a
+three-phase 25 A / 230 V connection). The SPA realtime view shares this
+ladder, so both presentations scale identically. The four **PHASE POWER**
+screens — `PHASE 1`, `PHASE 2`, `PHASE 3` and `TOTAL` (heading function
+`Import / export`) — each show their channel's delivered and returned
+watts as two large values stacked on the white body: **Delivered
+(Import)** drawn red and **Returned (Export)** drawn green, each under its
+left aligned caption and beside a black-framed tariff price box (`Cost
+kWh` and `Return kWh`) carrying the active price per kWh of its direction
+as `<currency> <price>`. Those prices follow the same rule as the meter
+store calculator: the dynamic table's prices while the dynamic tariffs
+switch is on and the table covers the frame's instant, the manual prices
+otherwise, picked by the frame's tariff indicator (OBIS `0-0:96.14.0`; a
+frame naming none prices like tariff 1). The three **SYSTEM INFO**
+screens group the device facts in `name : value` sections (a line too
+long for the panel is split over two lines at the last space): `Reception`
+shows `TELEGRAMS` (Accepted, Rejected) and `P1 INPUT` (country/profile,
+RX polarity); `Meter & net` shows `METER` (the meter date and time of OBIS
+`0-0:1.0.0` as `DD-MM-YYYY HH:MM` without seconds, `none` when the frame
+carries none) and `NETWORK` (SSID and IP); `Device` shows `DEVICE` (uptime
+as `Dd HH:MM:SS` and the firmware version). The panel layout adapts to
 the orientation reported by the board component (320×240 or 240×320).
 
 The *Board display* switch of the Display section of the Settings view
 picks the display mode: **Piggyback board** drives the panel, the encoder
 and the buttons as described below; **No Display** leaves the board
-untouched — the panel is never initialised, the backlight stays off and
-the board inputs are never started, and every panel view and button
-handling is simply off. The mode applies immediately on Save in both
+untouched — the backlight stays off, the board inputs are never started
+and every panel view and button handling is simply off. The boot sequence
+always brings the panel up first so the boot debug lines are visible on
+every start; with **No Display** the panel and the board inputs are torn
+down again right after the station has first joined — a tear-down while
+the network stack is still coming up would crash the logger, so it waits
+for that moment. At runtime the mode applies immediately on Save in both
 directions (no restart needed) and is stored with the other settings; the
 telnet settings ini carries it as `board = piggyback|none` in the
 `[display]` section.
 
-The board inputs are driven through the component's event queue (AUX button
-and encoder). The **rotary encoder** walks through all screens one by one:
-`PHASE LOAD` → `PHASE POWER` → `SYSTEM INFO` and back. A **short AUX
-press** invokes **Back** on the screen that opened the current one; a
-**medium-long AUX press** jumps straight to `SYSTEM INFO`. After the idle
-display timeout — the *Display timeout (minutes)* field (1..60) of the
-Display section of the Settings view — with no physical button action the
-backlight goes off; every button action while the panel is on restarts the
-timer and any **AUX press** lights a dark panel again, restarting the timer
-from that moment. New telegrams refresh the screen currently on view; the
-others show the latest frame when the encoder or Back brings them forward.
+The board inputs are driven through the component's event queue. The
+**rotary encoder** is the only means to browse: it walks through all nine
+screens one by one and wraps — `PHASE LOAD` → `PHASE 1` → `PHASE 2` →
+`PHASE 3` → `TOTAL` → `SYSTEM INFO (Reception)` → `SYSTEM INFO (Meter &
+net)` → `SYSTEM INFO (Device)` and back. The **AUX button** never
+switches a screen: it only lights a panel the idle timeout has darkened.
+After the idle display timeout — the *Display timeout (minutes)* field
+(1..60) of the Display section of the Settings view — with no physical
+button action the backlight goes off; every event on any button (encoder
+turns, the encoder button, AUX) restarts the timer, lit or dark, and an
+**AUX press** on a dark panel lights it again and restarts the timer from
+that moment. New telegrams refresh the screen currently on view; the
+others show the latest frame when the encoder brings them forward.
 
 Console diagnostics are deduplicated: an identical diagnostic text (for
 example a repeating `M-Bus device type mismatch @ 0-1:24.1.0`) reaches the
@@ -457,9 +510,10 @@ out of every counter, and an abandoned partial frame (the parser's
 inter-byte or frame timeout, the meter pausing between bursts) is not an
 error — the logger simply awaits the next complete telegram. Data loss has
 its own counter and an M-Bus type mismatch annotates an accepted telegram,
-so neither adds to the rejected total. Because older firmware counted every
-diagnostic, the persisted rejected total is rebased to zero once after this
-firmware boots.
+so neither adds to the rejected total. Because older firmware totals also
+counted parser timeouts, the persisted rejected total is rebased to zero
+once after this firmware boots (`rejected counter rebased: earlier totals
+also counted parser timeouts`).
 
 ### API — standard data calls under /api/v3/
 
@@ -467,8 +521,9 @@ Everything the telnet console and the SPA can request and show is
 retrievable as a plain GET under `/api/v3/`, each endpoint under a short
 descriptive English name. The JSON frames answer exactly what the console
 prints and what the SPA receives (they carry the same `type` tag); the
-index at `/api/v3` lists the surface live from the device. The two SPA
-actions (save settings, report the viewed screen) are POSTs in the same
+index at `/api/v3` lists the surface live from the device. The SPA
+actions (save settings, report the viewed screen, save a meter-ring
+editor edit) and the tariff-schedule upload are POSTs in the same
 namespace; a populate import stays on the console. There is no unversioned
 `/api/` surface: all endpoints are versioned so a future v4 can define its
 own syntax.
@@ -499,6 +554,11 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/store`                         |Console `filesystem list` command as JSON: every LittleFS volume file with its size, plus capacity, used and free bytes |
 |GET    |`/api/v3/csv?ring=hours\|days\|months`  |Console `ring2csv` content as a `text/csv` download: the same header and rows a ring2csv writes (re-importable through populate; the download lists oldest first while the volume file lists newest first), without touching the volume |
 |POST   |`/api/v3/view`                          |Reports the active browser screen name to the device display  |
+|GET    |`/api/v3/ringedit?ring=hours\|days\|months` |Editor snapshot of one meter ring: retained records newest first (the staged record included) with row pins, checksums and calendar key repair previews; answers `storeRunning`, `clockSynced` and the anchor verdict the editor needs |
+|POST   |`/api/v3/ringedit`                      |Applies one editor save (ring selector, snapshot pins, per-row consumption and tariff amount edits, optional `force` to accept non-descending readings) as a single ring transaction through a journal; a stale snapshot answers 409 |
+|GET    |`/api/v3/tariffs`                       |The active electricity tariff interval, or an explicit unavailable report |
+|GET    |`/api/v3/tariffs?from=<utc>&to=<utc>&resolution=raw\|hour\|day\|month` |Stored intervals (`raw`) or time-weighted price averages for the UTC range; gas prices only come back with `raw` — averaged buckets do not carry them |
+|POST   |`/api/v3/newTariffs`                    |Accepts the shared newTariff schedule JSON document (the exact same format as on the MQTT topic); invalid documents answer 400 with the validator's reason |
 
 ### Test data mode
 
@@ -519,17 +579,17 @@ every save path.
 
 ### UART0 TX forwarding
 
-Every accepted telegram is also forwarded out on the UART0 TX pin (GPIO43)
-as the exact accepted frame bytes. Every burst sends the frame
-back at 115200 baud and runs in a dedicated low-priority receiver
-task, so the blocking writes never stall reception. The copie go out
-straight from the retained history slot of the accepted telegram (sized for
-`DSMR_MAX_TELEGRAM_BYTES`, 12 KB — the parser's frame cap): reception is
-suspended for the whole burst, so the slot cannot be evicted while its
-bytes are on the wire and the forwarded bytes are exactly the bytes that
-were accepted. The per-burst UART0 driver sizes its TX ring to the frame
-plus slack, keeping only a few kilobytes of the internal heap busy while a
-burst runs.
+Every read-in telegram — accepted **and** interval-skipped alike — schedules
+one forwarding burst: exactly one copy of the exact accepted frame bytes
+goes out on the UART0 TX pin (GPIO43). Each burst uses the profile's line
+settings (the same baud, data bits, parity and stop bits the meter uses) and
+runs on its own low-priority forwarding task, so the blocking writes never
+stall reception. The receive task stages the exact bytes of the read-in
+frame under the history lock; the burst copies them into its own private
+buffer, so reception can already move on while the bytes are on the wire and
+the forwarded bytes are exactly the bytes that were read in. The per-burst
+UART0 driver sizes its TX ring to the frame plus 512 bytes of slack, keeping
+only a few kilobytes of the internal heap busy while a burst runs.
 
 Normal reception is suspended for the duration of a burst and everything
 captured while it runs is discarded: the live path stops the parserDSMR
@@ -543,24 +603,27 @@ detection skips the overlapping frame whole and the next complete telegram
 is processed normally. Test mode opens no receive UART at all; frames the
 generator produces during a burst are discarded the same way.
 
-Polarity follows the two SPA toggles. During a burst the copy leave the
-pin at the selected *P1 Tx polarity*, and the RXD inversion of the current
-*P1 RX polarity* setting is kept in the mask while it is active. Once TX is
-idle again the TX line returns to the polarity of the current P1 Rx
-polarity setting (the hardware update is skipped when it is already
-correct), and on resume RX is restored to its own setting. Each copy is
-confirmed on the wire with `uart_wait_tx_done()` (5 s timeout; a
-maximum-sized copy takes ≈1.5 s); a partial write or timeout skips the
-remaining copies and reception is still restored safely. A settings change
-that arrives mid-burst waits for the burst to finish and applies to the
-next operation, so the copy of one telegram always share one polarity.
-The console runs on USB-Serial-JTAG and never touches UART0. The console
-reports every burst with `forwarded <n> bytes on UART0 TX, tx polarity
-..., sent in <ms> ms, free heap <n>`.
+Bytes arriving on RX during a burst go into a 256-byte ring buffer and are
+dropped uncounted. Polarity follows the two SPA toggles. During a
+burst the copy leaves the pin at the selected *P1 Tx polarity*, and the RXD
+inversion of the current *P1 RX polarity* setting is kept in the mask while
+it is active. Once TX is idle again the TX line returns to the polarity of
+the current P1 Rx polarity setting (the hardware update is skipped when it
+is already correct), and on resume RX is restored to its own setting. The
+copy is confirmed on the wire with `uart_wait_tx_done()` (5 s timeout; a
+maximum-sized copy takes ≈1.5 s at 115200 baud); a partial write or timeout
+is reported (`UART0 TX copy incomplete` / `... did not finish on the wire`)
+and reception is still restored safely. A settings change that arrives
+mid-burst waits for the burst to finish and applies to the next operation,
+so the copy of one telegram always carries one polarity. The console runs on
+USB-Serial-JTAG and never touches UART0. The console reports every burst
+with `forwarded <n> bytes on UART0 TX, tx polarity ..., sent in <ms> ms,
+free heap <n>` (`aborted` in place of `sent` after a partial write or
+timeout).
 
-At most one forwarding burst happens per five seconds — or per interval when
-the interval is larger — so bursts stay paced at the 2 and 4 second
-intervals, while above four seconds every accepted telegram is forwarded.
+Bursts carry no extra pacing: every read-in telegram schedules exactly one
+copy and bursts queue behind each other — the newest scheduled frame always
+wins the wire.
 
 After a reconfiguration IDF may log `uart: GPIO 43/44 is not usable, maybe
 used by others` once per driver (re)install. This is a cosmetic bookkeeping
@@ -594,28 +657,29 @@ these commands (read-only except `populate` and `ring2csv`, which write to
 the LittleFS volume, `filesystem delete` and `filesystem rename`, which remove
 or rename one volume file after a typed confirmation, `settings save` and
 `settings load`, which export the NVS settings to an ini file on the volume
-and import one back, `sync`, which commits the ring files to storage, and
-`restart`, which synchronises the ring files and reboots the device after a
-typed confirmation):
+and import one back, `sync`, which commits the ring files to storage,
+`zerocounters`, which zeroes the reception counters after a typed
+confirmation, and `restart`, which synchronises the ring files and reboots
+the device after a typed confirmation):
 
 |Command          |Shows                                                            |
 |-----------------|-----------------------------------------------------------------|
 |`help`           |the command list                                                 |
-|`status`         |reception state, counters, clock, Wi-Fi, control owner **and** the device state block (copyright, hostname, versions, memory, chip, flash) |
+|`status`         |reception state, counters, clock, Wi-Fi, control owner, the two retained telegrams **and** the device state block (copyright, hostname, versions, memory, chip, flash) |
 |`version`        |firmware, parserDSMR and managed component versions              |
-|`telegrams`      |the telegrams retained in RAM                                    |
-|`telegram [<seq>]`|decoded fields of one retained telegram; without a sequence the most recently accepted telegram |
-|`raw [<seq>]`    |exact accepted bytes of one retained telegram; without a sequence the most recently accepted telegram |
+|`telegram`       |decoded fields of the most recently accepted telegram (there is no `[seq]` argument any more; `status` shows the two telegrams retained in RAM) |
+|`raw`            |exact accepted bytes of the most recently accepted telegram, same newest-only rule |
 |`power`          |the realtime power frame of the newest accepted telegram         |
-|`showring <ring>`|stored records of one meter ring: `month`, `days` or `hours`       |
-|`ring2csv <ring> [csv]`|writes one meter ring to the volume (asks the csv file name unless it follows the command; empty = `YYMMDDhhmm-<ring>.csv`, newest period first) (see below) |
-|`populate <ring> [mode] [file]`|imports a LittleFS csv file into one meter ring: `hours`, `days` or `months`, mode `overwrite` or `update`; the file may follow the command directly (see below) |
+|`showring <ring>`|stored records of one meter ring: `month`, `days` or `hours` (hours by default; `ringfile` stays as the old synonym) |
+|`ring2csv <ring> [csv]`|writes one meter ring to the volume; the ring selector is required (exporting is a write), the csv file name is asked unless it follows the command (empty = `YYMMDDhhmm-<ring>.csv`, newest period first) (see below) |
+|`populate <ring> [mode] [file]`|imports a LittleFS csv file into one meter ring: `hours`, `days` or `months`, mode `merge` (the default), `overwrite` or `update`; the file may follow the command directly (see below) |
 |`filesystem <action> [file]`|LittleFS volume: `list` shows files with sizes, capacity and free space (the old `store` command); `delete` asks `delete what file: ` and, when the file exists, `Are you sure (N/y)?`; `rename` asks the old name, the new name and `Are you sure (N/y)?`; `show` asks `show what file` and prints its contents skipping every control character (only visible characters); the file name may follow the action directly |
 |`settings <action> [file]`|`save` asks the ini file name (empty = `YYMMDDhhmm-settings.ini`, a plain name gets the `.ini` suffix) and writes every NVS entry to the volume; `load` asks the file and stores its values back into NVS (a restart applies them); the file name may follow the action directly |
 |`sync`           |write all ring files to storage at once and restart the synchronisation interval |
 |`verbose {0..3}`  |set console event reporting: 0 no debug lines, 1 events + errors, 2 + telegram related, 3 + info + warnings (see below) |
-|`restart`        |synchronise the ring files and reboot the device (asks `are you sure (N/y)?`, anything but `y`/`yes` cancels) |
-|`quit`           |close the session                                                |
+|`zerocounters`   |zero the accepted and rejected reception counters (asks `zero the accepted and rejected telegram counters? are you sure (N/y)?`, anything but `y`/`yes` cancels) |
+|`restart`        |synchronise the ring files and reboot the device (asks `restart the device now? are you sure (N/y)?`, anything but `y`/`yes` cancels) |
+|`quit`           |close the session (`exit` is the synonym)                          |
 
 Commands are case-insensitive and may be shortened to any leading part that
 names exactly one command (`show` and `showri` both mean `showring`); a word
@@ -649,33 +713,45 @@ interleaves into a command answer.
 `sync` asks the store task to commit the three ring files immediately
 instead of waiting for the configured rfs synchronisation interval (the
 interval timer restarts from that moment). `restart` always synchronises the
-rings first — the `sync` commit of all three ring files, waited for — so no
-staged records are lost by the reboot. It reboots the device and
+rings first — the `sync` commit of all three ring files, waited for with a
+10 s bound (`ring synchronisation did not confirm in time (is the meter
+store running?)` when even that is not enough) — so no staged records are
+lost by the reboot. It reboots the device and
 only does so after a typed `y` (or `yes`); an empty line or anything else
-cancels.
+cancels. `zerocounters` follows the same confirm-before-write pattern and
+resets only the accepted and rejected reception counters.
 
 ### SMB network share
 
 Once the station has joined and the meter store has mounted the LittleFS
 storage partition, the device also runs an SMB2/SMB3 file server on port 445
-(mrwheel's `smb_server` component). It publishes the storage volume as the
-read-only guest share `DSMRLOGGER`: the three ring files `hours.rfs`,
-`days.rfs` and `months.rfs` can be inspected or copied from any machine on
-the local network, while the logger's own records stay protected against
-accidental modification.
+(mrwheel's `smb_server` component). It publishes the whole storage volume as
+the guest share `DSMRLOGGER` **read/write**: the three ring files
+`hours.rfs`, `days.rfs` and `months.rfs`, the tariff schedule `tariffs.dat`
+and the csv files are inspectable, downloadable and uploadable from any
+machine on the local network — which is how a `tools/getPrices.py`
+`tariffs.dat` or a populate csv reaches the device without reflashing. The
+volume is small (256 KiB), so keep uploads modest. The logger's live ring
+records are still protected: littlefs refuses to unlink a file whose
+descriptor the firmware holds, so the open ring files cannot be replaced
+under the running logger.
 
 - macOS: `smbutil view -G //guest@<device-ip>`, then
   `open smb://guest@<device-ip>/DSMRLOGGER` (or Finder → Connect to Server).
-- Linux: `mount -t cifs //<device-ip>/DSMRLOGGER /mnt/dsmrlogger -o guest,ro`
+  Finder copies write in blocks, which the server handles; `cat >` and `cp`
+  write bit-exact too (verify with `cmp` after an upload).
+- Linux: `mount -t cifs //<device-ip>/DSMRLOGGER /mnt/dsmrlogger -o guest`
 - Windows: map `\\<device-ip>\DSMRLOGGER` in Explorer (any credentials work).
 
 The server is guest-only and never signs or encrypts traffic: there are no
 user accounts and no transport security, so only trusted local networks
 should reach the device. When the storage volume could not be mounted the
-share stays off and the console logs the reason.
+share stays off and the console logs the reason (`storage volume not
+mounted, the SMB share stays off`); the console confirms an open share with
+`SMB share 'DSMRLOGGER' open on port 445 (read/write, guest access)`.
 
-The share stays read-only by design, so import files (next subsection) land
-on the volume through the storage partition image, not through the share.
+Import files can also land on the volume through the storage partition image
+(next subsection) instead of the share.
 
 ### MQTT publication
 
@@ -689,12 +765,17 @@ on the local network (the broker may be any IP, host name or full
 |Broker port            |used when the broker text carries no port (default 1883)                                   |
 |User / Password        |broker credentials; both empty for an anonymous broker. The stored password is never sent to the browser: an empty password field keeps it, typing a new value replaces it |
 |Top topic              |every broadcast goes to `<top topic>/telegram` (empty selects `lastdsmrlogger`)            |
+|Client id              |the MQTT client id (empty lets the broker assign one); also names the middle level of the tariff subscription topic |
+|Sub topic              |last level of the tariff subscription topic (empty selects `newTariffs`)                   |
 |Broadcast interval (s) |how often the latest telegram is published; **0 = no broadcast**                           |
 
 When publication is on, the device publishes the **most recently accepted
 telegram** as one JSON document every interval seconds — and once right
 after every broker connect, so a fresh subscriber sees the latest frame
-without waiting. The document is `{"actual":{…}}` with one entry per
+without waiting. The publish is **QoS 0, non-retained**: subscribers must
+be listening when the frame goes out (the tariff schedule direction, in
+contrast, is a retained **QoS 1** subscription — see the dynamic tariffs
+section). The document is `{"actual":{…}}` with one entry per
 decoded field. The entry name is the field's display label when it has one
 — an adjusted label wins over the built-in name of the active profile's
 field table — and the **OBIS code** when the field carries no label. The
@@ -830,7 +911,9 @@ bucket at all. Prices aggregate as **time-weighted averages**: every bucket
 carries the seconds actually covered by an import (or export) price next to
 the bucket's total seconds, so partial coverage is distinguishable from
 full coverage; a bucket with no coverage reports `null` prices and 0
-covered seconds — unknown stays unknown.
+covered seconds — unknown stays unknown. Gas is deliberately **not**
+averaged into the buckets — gas bills per day, not per quarter-hour — so a
+gas price only comes back with `resolution=raw`.
 
 **Stored tariff amounts.** The ring stores three tariff amounts per period,
 named for the direction of the energy they value: the **import** amount
@@ -877,7 +960,9 @@ queryable.
 **Documented bounds.** Payload ≤ 96 KiB per document (both paths) carrying
 printable ASCII only (bytes 0x20–0x7E): the document must be **one single
 line**, pretty-printed JSON with newlines or tabs is refused, so minify it
-first (for example `jq -c`), ≤ 1024 intervals per batch, ≤ 8192 stored
+first (for example `jq -c`), JSON nesting ≤ 6 levels deep (`the document
+nests too deeply` — the bound protects the parser's stack, the shared
+format nests only a few levels), ≤ 1024 intervals per batch, ≤ 8192 stored
 intervals (over 60 days of quarter-hour prices), ≤ 744 buckets per
 aggregation (a full local month at hour resolution). A submission or query
 over a bound is refused — payload
@@ -896,9 +981,10 @@ later HTTP `POST` had replaced.
 
 The console command `populate {hours|days|months}` imports historical
 periods from a semicolon separated csv file on the LittleFS volume into one
-meter ring. After the ring selector the command asks for the input file,
-relative to the volume root (typically `RINGmonths.csv`); an empty
-line cancels.
+meter ring. After the ring selector the command asks
+`input file on LittleFS (e.g. RINGmonths.csv, empty line cancels): ` for
+the input file, relative to the volume root (typically `RINGmonths.csv`);
+an empty line cancels.
 
 The ring files carry a record layout marker on the volume (the tariff
 amounts moved from one per tariff — `t1`, `t2` — to one per direction of the
@@ -931,6 +1017,14 @@ and `tg`, named for the direction of the energy they value, and `nc`):
 |`tg`                               |gas amount                |€   |
 |`nc`                               |network costs             |€   |
 
+A file whose header names columns differently than the standard ones does
+not fail outright: the console asks
+`Import file column names are not standard - Continue (N/y)? ` — a `y`
+(or `yes`) takes the value columns **positionally in the ring's own
+order** (import T1, import T2, export T1, export T2, gas, `ti`, `te`,
+`tg`, `nc`), anything else (the empty line included) cancels before a
+single line is read.
+
 Unknown columns — including the `#` and the empty trailing columns
 handwritten files may carry — are skipped. Every data line starts with the
 period key (8, 6 or 4 digits) and carries its values in header order; **a
@@ -950,7 +1044,7 @@ already holds:
 
 |Mode (default)            |Effect                                                          |
 |--------------------------|----------------------------------------------------------------|
-|`merge`                   |keeps stored records and backfills every free slot of the retained window; periods older than the ring capacity (49 hours, 32 days, 24 months) are refused and reported |
+|`merge`                   |keeps stored records and backfills every free slot of the retained window; periods older than the ring capacity (49 hours, 32 days, 25 months) are refused and reported |
 |`overwrite`               |clears the ring just before the first valid data line, so the file alone names the stored periods and the whole file lands without window refusals |
 |`update`                  |only revises periods the ring already stores; every key it does not hold is refused as not stored, nothing is ever added |
 
@@ -1024,7 +1118,7 @@ a maintainer-side fix would make full-ring listings fast again.
 |Item                                    |Size                                                            |
 |----------------------------------------|----------------------------------------------------------------|
 |Parser workspace (telegram + raw copy)  |`DSMR_DEFAULT_WORKSPACE_BYTES` ≈ 40 KB (2 × 12 KB + tables)     |
-|Telegram history                        |1 record × (12 KB raw + up to 96 field snapshots) ≈ 50 KB     |
+|Telegram history                        |2 records × (12 KB raw + up to 96 field snapshots) ≈ 23 KB each |
 |Per-burst UART0 TX driver               |TX ring = frame length + 512 B, internal heap, only during a burst |
 |Requirement                             |accommodates at least two maximum-sized telegram records        |
 
@@ -1053,18 +1147,17 @@ effect on UART reception.
    `receiving on UART 0 at ... baud, profile ...` and the status strip moves
    from *awaiting configuration* to *awaiting data* to *accepted telegram*.
    Every accepted telegram then also produces a
-   `forwarded <n> bytes x 2 on UART0 TX, tx polarity ..., sent in <ms> ms`
-   line. (After updating from settings version 4 the stored configuration is
-   rejected once: open Settings and Save to store the version 5 blob.)
+   `forwarded <n> bytes on UART0 TX, tx polarity ..., sent in <ms> ms,
+   free heap <n>` line.
 3. With a conditioned P1 signal on GPIO44, one telegram per configured
    interval is read into the Telegrams view; console and reception operate
-   together. The TFT switches to the power panel with the first accepted
-   telegram and shows the phase and total watt bars with the meter
-   date/time. A short AUX press opens the per-phase power screen with the
-   large centred watts, the volts/amperes row and the centre-zero bar (the
-   encoder cycles Fase 1 → Fase 2 → Fase 3 → Totaal), a
-   medium-long AUX press shows the system information view, and a short
-   press returns to the bars.
+   together. The TFT switches to the power screens with the first accepted
+   telegram and shows the four watt-bar rows of `PHASE LOAD`. The rotary
+   encoder walks the nine screens (`PHASE LOAD` → `PHASE 1..3`/`TOTAL`
+   with their red/green delivered/returned values and price boxes → the
+   three `SYSTEM INFO` screens); the AUX button only lights a panel the
+   idle timeout has darkened. The meter date/time is shown on the
+   `SYSTEM INFO (Meter & net)` screen.
 4. Power-cycle the device: the configuration survives and reception restarts.
 5. Reserved peripheral pins (display, encoder, buttons, SD connector, I²C
    header) remain available for their board functions.

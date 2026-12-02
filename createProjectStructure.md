@@ -1,6 +1,7 @@
+<!--
+fileVersion: [1] - 02-12-2026 - 17:24
+-->
 # createProjectStructure.py
-
-This document reflects the current implementation in `createProjectStructure.py`. The script itself is the source of truth.
 
 ## Purpose
 
@@ -9,7 +10,7 @@ This document reflects the current implementation in `createProjectStructure.py`
 - build a project and collect artifacts for deployment, or
 - validate an existing local `projects/` tree and sync it to AWS with `rsync`.
 
-The script version currently reported in source is `v2.7 (2026-08-12)`.
+The script version currently reported in source is `v2.9 (2026-11-05)`.
 
 ## Supported project types
 
@@ -257,6 +258,8 @@ Then it uploads the entire local `projects/` directory to `<aws_target>/projects
 
 ## CLI usage
 
+Usage: `createProjectStructure.py [project] [--sync-aws | --only-sync-aws] [--aws-dry-run]` — the `--sync-aws` and `--only-sync-aws` modes are mutually exclusive, and `--aws-dry-run` previews either sync without copying. Invoked with no arguments the script prints its help and exits.
+
 From the repository root, or from any path using a relative/absolute argument:
 
 ```bash
@@ -295,7 +298,3 @@ python3 createProjectStructure.py <path-to-project> --only-sync-aws --aws-dry-ru
 - Missing `firmware.bin` is a hard error.
 - `buildfs` errors are logged as warnings only.
 - `--only-sync-aws` does not build anything; it only checks and syncs existing build output.
-
-## Source-of-truth rule
-
-If any behavior in this document conflicts with `createProjectStructure.py`, the Python code is authoritative. This markdown is only a summary of what the script currently implements.

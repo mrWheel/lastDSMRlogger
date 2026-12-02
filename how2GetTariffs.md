@@ -1,4 +1,4 @@
-fileVersion: [3] - 23-11-2026 - 22:35
+fileVersion: [4] - 02-12-2026 - 17:23
 
 # How to get dynamic energy tariffs for lastDSMRlogger
 

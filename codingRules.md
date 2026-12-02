@@ -1,3 +1,6 @@
+<!--
+fileVersion: [1] - 02-12-2026 - 17:30
+-->
 # Coding Rules
 
 - Always read this file first and apply all rules at the start of every modification.

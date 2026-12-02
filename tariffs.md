@@ -1,3 +1,5 @@
+fileVersion: [1] - 02-12-2026 - 17:22
+
 # Implement dynamic electricity tariffs in lastDSMRlogger
 
 Extend lastDSMRlogger to accept dynamic electricity tariffs through MQTT and an HTTP API. Users obtain prices from their energy supplier and publish them through Home Assistant, Node-RED, or a custom application. Support any supplier that can produce the documented JSON format.
@@ -39,7 +41,7 @@ Use the same versioned JSON format for MQTT and HTTP POST.
 
 ## MQTT input
 
-Reuse the existing MQTT client. Use `<hostname>/newTariffs` as the default topic and adapt the prefix to existing configuration where applicable. Expose the effective topic and preserve compatibility with the existing telegram publication topic.
+Reuse the existing MQTT client. Subscribe to `<top topic>/<client id>/<sub topic>` from the Settings **MQTT** group — the settings-driven topic, defaulting to `lastdsmrlogger/newTariffs` when the top topic and sub topic are empty (top topic `lastdsmrlogger`, sub topic `newTariffs`) — and expose the effective topic through the current-price endpoint (`GET /api/v3/tariffs` reports it as `mqttTopic`) so it never has to be assembled by hand. Preserve compatibility with the existing telegram publication topic.
 
 Recommend one retained QoS 1 message containing the available schedule, typically today and tomorrow when available. Reassemble fragmented MQTT payloads. Accept at least two full local days of quarter-hour prices, including a 25-hour day. Log the reason for invalid messages and preserve the stored schedule.
 

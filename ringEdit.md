@@ -1,7 +1,10 @@
 # Implement the RFS history editor in lastDSMRlogger
 
-Buildnumber: 24
-Last update-date: 2026-11-28
+<!--
+fileVersion: [1] - 02-12-2026 - 17:22
+-->
+Buildnumber: 25
+Last update-date: 2026-12-02
 
 Implement this feature in [lastDSMRlogger](https://github.com/mrWheel/lastDSMRlogger). Follow the repository's coding rules and use the existing SPA, HTTP server and store task. Deliver working firmware and SPA changes, plus the verification results requested below.
 Always use the field styles used in other SPA fields!
@@ -23,7 +26,7 @@ Always use the field styles used in other SPA fields!
   left exactly as it was.
 - Opening the editor (clicking **Edit** in the System group) always shows an empty screen:
   no ring is read from the device until [Load] is pressed.
-- Show the period key and all five cumulative meter readings as read-only values. These are electricity import T1/T2 (check this! I think there is only one import tariff), electricity export T1/T2 (check this. I think there is only 1 export tariff), and gas. Show a consumption input next to each reading, with kWh or m³ as appropriate. Include the stored tariff amounts described below. Keep the table usable on narrow screens.
+- Show the period key and all five cumulative meter readings as read-only values. These are electricity import T1, electricity import T2, electricity export T1, electricity export T2 (kWh) and gas (m³): both tariff registers exist in both directions. Show a consumption input next to each reading, with kWh or m³ as appropriate. Include the stored tariff amounts described below. Keep the table usable on narrow screens.
 - Show invalid values in red with a field-level explanation (tooltip). Use a subtle background tint for modified inputs, including tariff edits. Also mark automatically repaired keys and recalculated readings as pending. Invalid styling must remain visible on a modified cell. Reverting an edit should remove its highlight when the value matches the snapshot.
 - Put **Save** below the table. Preserve typed drafts when changing rings or leaving the view and re-apply them when that ring is loaded again. Save applies to the selected ring. Show progress and a specific validation, conflict, or storage error when applicable. Keep the draft on failure and report the reason. After a successful save, clear the draft and the table and show the empty screen again, and refresh any affected history views.
 

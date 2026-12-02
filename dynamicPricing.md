@@ -1,7 +1,7 @@
 # Dynamic pricing with lastDSMRlogger
 
-fileVersion: [7] - 02-12-2026 - 13:45
-Buildnumber: 6 - Last update-date: 2026-12-02
+fileVersion: [8] - 02-12-2026 - 17:26
+Buildnumber: 7 - Last update-date: 2026-12-02
 
 Who is this for: users who want the logger to show real energy costs (and the
 current kWh price) instead of fixed manual prices, and who are comfortable
@@ -133,15 +133,18 @@ needs only the Python standard library — no extra packages.
    curl -s http://lastlogger.local/api/v3/tariffs
    ```
 
-   `clockSynced` must be `true` (the device sets its clock via SNTP after
-   every Wi-Fi join) and `available` must be `true` with `start`, `end` and
+   `clockSynced` must be `true` (the device sets its clock via SNTP once
+   per boot) and `available` must be `true` with `start`, `end` and
    prices filled in.
 
 The first published schedule is stored. A **second** run of the script
-produces a schedule that no longer starts on the same quarter hour (the
-start always is "now, minus 2 hours"), so the device rightly refuses it with
-*"the batch overlaps a stored interval"* and keeps the first schedule. That
-is the designed conflict rule, not a bug.
+starts on the same quarter-hour grid (the start always is "now floored to
+the quarter hour, minus 2 hours"), so its intervals meet the stored ones at
+identical boundaries and are **replaced** — an update of the same start and
+end. Boundaries that overlap a stored interval while shifted (a hand-built
+document, or a publisher that drifts off the grid) stay refused with
+*"the batch overlaps a stored interval"*. That is the designed conflict
+rule, not a bug.
 
 ## 3. Real prices: `tools/getPrices.py`
 
@@ -436,8 +439,8 @@ calendar bucket (the device clock runs on `CET-1CEST`):
 - All document timestamps are **UTC**. Convert your supplier's local times
   with their real offset (01:00 in December is `00:00Z`, in July `02:00Z` —
   mind summer/winter time per date, not per month).
-- The device synchronises its clock via SNTP (`pool.ntp.org`) after every
-  Wi-Fi join and runs on `CET-1CEST`. Before the first synchronisation
+- The device synchronises its clock via SNTP (`pool.ntp.org`) **once per
+  boot** and runs on `CET-1CEST`. Before the first synchronisation
   `clockSynced` is `false`, the current price reports `available:false`, and
   retention pruning waits — prices you submit are still stored and become
   usable as soon as the clock is set.
@@ -462,7 +465,7 @@ A refused submission never applies partially.
 | MQTT publishes succeed but nothing changes       | Topic mismatch — compare the publisher topic with `mqttTopic` from `GET /api/v3/tariffs`; watch the device log for `tariff message via MQTT rejected: …` |
 | Device log: `could not subscribe to the tariff topic … (retrying in 10 s)` | Broker not ready/reachable at that moment; it retries automatically every 10 s |
 | `the document must be printable ASCII`           | Newlines/tabs in the body — send compact JSON (`jq -c`)                                                 |
-| `the batch overlaps a stored interval`           | New boundaries intersect stored ones; align timestamps, or this is the expected refusal of a re-run with shifted starts |
+| `the batch overlaps a stored interval`           | New boundaries intersect stored ones while shifted; align them to the stored grid (a re-run on the same quarter-hour grid replaces instead of refuses) |
 | `currency must be a three-letter code`           | `currency` missing or not exactly three letters                                                          |
 | `every interval must carry at least one price`   | Interval without any of the three price fields                                                           |
 | Prices never change the € columns                | **Dynamic Tariffs** switch off in Settings → Tariffs, or table covers nothing for that period (manual fallback prices used) |

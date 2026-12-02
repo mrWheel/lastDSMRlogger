@@ -1,3 +1,6 @@
+<!--
+fileVersion: [1] - 02-12-2026 - 17:23
+-->
 # WiFi and application session recovery
 
 This guide describes how to restore WiFi connectivity and resume network-dependent services after an access point (AP) interruption, an IP configuration failure, or a stalled application session. Use the platform-independent design with your network stack. The ESP-IDF mapping below shows how to implement it for an IPv4 station.
