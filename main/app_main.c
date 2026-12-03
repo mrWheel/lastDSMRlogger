@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: app_main.c - application entry
-//-- Date: 2026-11-27 · Build: 26
+//-- Date: 2026-12-03 · Build: 27
 //--
 //-- Boot order: NVS comes up first and the stored settings are read, because
 //-- the stored display mode decides whether the board stays up ("No Display"
@@ -11,9 +11,10 @@
 //-- starts as soon as a valid configuration is stored and
 //-- continues while Wi-Fi is disconnected. The Wi-Fi provisioner runs in its
 //-- own task because its start path blocks while it retries saved credentials;
-//-- the SPA server, the telnet console and the SMB share start after the
-//-- first successful connection because the captive portal owns port 80
-//-- during provisioning.
+//-- the SPA server, the telnet console, the SMB share and the OTA upload
+//-- listener start after the first successful connection because the captive
+//-- portal owns port 80 during provisioning and the OTA component needs a
+//-- station address.
 //--
 //-- The Wi-Fi task also owns runtime link recovery (recoveryWiFi.md): a
 //-- connection manager keeps the live association and IP picture, retries a
@@ -26,7 +27,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v0.6.19";
+static const char* PROG_VERSION = "v0.7.0";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -57,6 +58,7 @@ static const char* PROG_VERSION = "v0.6.19";
 #include "logger_web.h"
 #include "mdns.h"
 #include "nvs_flash.h"
+#include "ota_upload.h"
 #include "smb_server.h"
 #include "wifi_provisioner.h"
 
@@ -174,6 +176,19 @@ static void announceMdns(const char* hostname)
   {
     LOGGER_LOGW(tag, "mDNS _http._tcp service could not be added: %s",
                 esp_err_to_name(serviceResult));
+  }
+
+  //-- The OTA upload listener is announced next to it (see startOtaUpload):
+  //-- service browsers find the update port without any address knowledge,
+  //-- and a rename moves this record along with the rest because the
+  //-- responder stays owned here alone.
+  esp_err_t otaServiceResult =
+      mdns_service_add(NULL, "_esp-ota", "_tcp", CONFIG_OTA_UPLOAD_PORT, NULL, 0);
+
+  if (otaServiceResult != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "mDNS _esp-ota._tcp service could not be added: %s",
+                esp_err_to_name(otaServiceResult));
   }
 }
 
@@ -356,6 +371,62 @@ static void startSmbShare(void)
               (unsigned)config.port);
 }
 
+//-- Direct firmware upload from the local network through mrwheel's
+//-- ota_upload component: the host pushes the built image over TCP (the
+//-- idf.py ota host tool), the component validates it with the ESP-IDF OTA
+//-- APIs, writes the inactive slot of the partition table and reboots into
+//-- it. The custom table carries two 3 MiB app slots against the current
+//-- ~1.6 MiB image, so an update always lands with ample headroom. The
+//-- listener opens with the station address like every other network
+//-- service; the component's own mDNS advertisement stays off because this
+//-- file owns the single responder (see announceMdns).
+#define OTA_PREPARE_SYNC_TIMEOUT_MS 10000u
+
+//-- Runs in the OTA task before the inactive slot is written. The upload
+//-- ends in an immediate reboot, so the staged period records reach the
+//-- volume first — bounded like the telnet `restart` command, and a store
+//-- that cannot commit in time never aborts the update.
+static esp_err_t prepareForOtaUpload(void* ctx)
+{
+  (void)ctx;
+
+  if (!loggerStoreRequestSyncAndWait(OTA_PREPARE_SYNC_TIMEOUT_MS))
+  {
+    LOGGER_LOGW(tag, "meter store did not synchronise within the OTA bound, continuing");
+  }
+
+  return ESP_OK;
+}
+
+static void startOtaUpload(void)
+{
+  if (ota_upload_is_running())
+  {
+    //-- A repeated station reconnect reports another connect: one listener
+    //-- per boot is enough.
+    return;
+  }
+
+  const char* hostname = (activeNetworkConfig.hostname[0] != '\0') ? activeNetworkConfig.hostname
+                                                                   : LOGGER_HOSTNAME_DEFAULT;
+
+  ota_upload_config_t config = OTA_UPLOAD_CONFIG_DEFAULT();
+  config.hostname = hostname;
+  config.enable_mdns = false;
+  config.prepare_cb = prepareForOtaUpload;
+
+  esp_err_t result = ota_upload_start(&config);
+
+  if (result != ESP_OK)
+  {
+    LOGGER_LOGE(tag, "OTA upload could not start: %s", esp_err_to_name(result));
+    return;
+  }
+
+  LOGGER_LOGI(tag, "OTA upload ready on TCP port %u (idf.py ota --host %s.local)",
+              (unsigned)config.port, hostname);
+}
+
 //-- ==========================================================================
 //-- Wi-Fi recovery manager (recoveryWiFi.md)
 //--
@@ -476,8 +547,9 @@ static void wifiManagerResetPolicy(void)
 
 //-- Arms every network-dependent service for the current session. The first
 //-- join and every recovery enter through this same regular startup path
-//-- (section 5.3) and the started guards inside SNTP, web, telnet, SMB and
-//-- the MQTT gate make repeated calls harmless (section 4: idempotent).
+//-- (section 5.3) and the started guards inside SNTP, web, telnet, SMB, the
+//-- OTA upload listener and the MQTT gate make repeated calls harmless
+//-- (section 4: idempotent).
 static void handleStationUp(void)
 {
   if (servicesUp)
@@ -559,6 +631,10 @@ static void handleStationUp(void)
   }
 
   startSmbShare();
+
+  //-- The component needs a station address before it can listen (and the
+  //-- host tool needs a resolved name), so the OTA listener opens here.
+  startOtaUpload();
 }
 
 //-- One reconnect slot per outage: the next attempt gets a due time, the

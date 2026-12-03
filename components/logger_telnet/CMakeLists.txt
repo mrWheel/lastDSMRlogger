@@ -1,5 +1,5 @@
 # lastDSMRlogger - telnet console server
-# Date: 2026-11-24 · Build: 4
+# Date: 2026-12-03 · Build: 5
 #
 # Plain BSD-socket telnet console on port 23. The single-client rule lives in
 # the shared logger_control arbiter, so this component depends on it and on
@@ -36,7 +36,8 @@ foreach(telnetComponentEntry IN ITEMS
     "RING_FILE_STORE|mrwheel/ring_file_store|mrwheel__ring_file_store"
     "LITTLEFS|joltwallet/littlefs|joltwallet__littlefs"
     "SMB_SERVER|mrwheel/smb_server|mrwheel__smb_server"
-    "MQTT|espressif/mqtt|espressif__mqtt")
+    "MQTT|espressif/mqtt|espressif__mqtt"
+    "OTA_UPLOAD|mrwheel/ota_upload|mrwheel__ota_upload")
   string(REPLACE "|" ";" telnetComponentParts "${telnetComponentEntry}")
   list(GET telnetComponentParts 0 telnetComponentMacro)
   list(GET telnetComponentParts 1 telnetComponentName)

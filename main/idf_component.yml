@@ -1,5 +1,5 @@
 ## lastDSMRlogger - managed component dependencies
-## Date: 2026-11-27 · Build: 8
+## Date: 2026-12-03 · Build: 9
 ##
 ## The parserdsmr component decodes the P1 telegrams and is pulled as the
 ## ESP Component Registry release mrwheel/parserdsmr (registry names are
@@ -19,6 +19,9 @@
 ## core in 6.0 and lives in the registry since).
 ## The espressif/mdns component announces the stored hostname (and an
 ## _http._tcp service) so the SPA is reachable as http://<hostname>.local.
+## The ota_upload component accepts direct firmware uploads from the local
+## network (the idf.py ota host tool) and writes them into the inactive
+## slot of the partition table.
 ##
 ## Format for local component dependencies:
 ##   component_name:
@@ -33,4 +36,4 @@ dependencies:
   espressif/cjson: ^1.7.19
   mrwheel/parserdsmr: ^0.9.2
   espressif/mdns: ^1.15.1
-
+  mrwheel/ota_upload: ^1.0.0

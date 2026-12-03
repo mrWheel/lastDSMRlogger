@@ -1,6 +1,6 @@
 # lastDSMRlogger
 <!--
-fileVersion: [70] - 03-12-2026 - 07:52
+fileVersion: [71] - 03-12-2026 - 08:18
 -->
 ESP-IDF application for the ESP32-S3 on the TFT LCD Display EC11 Piggyback
 Board v3. It reads P1 telegrams from a smart meter through parserDSMR and
@@ -12,13 +12,14 @@ stored in NVS and survives a power cycle; the recent telegram history lives
 in RAM and the long-term meter history in three LittleFS ring files. The
 device also runs a telnet console, a read/write SMB share of the storage
 volume, an MQTT client (telegram publication plus tariff ingestion) and an
-on-device TFT panel with power and system screens.
+on-device TFT panel with power and system screens. Firmware updates can be
+pushed over the local network (OTA) without opening the enclosure.
 
 ## 1. Project layout
 
 |Path                              |Role                                                                                   |
 |----------------------------------|---------------------------------------------------------------------------------------|
-|`main/`                           |Application entry, NVS init, Wi-Fi provisioner and recovery manager task, board bring-up, SMB share, SNTP and mDNS |
+|`main/`                           |Application entry, NVS init, Wi-Fi provisioner and recovery manager task, board bring-up, SMB share, SNTP, mDNS and the OTA upload listener |
 |`components/logger_settings/`     |Versioned NVS settings service, validation against parser profiles, data source and interval rules, telnet ini export/import |
 |`components/logger_receiver/`     |Receive task ownership of UART adapter + parser, diagnostics, RAM telegram history, power history, UART0 TX forwarding, test-data generator |
 |`components/logger_store/`        |Meter store: three LittleFS ring files (hours, days, months), snapshot task, ring2csv/populate, ring editor transactions |
@@ -29,7 +30,7 @@ on-device TFT panel with power and system screens.
 |`components/logger_control/`      |Per-channel control slots (one web page, one telnet session), console event lines and the verbose-level serial mirror |
 |`components/logger_board/`        |On-device TFT panels (power, tariff and system screens) plus boot debug lines through the esp32_s3_piggyback component |
 |`components/esp32_s3_piggyback/`  |Vendored board component from mrWheel (pinned, see section 3)                          |
-|`managed_components/`             |Registry dependencies resolved at configure time: parserDSMR, ring_file_store, littlefs, smb_server, mqtt, cjson, mdns, esp-idf-wifi-provisioner (see section 3) |
+|`managed_components/`             |Registry dependencies resolved at configure time: parserDSMR, ring_file_store, littlefs, smb_server, mqtt, cjson, mdns, esp-idf-wifi-provisioner, ota_upload (see section 3) |
 
 ## 2. Build, flash, monitor
 
@@ -48,6 +49,40 @@ idf.py build
 idf.py -p PORT flash monitor
 ```
 
+### OTA firmware upload over the local network
+
+The partition table carries two app slots (`ota_0` and `ota_1`, 3 MiB
+each, against the current ~1.6 MiB image: 47% free), so a new firmware can
+be pushed over the network without opening the enclosure. Once the station
+has an address the device opens a TCP listener (default port 3232, through
+the registry component `mrwheel/ota_upload`) and advertises it as
+`_esp-ota._tcp` under the stored hostname.
+
+The push comes from the component repository's host tool, installed once
+into the same Python environment that runs `idf.py`:
+
+```
+git clone https://github.com/mrWheel/ota_upload.git
+python -m pip install -e ./ota_upload/host_tools
+```
+
+Then, from this project with a fresh build:
+
+```
+idf.py build
+idf.py ota --host <hostname>.local
+```
+
+(`<hostname>` is the Network group's hostname, e.g. `lastlogger`; an IP
+address works too.) Before the write begins the device synchronises the
+meter store (bounded at 10 s, like the telnet `restart`); it then writes
+the inactive slot, validates the image with the ESP-IDF OTA APIs and
+reboots into it. A refused push (bad protocol, oversized or invalid image)
+leaves the running firmware bootable.
+
+The protocol is unencrypted and unauthenticated: keep the OTA port on a
+trusted local network only.
+
 ## 3. Dependencies and pinned revisions
 
 |Dependency                |Source                                                                                                     |Pin                                                          |
@@ -61,6 +96,7 @@ idf.py -p PORT flash monitor
 |mqtt                      |ESP Component Registry `espressif/mqtt`                                                                     |`^1.1.0` (MQTT client for telegram publication and the tariff subscription) |
 |cjson                     |ESP Component Registry `espressif/cjson`                                                                    |`^1.7.19` (tariff document parsing) |
 |mdns                      |ESP Component Registry `espressif/mdns`                                                                     |`^1.15.1` (hostname and `_http._tcp` discovery on the local network) |
+|ota_upload                |ESP Component Registry `mrwheel/ota_upload`                                                                 |`^1.0.0` (GPL-3.0, direct TCP firmware upload on the local network; the `idf.py ota` host tool ships in the component repository's `host_tools/`) |
 
 parserDSMR is consumed as the ESP Component Registry release
 `mrwheel/parserdsmr`, resolved into `managed_components/` by the component

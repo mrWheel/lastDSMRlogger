@@ -1,9 +1,9 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [2] - 03-12-2026 - 07:52
+fileVersion: [3] - 03-12-2026 - 08:18
 -->
-Buildnumber: 30
+Buildnumber: 31
 Last update-date: 2026-12-03
 <!--
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
@@ -15,6 +15,7 @@ lastDSMRlogger shall read P1 telegrams from a Dutch or Belgian smart meter, vali
 - a single-page web application (SPA) served by the logger, with eleven views: **Settings**, **Telegrams**, **Phase Load** (live power bars), **Show RingFile** (stored periods), **Edit** (the meter-ring history editor), **Hours Graph**, **Days Graph**, **Months Graph**, **Actual Graph**, **Tariffs** and **API**;
 - a telnet console on port 23 for operator questions and the volume maintenance commands;
 - an SMB file share exposing the storage volume;
+- a direct OTA firmware upload listener on the local network (section 16);
 - MQTT: publication of the latest accepted telegram and subscription of the dynamic tariff schedule;
 - an on-device TFT panel driven through the board component: boot debug lines first, then nine user screens.
 
@@ -34,6 +35,7 @@ The project shall target the ESP32-S3 (8 MB flash, 8 MB octal PSRAM at 80 MHz) o
 |[ring_file_store](https://components.espressif.com/components/mrwheel/ring_file_store)|Fixed-capacity ring files of fixed-size records on a mounted filesystem.|
 |[littlefs](https://components.espressif.com/components/joltwallet/littlefs)|LittleFS volume mounted from the data partition.|
 |[smb_server](https://components.espressif.com/components/mrwheel/smb_server)|Guest-access SMB2/SMB3 file server for the storage volume (GPL-3.0).|
+|[ota_upload](https://components.espressif.com/components/mrwheel/ota_upload)|Direct local-network OTA firmware upload: TCP listener, ESP-IDF image validation, reboot into the inactive app slot (GPL-3.0).|
 |[esp-mqtt](https://components.espressif.com/components/espressif/mqtt)|MQTT client for telegram publication and the tariff subscription.|
 |[cJSON](https://components.espressif.com/components/espressif/cjson)|JSON building and parsing for the API, MQTT documents and the tariff schedule.|
 |[mdns](https://components.espressif.com/components/espressif/mdns)|`<hostname>.local` advertisement and `_http._tcp` service announcement.|
@@ -150,7 +152,7 @@ The Wi-Fi link is essential to the product: it is the route to the SPA, the API,
 3. Live state, not latched state. Runtime link status comes from the manager's association and IP picture, not from the provisioner's connection flag (which latches the initial success) nor from its IP getter (which can report a stale address over an outage). The SPA status and the telnet `status` answer the Wi-Fi questions from the manager's live state.
 4. Reconnect policy. After a runtime disconnect the manager schedules one `esp_wifi_connect()` attempt per due time using the credentials already configured in the driver, with exponential backoff from a short base (2 s) to a cap (60 s) plus jitter, one attempt in flight, checked request results, and the backoff reset as soon as the station has a usable address again.
 5. Separate deadlines. Association and IP assignment have separate deadlines (15 s), each logged so the log names the phase in which an attempt stalled. Association that yields no address re-requests DHCP once; a second expiry breaks the association and starts a fresh attempt through the retry policy.
-6. Idempotent service re-arm. Every network-dependent service (SNTP once per boot, hostname and mDNS announcement, fixed-IP pin, MQTT network gate, SPA server, telnet console, SMB share) is armed through the same regular startup path on the first join and on every recovery, and each owner guards itself so duplicate signals cannot create duplicate sessions or listeners. Client sessions go down with the link and are re-armed when the address returns.
+6. Idempotent service re-arm. Every network-dependent service (SNTP once per boot, hostname and mDNS announcement, fixed-IP pin, MQTT network gate, SPA server, telnet console, SMB share, OTA upload listener) is armed through the same regular startup path on the first join and on every recovery, and each owner guards itself so duplicate signals cannot create duplicate sessions or listeners. Client sessions go down with the link and are re-armed when the address returns.
 7. Escalation and observation. When attempts keep failing while the retry policy itself runs healthy, the manager escalates with a rate-limited adapter restart (at most one per 10 minutes) run through the connection manager and logged. State transitions, disconnect reasons, retry phases and attempt numbers are logged; credentials and tokens stay out of the log. A periodic reconciliation compares the manager's picture with the driver and netif state so a lost event cannot stall recovery.
 8. Provisioning stays provisioning. Saved credentials are retained during runtime outages; the captive portal remains the path for setup and reconfiguration, and the manager keeps its reconnect actions disabled while the portal owns the station. A boot while the access point is unavailable therefore ends in the portal and needs the portal (or a reboot once the access point is back).
 
@@ -166,7 +168,8 @@ The repository shall ship small host-side Python helpers in `tools/`, each readi
 
 • The receive path shall use `dsmrUartStart()`/`dsmrUartStop()` (no request pin) and `dsmrParserInit()` with caller-owned workspace sized by `dsmrParserWorkspaceSizeNeeded()`. Configuration changes shall stop and join the receive task before reinitialising the parser and starting the UART with the new settings. One receive task shall own the receiver and parser state; callback data needed elsewhere shall be copied within its documented lifetime. The big telegram buffers (parser workspace, staging record, retained history of two records, forwarding buffers) shall prefer PSRAM. The adapter shall report UART overflow and framing errors as data loss. The logger needs the public read-only raw byte view and length on the accepted `dsmrTelegramResult`; the parser preserves the bounded copy of the complete frame including every line ending and trailer byte, exposed only with the accepted event. Framing and CRC remain the parser's responsibility.
 • HTTP handlers shall read consistent snapshots and never hold receive-side locks while writing to the network, so slow or disconnected browser clients cannot stall UART reception. The HTTP server shall run with a modest task stack and a bounded number of URI handlers and sockets; the WebSocket supports a small fixed number of clients.
-• The deliverable shall include the ESP-IDF project files, the pinned registry dependencies, embedded SPA assets, the partition table with the 256 KiB LittleFS data partition, and a README with build, flash, monitor, Wi-Fi setup, P1 wiring, SMB usage and hardware verification instructions. The normal build path shall be `idf.py set-target esp32s3`, `idf.py build` and `idf.py -p PORT flash monitor`. The firmware and the board component shall each carry a version string; the SPA, console and API report them.
+• The deliverable shall include the ESP-IDF project files, the pinned registry dependencies, embedded SPA assets, the partition table with the 256 KiB LittleFS data partition, and a README with build, flash, monitor, Wi-Fi setup, P1 wiring, SMB usage, OTA upload and hardware verification instructions. The normal build path shall be `idf.py set-target esp32s3`, `idf.py build` and `idf.py -p PORT flash monitor`. The firmware and the board component shall each carry a version string; the SPA, console and API report them.
+• OTA firmware upload shall run through the registry component `mrwheel/ota_upload` (`^1.0.0`): the TCP listener opens with the station address through the same idempotent service path as the other network services and advertises `_esp-ota._tcp` under the stored hostname (one mDNS responder owner). A push writes the inactive app slot of the partition table — the two 3 MiB slots carry the current ~1.6 MiB image with ample headroom — the ESP-IDF OTA APIs validate the image before it becomes bootable and the device reboots into it; before the write begins the meter store gets a bounded synchronisation (10 s) so staged records reach the volume. A refused push leaves the running image bootable. The protocol is unencrypted and unauthenticated, so the documentation shall warn to keep the port on a trusted local network only; the `idf.py ota` host tool is supplied by the component repository's `host_tools/` package.
 
 17. Acceptance criteria
 
@@ -182,3 +185,4 @@ The repository shall ship small host-side Python helpers in `tools/`, each readi
 10. A retained tariff schedule (MQTT and the POST path identically) merges same-boundary updates, refuses overlapping conflicts and oversized/multi-line documents with the documented reasons, prunes to the previous month, and prices a minute of usage with the table's price; `resolution=hour/day/month` averages time-weighted local buckets and gas only returns with `raw`.
 11. The editor saves one ring as a single durable transaction: a power cut at every phase yields the complete old or complete new ring, never an empty replacement; stale saves answer 409; the confirmed second press bypasses only the descent check.
 12. The SMB share is writable from a standard client and every uploaded file verifies bit-exact against its source; uploads larger than a few kilobytes do not exhaust the heap.
+13. With the station joined the OTA listener is up (advertised as `_esp-ota._tcp`); a local push writes the built image into the inactive app slot, the image validates and the device reboots into it; a refused push (bad protocol, oversized or invalid image) leaves the running image bootable.

@@ -6,7 +6,7 @@
   "description_nl": "ESP32-S3 P1-slimmemeterlogger in native ESP-IDF: decodeert DSMR/M-Bus-telegrammen met parserDSMR, bedient een webapp met elf weergaven, telnetconsole, SMB-share en MQTT, bewaart uur-/dag-/maand-rings op LittleFS en waardeert ze met handmatige of dynamische tarieven.",
   "github_url": "https://github.com/mrWheel/lastDSMRlogger",
   "post_url": "https://willem.aandewiel.nl/",
-  "version": "0.6.17",
+  "version": "0.7.0",
   "author": "Willem Aandewiel (mrWheel)",
   "license": "MIT",
   "image": "thisProject.png"

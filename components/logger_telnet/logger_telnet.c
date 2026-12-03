@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_telnet.c - telnet console server on port 23
-//-- Date: 2026-11-26 · Build: 26
+//-- Date: 2026-12-03 · Build: 27
 //--
 //-- A plain BSD-socket console task: it listens on port 23, serves exactly
 //-- one session at a time and answers a command set from the receiver,
@@ -907,6 +907,7 @@ static const loggerTelnetComponentVersion COMPONENT_VERSIONS[] = {
     {LITTLEFS_COMPONENT_NAME, LITTLEFS_COMPONENT_VERSION},
     {SMB_SERVER_COMPONENT_NAME, SMB_SERVER_COMPONENT_VERSION},
     {MQTT_COMPONENT_NAME, MQTT_COMPONENT_VERSION},
+    {OTA_UPLOAD_COMPONENT_NAME, OTA_UPLOAD_COMPONENT_VERSION},
 };
 
 //-- Lists the managed components and their resolved versions.
