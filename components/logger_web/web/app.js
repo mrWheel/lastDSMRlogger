@@ -150,7 +150,7 @@ function bindElements()
                "inpRfsSync", "rfsWearEstimate", "inpDynamicTariffs",
                "inpTariff1", "inpTariff2", "inpTariff1Export", "inpTariff2Export",
                "inpTariffGas", "inpNetworkCosts",
-               "saveSettings", "telegramState", "showTelegram", "telegramLog",
+               "saveSettings", "telegramState", "showTelegram",
                "telegramDetail", "recordMeta", "recordNotes", "summaryTable", "rawView", "footerInfo",
                "powerPanel", "powerTelegram", "powerRows",
                "powerScaleLabel", "powerSpark",
@@ -1115,17 +1115,15 @@ function setTelegramState(message)
   el.telegramState.textContent = message;
 }
 
-// The log is a plain scrolling window over the retained records: rows are
-// not clickable and carry no selection. Each row shows the meter time of
-// OBIS 0-0:1.0.0 (for example 17:37:38) instead of a receive uptime. The
-// detail pane is filled once automatically and then stays frozen on that
-// record: new telegrams refresh the log rows only. Show starts a live
-// follow (the button becomes Pause): every newly accepted telegram is
-// shown until Pause freezes the shown record again.
+// The plain scrolling log window over the retained records was dropped from
+// this view: the newest accepted telegram is shown directly in the decoded
+// summary and its raw view, so the pushed list only names the newest
+// sequence here. The detail pane is filled once automatically and then stays
+// frozen on that record. Show starts a live follow (the button becomes
+// Pause): every newly accepted telegram is shown until Pause freezes the
+// shown record again.
 function renderTelegramList(telegrams)
 {
-  el.telegramLog.textContent = "";
-
   if (telegrams.length === 0)
   {
     // Only a never-filled pane is hidden: a shown detail survives an empty
@@ -1137,17 +1135,6 @@ function renderTelegramList(telegrams)
     }
     return;
   }
-
-  telegrams.forEach((telegram) =>
-  {
-    const line = document.createElement("div");
-    line.className = "logLine";
-    const crc = telegram.crcVerified ? "crc ok" : "no crc";
-    const meterTime = telegram.meterTimeText || "--:--:--";
-    line.textContent = "#" + telegram.sequence + "  " + meterTime + "  " + telegram.profileId +
-                       "  v" + telegram.reportedVersion + "  " + crc;
-    el.telegramLog.appendChild(line);
-  });
 
   state.latestSeq = telegrams[0].sequence;
 

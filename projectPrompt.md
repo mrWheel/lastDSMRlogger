@@ -1,10 +1,10 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [1] - 02-12-2026 - 17:20
+fileVersion: [2] - 03-12-2026 - 07:52
 -->
-Buildnumber: 29
-Last update-date: 2026-12-02
+Buildnumber: 30
+Last update-date: 2026-12-03
 <!--
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
 -->
@@ -82,7 +82,7 @@ In M-Bus **Auto** mode the application shall use the device type reported in the
 The SPA shall be served from the same origin as the API over one WebSocket (`/ws`) that carries every push and command. The device pushes a status frame every second, telegram updates when the accepted count changes, and a power frame with every accepted telegram; pushes go only to the browser that holds the web control slot. All responses shall carry `Cache-Control: no-store`. The eleven views:
 
 - **Settings**: the seven groups of section 4 behind a group bar (**P1 port, Display, M-Bus, MQTT, Network, Store, Tariffs**), saved with one action that re-shows the active configuration; settings inputs use the shared fieldset/row style throughout (never ad-hoc styling).
-- **Telegrams**: a read-only scrolling log over the retained RAM records — newest first, one row per record with sequence number, meter time, profile, meter-reported version and a CRC verdict; selecting a row shows its decoded summary (available electricity measurements and enabled M-Bus channels of that same telegram) and the exact raw bytes with original line endings and trailer, rendered as text and never as HTML. A follow toggle (default on) pins the view to the newest record; while the user inspects an older record new arrivals leave it in view until it ages out, and the view reports the eviction and returns to the latest. Wall-clock times render only once the clock is synchronised; until then uptime-relative ages are shown explicitly.
+- **Telegrams**: opens directly with the decoded summary of the newest accepted record — the record list was dropped; its header line carries the sequence number, meter time, profile, meter-reported version and a CRC verdict — and the exact raw bytes with original line endings and trailer, rendered as text and never as HTML (the summary covers available electricity measurements and enabled M-Bus channels of that same telegram). A follow toggle (default on, a Pause/Show button on the view title row) pins the view to the newest record; while paused new arrivals leave the shown record frozen until it ages out of the retained memory, and Show returns to the latest. Wall-clock times render only once the clock is synchronised; until then uptime-relative ages are shown explicitly.
 - **Phase Load**: a web replica of the on-device power bars — four rows (`Phase 1/2/3/Total`) with a centre-zero bar, consumption red to the left of centre and feed-in green to the right, the shared scale ladder (100/200/400/800/1500/3000/6000/12000/18000 W, smallest step that fits the largest absolute watt), a newest-100 history strip with a glowing dot on the newest value, and **Logger:**/**System:** caption rows with **System**/**Back** navigation.
 - **Show RingFile**: the stored records of one ring (hours/days/months selector), newest first, with the period, the five counters, the three tariff amounts (€) and the stored *Netw. €* figure.
 - **Edit**: the history editor (section 8).

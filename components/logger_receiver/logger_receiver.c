@@ -340,7 +340,7 @@ static bool isHmsText(const char* text)
          isdigit((unsigned char)text[6]) && isdigit((unsigned char)text[7]);
 }
 
-//-- The Telegrams log rows show the meter time published in OBIS 0-0:1.0.0:
+//-- The Telegrams view shows the meter time published in OBIS 0-0:1.0.0:
 //-- the YYMMDDHHMMSSW stamp (for example 260208173738S) read as 17:37:38.
 //-- The parser timestamp of the field is preferred; a plain digit value is
 //-- parsed as fallback. The text stays empty when the frame has no usable

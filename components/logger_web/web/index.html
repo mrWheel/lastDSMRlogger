@@ -304,14 +304,14 @@
     </section>
 
     <section id="viewTelegrams" class="card">
-      <h2>Telegrams</h2>
-      <div id="telegramState" class="message"></div>
+      <!-- The retained-records log window was dropped from this view: the
+           newest accepted telegram is shown directly in the decoded summary.
+           The title row keeps the follow toggle (Pause/Show). -->
       <div class="listToolbar">
+        <h2>Telegrams</h2>
         <button id="showTelegram" type="button">Pause</button>
       </div>
-      <!-- Read-only scrolling log of the retained records: rows show the
-           meter time of OBIS 0-0:1.0.0 and carry no click selection. -->
-      <div id="telegramLog" aria-label="Recent telegrams"></div>
+      <div id="telegramState" class="message"></div>
 
       <div id="telegramDetail" hidden>
         <h3>Decoded summary</h3>

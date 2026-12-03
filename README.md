@@ -1,6 +1,6 @@
 # lastDSMRlogger
 <!--
-fileVersion: [69] - 02-12-2026 - 17:05
+fileVersion: [70] - 03-12-2026 - 07:52
 -->
 ESP-IDF application for the ESP32-S3 on the TFT LCD Display EC11 Piggyback
 Board v3. It reads P1 telegrams from a smart meter through parserDSMR and
@@ -262,17 +262,16 @@ before the feature buttons and **System:** before the settings buttons.
   applies the complete configuration as one operation and stores it in NVS;
   on any failure the active configuration is preserved and the reason is
   shown.
-- **Telegrams**: a read-only **scrolling log window** over the retained
-  records, newest on top. Rows are plain lines and carry no click selection.
-  Each row shows the sequence number, the **meter time of OBIS
-  `0-0:1.0.0`** — the `YYMMDDHHMMSSW` stamp (for example `260208173738S`,
-  `2026-02-08T17:37:38`) shown as `17:37:38`, `--:--:--` when the frame
-  publishes no usable timestamp — the active profile, the meter-reported
-  version and the CRC verdict. The detail pane follows the newest telegram
-  while it is following; the toolbar button **Pause** freezes the shown
-  record (new telegrams then refresh the log rows only, so the decoded
-  summary and the raw telegram never blink away) and **Show** returns to
-  following the last telegram that was read in. Each record shows sequence, meter time, receive
+- **Telegrams**: opens directly with the **decoded summary** of the newest
+  accepted telegram; the read-only **scrolling log window** over the retained
+  records was dropped from this view, so the sequence number, the **meter
+  time of OBIS `0-0:1.0.0`** — the `YYMMDDHHMMSSW` stamp (for example
+  `260208173738S`, `2026-02-08T17:37:38`) shown as `17:37:38`, `--:--:--`
+  when the frame publishes no usable timestamp — the active profile, the
+  meter-reported version and the CRC verdict ride along in the summary
+  header line. The title row carries the button **Pause**, which
+  freezes the shown record (new telegrams are then ignored) and **Show**,
+  which returns to following the last telegram that was read in. Each record shows sequence, meter time, receive
   time (uptime since boot and age; once SNTP has set the clock the header
   also prints the device's wall clock),
   active profile, reported meter version, validation status, the decoded
