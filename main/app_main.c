@@ -1,15 +1,18 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: app_main.c - application entry
-//-- Date: 2026-12-03 · Build: 27
+//-- Date: 2026-12-03 · Build: 28
 //--
 //-- Boot order: NVS comes up first and the stored settings are read, because
 //-- the stored display mode decides whether the board stays up ("No Display"
 //-- is brought up for a reliable boot and torn down once the station has
 //-- joined); then the
-//-- board debug lines (when enabled), then the P1 receiver. Reception
-//-- starts as soon as a valid configuration is stored and
-//-- continues while Wi-Fi is disconnected. The Wi-Fi provisioner runs in its
+//-- board debug lines (when enabled). The logger always boots completely
+//-- first — Wi-Fi task, ready line, SPA — and the P1 receiver only starts
+//-- afterwards, on a small task of its own: with no meter on the P1 port
+//-- (a floating RX line) booting must never wait on the port, reception
+//-- simply begins as soon as the task gets its turn and then continues
+//-- while Wi-Fi is disconnected. The Wi-Fi provisioner runs in its
 //-- own task because its start path blocks while it retries saved credentials;
 //-- the SPA server, the telnet console, the SMB share and the OTA upload
 //-- listener start after the first successful connection because the captive
@@ -27,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v0.7.1";
+static const char* PROG_VERSION = "v0.7.2";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1136,6 +1139,36 @@ static void tftTariffPrices(uint8_t tariffIndicator, float* importPricePerKwh,
   snprintf(currencyOut, currencySize, "%s", loggerTariffsCurrency());
 }
 
+//-- --------------------------------------------------------------------------
+//-- Deferred receiver start (the boot must never wait on the P1 port)
+//-- --------------------------------------------------------------------------
+
+//-- The copy of the stored configuration the deferred start task opens the
+//-- P1 port with (the receiver keeps its own copy after the start).
+static loggerSettingsConfig bootReceiverSettings;
+
+//-- The receiver opens UART0 and installs the adapter task; with no meter
+//-- attached the RX pad floats and the line is noisy. Starting the receiver
+//-- on this small task after the ready line keeps every boot path - the
+//-- panel, the Wi-Fi task, the SPA - independent of the state of the P1
+//-- port.
+#define RECEIVER_START_TASK_STACK_BYTES 4096
+#define RECEIVER_START_TASK_PRIORITY 2
+
+static void receiverStartTask(void* argument)
+{
+  const loggerSettingsConfig* config = (const loggerSettingsConfig*)argument;
+
+  esp_err_t started = loggerReceiverStart(config);
+
+  if (started != ESP_OK)
+  {
+    LOGGER_LOGE(tag, "receiver could not start with stored settings: %s", esp_err_to_name(started));
+  }
+
+  vTaskDelete(NULL);
+}
+
 void app_main(void)
 {
   //-- Serial quiet mode: the console shows warnings and errors only. The
@@ -1201,13 +1234,10 @@ void app_main(void)
     loggerBoardSetRotation(settings.displayFlipped);
     loggerBoardSetDisplayTimeoutMinutes(settings.displayTimeoutMinutes);
 
-    esp_err_t started = loggerReceiverStart(&settings);
-
-    if (started != ESP_OK)
-    {
-      LOGGER_LOGE(tag, "receiver could not start with stored settings: %s",
-                  esp_err_to_name(started));
-    }
+    //-- The receiver itself opens the P1 port at the end of this function,
+    //-- on its own task, after the ready line and the Wi-Fi task (see
+    //-- receiverStartTask): the boot never waits on the P1 port.
+    bootReceiverSettings = settings;
 
     //-- The network identity takes the stored hostname (the fixed IP waits
     //-- for the first lease) and the MQTT client starts when the settings
@@ -1261,4 +1291,28 @@ void app_main(void)
   }
 
   loggerBoardShowScreen("ready");
+
+  //-- The boot is complete: panel, store, tariffs and the Wi-Fi task are up.
+  //-- Only now the receiver opens the P1 port. Starting it last and on a
+  //-- task of its own means a missing meter (floating RX, noisy line) can
+  //-- never hold the boot screen, the Wi-Fi join or the SPA hostage.
+  if (haveSettings)
+  {
+    BaseType_t receiverStarted =
+        xTaskCreate(receiverStartTask, "p1Start", RECEIVER_START_TASK_STACK_BYTES,
+                    &bootReceiverSettings, RECEIVER_START_TASK_PRIORITY, NULL);
+
+    if (receiverStarted != pdPASS)
+    {
+      LOGGER_LOGE(tag, "could not create the receiver start task, starting reception inline");
+
+      esp_err_t started = loggerReceiverStart(&bootReceiverSettings);
+
+      if (started != ESP_OK)
+      {
+        LOGGER_LOGE(tag, "receiver could not start with stored settings: %s",
+                    esp_err_to_name(started));
+      }
+    }
+  }
 }

@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_receiver.c - P1 receiver, parser state and telegram history
-//-- Date: 2026-11-27 · Build: 21
+//-- Date: 2026-12-03 · Build: 22
 //--
 //-- The parserDSMR adapter task owns the parser instance while it runs. The
 //-- event callback copies the complete accepted frame and the decoded fields
@@ -54,9 +54,16 @@ static const char* tag = "loggerReceiver";
 //-- runs on the native USB serial/JTAG peripheral, so UART0 is free.
 #define LOGGER_P1_UART_PORT UART_NUM_0
 
-//-- Lower priority than the WiFi stack but above the HTTP server task so a
-//-- slow browser cannot stall reception.
-#define LOGGER_P1_TASK_PRIORITY 6
+//-- Below the boot, Wi-Fi recovery and HTTP server tasks: with no meter on
+//-- the P1 port the RX pad floats and picks up noise, and the receive task
+//-- then runs on almost every poll round. At the old priority 6 such a
+//-- storm starved the Wi-Fi task and the boot path (the logger stayed on
+//-- the boot screen and the SPA never came up). Reception is soft
+//-- real-time - one telegram per second into a 4 KB ring - so priority 3
+//-- stays safe: the ring and the adapter's 100 ms poll period absorb a
+//-- scheduler gap, and a slow browser never stalls reception because the
+//-- handlers work from copied snapshots.
+#define LOGGER_P1_TASK_PRIORITY 3
 #define LOGGER_P1_TASK_STACK_BYTES 4096
 
 //-- A last accepted record older than the larger of three profile intervals
