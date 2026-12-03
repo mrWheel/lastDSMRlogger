@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v0.7.2";
+static const char* PROG_VERSION = "v0.7.3";
 
 #include <inttypes.h>
 #include <stdio.h>

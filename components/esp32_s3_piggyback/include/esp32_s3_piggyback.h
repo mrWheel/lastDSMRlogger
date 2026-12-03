@@ -107,8 +107,10 @@ extern "C"
 //-- canvas includes room for descenders; the character cell is exactly
 //-- height_px tall, so add your own vertical spacing between lines. The
 //-- same UTF-8/Latin-1 accent folding and the same hollow-box fallback
-//-- glyph as the native faces are used; on the 14 through 18 px faces the
-//-- lowercase letters fold onto uppercase like on the legacy 5x7 face.
+//-- glyph as the native faces are used; all nine faces draw lowercase as
+//-- lowercase (10 through 13 px: authored lowercase with real descenders
+//-- for g j p q y; 14 through 18 px: compact lowercase without
+//-- descenders, kept inside the cell).
 #define TFT_EC11_FONT_MIN_HEIGHT_PX 10
 #define TFT_EC11_FONT_MAX_HEIGHT_PX 18
 
@@ -145,6 +147,21 @@ extern "C"
   //-- keeps the plain rendering.
   esp_err_t tft_ec11_draw_text_px_bold(int x, int y, const char* text, int height_px,
                                        uint16_t background, uint16_t foreground, bool bold);
+
+  //-- Nearest-neighbour enlargement of one pixel-height face: every source
+  //-- glyph pixel is painted as a scale by scale block of TFT pixels, so a
+  //-- 10..18 px strike draws at whole multiples of its size without any new
+  //-- bitmap data. scale must be 1..8 (1 renders exactly like
+  //-- tft_ec11_draw_text_px_bold). The cleared background rectangle and the
+  //-- advance scale with it: the text occupies decoded character count x
+  //-- advance x scale pixels, (height_px x scale) rows tall. bold paints
+  //-- every lit pixel a second time one destination pixel to the right, so
+  //-- the extra column stays inside the scaled cell exactly as on the plain
+  //-- faces. Argument checks and error behaviour match
+  //-- tft_ec11_draw_text_px_bold.
+  esp_err_t tft_ec11_draw_text_px_bold_scaled(int x, int y, const char* text, int height_px,
+                                              int scale, uint16_t background, uint16_t foreground,
+                                              bool bold);
 
   esp_err_t tft_ec11_inputs_start(size_t queue_length);
   void tft_ec11_inputs_stop(void);

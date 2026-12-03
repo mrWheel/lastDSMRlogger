@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [73] - 03-12-2026 - 09:43
+fileVersion: [74] - 03-12-2026 - 21:07
 
-Buildnumber: 45
+Buildnumber: 46
 Last update-date: 2026-12-03
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -30,9 +30,13 @@ runs on standard hardware. Either:
   soldered wires (wiring in section 4); the logger then serves everything
   over the network only.
 
-![RJ12 P1 interface board, top side](assets/RJ12board_top.png)
+<div align="center">
+<img src="./assets/images/RJ12board_top.png" width="50%">
+</div>
 
-![RJ12 P1 interface board, back side](assets/RJ12board_back.png)
+<div align="center">
+<img src="./assets/images/RJ12board_back.png" width="50%">
+</div>
 
 What the logger offers, in short — every topic is covered in its own section:
 
@@ -142,7 +146,7 @@ trusted local network only.
 |Dependency                |Source                                                                                                     |Pin                                                          |
 |--------------------------|-----------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
 |parserDSMR                |ESP Component Registry `mrwheel/parserdsmr`, published from `https://github.com/mrWheel/parserDSMR`           |`^0.9.2` — added with `idf.py add-dependency "mrwheel/parserDSMR^0.9.2"` (registry names are lowercase; the `REQUIRES` name and the status console report the lowercase `parserdsmr`) |
-|esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |component version `v1.6.0` (the `PROG_VERSION` string in `esp32_s3_piggyback.c`), vendored under `components/` — the only dependency not taken from the registry (see below) |
+|esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |component version `v1.6.1` (the `PROG_VERSION` string in `esp32_s3_piggyback.c`), vendored under `components/` — the only dependency not taken from the registry (see below) |
 |esp-idf-wifi-provisioner  |ESP Component Registry `michmich/esp-idf-wifi-provisioner`                                                  |version `0.4.0` (upstream commit `2c7aaa6aa0e319a429186ee470e137b8579f632f`) |
 |ring_file_store           |ESP Component Registry `mrwheel/ring_file_store`                                                            |`^0.1.3` |
 |littlefs                  |ESP Component Registry `joltwallet/littlefs`                                                                |`^1.23.1` |

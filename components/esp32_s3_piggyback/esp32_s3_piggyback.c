@@ -15,7 +15,7 @@
 //-- Library version. Kept in exactly one place; the version travels with the
 //-- source file headers (Date/Build) and with idf_component.yml. Callers read
 //-- it through piggyBackVersion().
-static const char* PROG_VERSION = "v1.6.0";
+static const char* PROG_VERSION = "v1.6.1";
 
 uint8_t tft_ec11_font_row(unsigned char c, uint8_t row);
 uint8_t tft_ec11_font_medium_row(unsigned char c, uint8_t row);
@@ -543,6 +543,71 @@ esp_err_t tft_ec11_draw_text_px_bold(int x, int y, const char* text, int height_
                       "text clear");
   return draw_glyph_runs(x, y, slots, text, advance, glyph_width, height_px, (uint16_t)(1 << 15),
                          px_face_row, face, foreground, bold, true);
+}
+
+//-- Nearest-neighbour enlargement of a pixel-height face: every lit source
+//-- glyph pixel becomes one scale by scale block of TFT pixels, so the
+//-- 10..18 px strikes draw at whole multiples of their size without any new
+//-- bitmap data. Bold matches tft_ec11_draw_text_px_bold at the destination
+//-- pixel: every lit pixel is painted a second time one destination pixel
+//-- to the right; a face's advance is always at least one pixel wider than
+//-- its bitmap, so the extra column stays inside the scaled cell including
+//-- its spacing columns. Off-screen blocks are clipped silently by the
+//-- transfer path (ESP_ERR_INVALID_ARG) while genuine LCD failures are
+//-- propagated, as on the plain pixel-height renderer.
+esp_err_t tft_ec11_draw_text_px_bold_scaled(int x, int y, const char* text, int height_px,
+                                            int scale, uint16_t background, uint16_t foreground,
+                                            bool bold)
+{
+  if (!text || (scale < 1) || (scale > 8))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+  const tft_ec11_font_px_face_t* face = tft_ec11_font_px_lookup(height_px);
+  if (!face)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+  const int advance = tft_ec11_font_px_advance_px(face);
+  const int glyph_width = tft_ec11_font_px_glyph_width_px(face);
+  const size_t slots = count_utf8_characters(text);
+  if (!slots || slots > (size_t)INT32_MAX / (unsigned)(advance * scale))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+  ESP_RETURN_ON_ERROR(
+      draw_pixels(x, y, (int)slots * advance * scale, height_px * scale, background), TAG,
+      "scaled text clear");
+  size_t byte_index = 0, glyph_index = 0;
+  esp_err_t result = ESP_OK;
+  while (text[byte_index] != '\0' && glyph_index < slots)
+  {
+    unsigned char character = decode_next_character(text, &byte_index);
+    for (int row = 0; row < height_px; row++)
+    {
+      uint16_t bits = tft_ec11_font_px_row(face, character, (uint8_t)row);
+      for (int col = 0; col < glyph_width; col++)
+      {
+        if (!(bits & ((uint16_t)1 << (15 - col))))
+        {
+          continue;
+        }
+        int pixel_x = x + ((int)glyph_index * advance + col) * scale;
+        int pixel_y = y + row * scale;
+        esp_err_t e = draw_pixels(pixel_x, pixel_y, scale, scale, foreground);
+        if (bold && ((e == ESP_OK) || (e == ESP_ERR_INVALID_ARG)))
+        {
+          e = draw_pixels(pixel_x + scale, pixel_y, scale, scale, foreground);
+        }
+        if ((e != ESP_OK) && (e != ESP_ERR_INVALID_ARG))
+        {
+          result = e;
+        }
+      }
+    }
+    glyph_index++;
+  }
+  return result;
 }
 
 esp_err_t tft_ec11_draw_text_font(int x, int y, const char* text, tft_ec11_font_t font,

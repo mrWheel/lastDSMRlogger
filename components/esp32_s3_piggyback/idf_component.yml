@@ -1,5 +1,5 @@
 ## esp32_s3_piggyBack - manifest for the ESP Component Registry
-## Date: 2026-11-27 · Build: 6
+## Date: 2026-12-03 · Build: 7
 ##
 ## The repository field must point at the public repository before the
 ## component is published. repository_info.path tells the registry where
@@ -13,7 +13,7 @@
 ## The registry tooling needs a static version: field here, so keep this
 ## value in sync with PROG_VERSION (without the leading 'v').
 
-version: "1.6.0"
+version: "1.6.1"
 license: "GPL-3.0-or-later"
 description: "Native ESP-IDF driver for the ESP32-S3 Piggyback board"
 url: "https://github.com/mrWheel/esp32-s3-Piggyback"

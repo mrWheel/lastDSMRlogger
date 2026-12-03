@@ -970,6 +970,7 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
       snprintf(powerSnapshot.profileId, sizeof powerSnapshot.profileId, "%s",
                shownConfig.profileId);
       powerSnapshot.rxInverted = shownConfig.rxInverted;
+      powerSnapshot.txInverted = shownConfig.txInverted;
     }
 
     loggerBoardShowPower(&powerSnapshot);

@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.h - on-device TFT debug lines and user screens
-//-- Date: 2026-11-27 · Build: 19
+//-- Date: 2026-12-03 · Build: 20
 //--
 //-- Before the first telegram the TFT shows debug lines describing what the
 //-- device is doing: the active browser screen name, telegram reception on
@@ -14,8 +14,9 @@
 //-- POWER screen per phase plus a TOTAL screen (each showing the delivered
 //-- and the returned watts of its channel as two large watt values under
 //-- their left aligned captions) and three SYSTEM INFO screens (the device
-//-- facts grouped in logical sections, a line too long for the panel split
-//-- over two lines). Every screen has a light blue heading row with the
+//-- facts grouped in logical sections, every line title case in the 13 px
+//-- face with the colons of a screen aligned on one shared label column and
+//-- no data ever wrapping). Every screen has a light blue heading row with the
 //-- screen name left and its function right, a light blue status row at the
 //-- bottom carrying the accepted and rejected telegram counters and a fully
 //-- white body; every text is drawn in the component's bold rendering, all
@@ -101,8 +102,8 @@ void loggerBoardWifiConnected(const char* ssid, const char* ip);
 //-- the date and time published in OBIS 0-0:1.0.0 as "DD-MM-YYYY HH:MM"
 //-- (empty when the frame has none). The reception counters serve the
 //-- status row; the other system fields serve the encoder-reached SYSTEM
-//-- INFO screens: the active country and profile, the P1 RX polarity and
-//-- the device uptime.
+//-- INFO screens: the active country and profile, the P1 RX and TX polarity
+//-- and the device uptime.
 typedef struct
 {
   float phaseWatts[3];
@@ -123,6 +124,7 @@ typedef struct
   char countryCode[4];
   char profileId[32];
   bool rxInverted;
+  bool txInverted;
   uint32_t uptimeSeconds;
 
   //-- The meter's active tariff indicator (OBIS 0-0:96.14.0) of the frame:
@@ -192,7 +194,10 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- "Return kWh") carrying the active price per kWh of its direction.
 //-- The three
 //-- SYSTEM INFO screens group the device facts into sections, every line
-//-- in the 13x24 face and split over two lines when too long for the panel.
+//-- title case in the 13 px face (the largest face that still spells lower
+//-- case) with the colons of a screen aligned on one shared label column;
+//-- data never wraps and a value too long for the panel is clipped with a
+//-- trailing ellipsis.
 //-- No debug lines are drawn while the power screens are active, and new
 //-- telegrams refresh the screen currently on view.
 void loggerBoardShowPower(const loggerPowerSnapshot* snapshot);
