@@ -3119,9 +3119,7 @@ static const ApiV3Entry apiV3Entries[] = {
      "device state block: identity, versions, memory, chip and flash facts"},
     {"GET", "/api/v3/telegrams", "metadata of the retained telegram records, newest first"},
     {"GET", "/api/v3/telegram", "decoded fields of the most recently accepted telegram"},
-    {"GET", "/api/v3/telegram/<seq>", "decoded fields of one retained telegram"},
     {"GET", "/api/v3/raw", "exact bytes of the most recently accepted telegram (text/plain)"},
-    {"GET", "/api/v3/raw/<seq>", "exact accepted bytes of one retained telegram (text/plain)"},
     {"GET", "/api/v3/power", "realtime power frame of the newest telegram with its sample history"},
     {"GET", "/api/v3/ringfile?ring=<hours|days|months>",
      "stored records of one meter ring, newest first"},
@@ -3496,58 +3494,34 @@ static bool latestAcceptedSequence(uint32_t* outSequence)
   return true;
 }
 
+//-- Answers the most recently accepted telegram only: there is no sequence
+//-- argument, like the console's telegram command.
 static esp_err_t handleApiV3TelegramGet(httpd_req_t* req)
 {
-  const char* argument = req->uri + strlen("/api/v3/telegram");
+  uint32_t sequence = 0u;
 
-  while (*argument == '/')
+  if (!latestAcceptedSequence(&sequence))
   {
-    argument++;
+    return sendError(req, 404, "no accepted telegram yet");
   }
 
-  //-- No sequence in the URI: the most recently accepted telegram, like the
-  //-- console's telegram command without an argument.
-  if (argument[0] == '\0')
-  {
-    uint32_t sequence = 0u;
-
-    if (!latestAcceptedSequence(&sequence))
-    {
-      return sendError(req, 404, "no accepted telegram yet");
-    }
-
-    return serveTelegramDetailJson(req, sequence);
-  }
-
-  return serveTelegramDetailJson(req, (uint32_t)strtoul(argument, NULL, 10));
+  return serveTelegramDetailJson(req, sequence);
 }
 
+//-- Answers the exact bytes of the most recently accepted telegram only:
+//-- there is no sequence argument, like the console's raw command.
 static esp_err_t handleApiV3RawGet(httpd_req_t* req)
 {
-  const char* argument = req->uri + strlen("/api/v3/raw");
+  uint32_t sequence = 0u;
 
-  while (*argument == '/')
+  if (!latestAcceptedSequence(&sequence))
   {
-    argument++;
+    httpd_resp_set_status(req, "404 Not Found");
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_send(req, "no accepted telegram yet", HTTPD_RESP_USE_STRLEN);
   }
 
-  //-- No sequence: the most recently accepted telegram, like the console's
-  //-- raw command without an argument.
-  if (argument[0] == '\0')
-  {
-    uint32_t sequence = 0u;
-
-    if (!latestAcceptedSequence(&sequence))
-    {
-      httpd_resp_set_status(req, "404 Not Found");
-      httpd_resp_set_type(req, "text/plain; charset=utf-8");
-      return httpd_resp_send(req, "no accepted telegram yet", HTTPD_RESP_USE_STRLEN);
-    }
-
-    return serveTelegramRawBytes(req, sequence);
-  }
-
-  return serveTelegramRawBytes(req, (uint32_t)strtoul(argument, NULL, 10));
+  return serveTelegramRawBytes(req, sequence);
 }
 
 //-- --------------------------------------------------------------------------
@@ -4132,12 +4106,6 @@ esp_err_t loggerWebStart(void)
   //-- /api/v3 data endpoints and the single /ws handler.
   config.max_uri_handlers = 36;
 
-  //-- The per-sequence endpoints carry a trailing wildcard (/api/telegram/*,
-  //-- /api/v3/telegram/*, /api/v3/raw/*): esp_http_server honours those only
-  //-- once the documented wildcard matcher is selected — the default matcher
-  //-- is a plain string compare, which never matches a wildcarded URI.
-  config.uri_match_fn = httpd_uri_match_wildcard;
-
   //-- A single page load opens roughly five concurrent sockets; the default
   //-- of four was already too tight for one browser (see the sizing note in
   //-- sdkconfig.defaults). The telnet console and SNTP share the LWIP pool.
@@ -4191,9 +4159,7 @@ esp_err_t loggerWebStart(void)
   registerUri(server, "/api/v3/device", HTTP_GET, false, handleApiV3DeviceGet);
   registerUri(server, "/api/v3/telegrams", HTTP_GET, false, handleTelegramsGet);
   registerUri(server, "/api/v3/telegram", HTTP_GET, false, handleApiV3TelegramGet);
-  registerUri(server, "/api/v3/telegram/*", HTTP_GET, false, handleApiV3TelegramGet);
   registerUri(server, "/api/v3/raw", HTTP_GET, false, handleApiV3RawGet);
-  registerUri(server, "/api/v3/raw/*", HTTP_GET, false, handleApiV3RawGet);
   registerUri(server, "/api/v3/power", HTTP_GET, false, handlePowerGet);
   registerUri(server, "/api/v3/ringfile", HTTP_GET, false, handleRingFileGet);
   registerUri(server, "/api/v3/graph", HTTP_GET, false, handleGraphGet);

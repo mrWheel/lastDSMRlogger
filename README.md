@@ -1,19 +1,73 @@
 # lastDSMRlogger
 <!--
-fileVersion: [71] - 03-12-2026 - 08:18
+fileVersion: [73] - 03-12-2026 - 09:43
+
+Buildnumber: 45
+Last update-date: 2026-12-03
 -->
-ESP-IDF application for the ESP32-S3 on the TFT LCD Display EC11 Piggyback
-Board v3. It reads P1 telegrams from a smart meter through parserDSMR and
-shows recent telegrams in a single-page web application with eleven views:
-Settings, Telegrams, Phase Load (a web replica of the on-device power
-panel), Show RingFile, Edit (the meter-ring history editor), Hours Graph,
-Days Graph, Months Graph, Actual Graph, Tariffs and API. Configuration is
-stored in NVS and survives a power cycle; the recent telegram history lives
-in RAM and the long-term meter history in three LittleFS ring files. The
-device also runs a telnet console, a read/write SMB share of the storage
-volume, an MQTT client (telegram publication plus tariff ingestion) and an
-on-device TFT panel with power and system screens. Firmware updates can be
-pushed over the local network (OTA) without opening the enclosure.
+**Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
+is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
+meter's P1 port, decodes them through
+[parserDSMR](https://github.com/mrWheel/parserDSMR) — a parser that knows the
+telegram structure of the smart meters used in all the countries that deploy
+them — and makes the result available everywhere you want it: live on the
+device's own TFT panel, in a single-page web application on your local
+network, on an MQTT broker and through a plain HTTP/JSON API. It keeps a
+long-term history of your consumption and production, values every minute
+against the dynamic tariffs your supplier publishes, and lets you inspect,
+export and even correct that history from the browser. No cloud and no
+external service: everything runs on the device and on your local network.
+
+Earlier DSMR projects from mrWheel — such as DSMRlogger32 — were built around
+specially developed PCBs. lastDSMRlogger deliberately turns that around and
+runs on standard hardware. Either:
+
+- the **TFT LCD Display EC11 Piggyback Board v3** — an off-the-shelf ESP32-S3
+  board with display, rotary encoder and buttons — which drives the on-device
+  panel as well as all network services; or
+- a **plain ESP32-S3 development board without display**, to which the
+  specially developed **RJ12 P1 interface board** is attached with three
+  soldered wires (wiring in section 4); the logger then serves everything
+  over the network only.
+
+![RJ12 P1 interface board, top side](assets/RJ12board_top.png)
+
+![RJ12 P1 interface board, back side](assets/RJ12board_back.png)
+
+What the logger offers, in short — every topic is covered in its own section:
+
+- **Single-page web application** — eleven views (Settings, Telegrams, Phase
+  Load, Show RingFile, Edit, Hours/Days/Months Graph, Actual Graph, Tariffs
+  and API), iOS-style, served by the device itself (section 6);
+- **HTTP API and WebSocket** — everything the console and the SPA show is
+  also a plain GET under `/api/v3/`, listed live by the device (section 6,
+  *API — standard data calls*);
+- **Telnet console** — an operator console on port 23 with tab completion,
+  confirmation prompts and the volume maintenance commands (section 6);
+- **SMB file share** — the storage volume published read/write as the guest
+  share `DSMRLOGGER`, so files reach the device without reflashing
+  (section 6);
+- **MQTT** — the newest accepted telegram published on an interval, the
+  dynamic tariff schedule subscribed retained (section 6);
+- **Dynamic pricing** — every minute of use valued against the supplier
+  prices you publish yourself; the `tools/` scripts turn a day-ahead feed
+  into a tariff document (section 6, `dynamicPricing.md`,
+  `how2GetTariffs.md`);
+- **Meter store and history editor** — three ring files (hours, days,
+  months) with `ring2csv` export and `populate` import, plus an in-browser
+  editor that repairs keys and consumption in one durable transaction
+  (section 6);
+- **On-device TFT panel** — nine user screens (watt bars, per-phase
+  import/export with live price boxes, system info) browsed with the rotary
+  encoder; piggyback-board mode only (section 6);
+- **OTA firmware upload** — push a fresh build over the local network, no
+  screwdriver needed (section 2);
+- **Wi-Fi provisioning and recovery** — captive-portal first boot and a
+  self-healing station link (section 5, `recoveryWiFi.md`).
+
+Configuration lives in NVS and survives a power cycle; the recent telegram
+history sits in RAM and the long-term meter history in three LittleFS ring
+files on the device.
 
 ## 1. Project layout
 
@@ -29,8 +83,8 @@ pushed over the local network (OTA) without opening the enclosure.
 |`components/logger_telnet/`       |Telnet console on port 23: operator commands plus the verbose event channel            |
 |`components/logger_control/`      |Per-channel control slots (one web page, one telnet session), console event lines and the verbose-level serial mirror |
 |`components/logger_board/`        |On-device TFT panels (power, tariff and system screens) plus boot debug lines through the esp32_s3_piggyback component |
-|`components/esp32_s3_piggyback/`  |Vendored board component from mrWheel (pinned, see section 3)                          |
-|`managed_components/`             |Registry dependencies resolved at configure time: parserDSMR, ring_file_store, littlefs, smb_server, mqtt, cjson, mdns, esp-idf-wifi-provisioner, ota_upload (see section 3) |
+|`components/esp32_s3_piggyback/`  |Board component from mrWheel — the one third-party dependency vendored here because it is not published in the ESP Component Registry (pinned, see section 3) |
+|`managed_components/`             |Every registry dependency, resolved at configure time: parserDSMR, ring_file_store, littlefs, smb_server, mqtt, cjson, mdns, esp-idf-wifi-provisioner, ota_upload (see section 3) |
 
 ## 2. Build, flash, monitor
 
@@ -88,7 +142,7 @@ trusted local network only.
 |Dependency                |Source                                                                                                     |Pin                                                          |
 |--------------------------|-----------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
 |parserDSMR                |ESP Component Registry `mrwheel/parserdsmr`, published from `https://github.com/mrWheel/parserDSMR`           |`^0.9.2` — added with `idf.py add-dependency "mrwheel/parserDSMR^0.9.2"` (registry names are lowercase; the `REQUIRES` name and the status console report the lowercase `parserdsmr`) |
-|esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |component version `v1.6.0` (the `PROG_VERSION` string in `esp32_s3_piggyback.c`), vendored under `components/` |
+|esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |component version `v1.6.0` (the `PROG_VERSION` string in `esp32_s3_piggyback.c`), vendored under `components/` — the only dependency not taken from the registry (see below) |
 |esp-idf-wifi-provisioner  |ESP Component Registry `michmich/esp-idf-wifi-provisioner`                                                  |version `0.4.0` (upstream commit `2c7aaa6aa0e319a429186ee470e137b8579f632f`) |
 |ring_file_store           |ESP Component Registry `mrwheel/ring_file_store`                                                            |`^0.1.3` |
 |littlefs                  |ESP Component Registry `joltwallet/littlefs`                                                                |`^1.23.1` |
@@ -118,27 +172,40 @@ tables are part of the 0.9.2 release. The same release exposes
 `dsmrParserVersion()`; the application logs that version at boot and shows
 it on the display's boot debug lines.
 
-The Dutch and Belgian phase tables publish the objects the meters really use
-and that dsmr2Lib and the verified sample fixture confirm — per-phase
-delivered kW on `1-0:21/41/61.7.0`, per-phase returned kW on
-`1-0:22/42/62.7.0`, phase current on `1-0:31/51/71.7.0` and phase voltage on
-`1-0:32/52/72.7.0`.
+The profile phase tables publish the objects the meters really use and that
+dsmr2Lib and the verified sample fixtures confirm — per-phase delivered kW on
+`1-0:21/41/61.7.0`, per-phase returned kW on `1-0:22/42/62.7.0`, phase
+current on `1-0:31/51/71.7.0` and phase voltage on `1-0:32/52/72.7.0`.
+
+Why is the board component the only one under `components/`?
+`esp32_s3_piggyback` is not published in the ESP Component Registry (yet),
+so its sources are vendored under `components/esp32_s3_piggyback/` and
+bumped by hand from `https://github.com/mrWheel/esp32-s3-Piggyback`. Its
+manifest already carries the registry metadata (namespace `mrwheel`), so the
+day the component appears in the registry, `idf.py add-dependency
+"mrwheel/esp32_s3_piggyback^<version>"` replaces the vendored folder and it
+moves to `managed_components/` like every other dependency.
 
 The provisioner is resolved into `managed_components/` by the ESP-IDF
 component manager at configure time.
 
 ## 4. Hardware and P1 wiring
 
-The P1 data signal passes through a P1 interface board that provides signal
-conditioning and a 3.3 V-compatible signal at the ESP32-S3 input.
+The P1 link works in both directions. The meter's telegrams come in on the
+**P1 RX** line, passing through a P1 interface board (the RJ12 board of the
+introduction) that provides signal conditioning and a 3.3 V-compatible
+signal at the ESP32-S3 input; every frame the logger reads in goes back out
+on the **P1 TX** line as a byte-exact copy for a second consumer on the
+same meter port (see *UART0 TX forwarding*). Both lines ride the fixed
+UART0 pin pair.
 
-|Signal     |Connection                                                                       |
-|-----------|---------------------------------------------------------------------------------|
-|P1 data    |P1 interface output → GPIO44 (UART0 RX), always the same pin                     |
-|P1 UART0 TX|GPIO43 (the fixed UART0 pin pair; the meter never needs our TX)                  |
-|P1 GND     |P1 interface GND → board GND (common ground with the meter interface)            |
-|P1 request |Externally enabled in this release (the meter's request line stays asserted)     |
-|Console    |Native USB serial/JTAG (the `usbmodem` port used for flashing), never UART0      |
+|Signal                       |Connection                                                                                              |
+|-----------------------------|--------------------------------------------------------------------------------------------------------|
+|P1 RX (meter → logger)       |P1 interface output → **GPIO44** (the fixed UART0 RX pin; there is no pin selection)                    |
+|P1 TX (logger → meter port)  |**GPIO43** (the fixed UART0 TX pin): every read-in frame is forwarded byte-for-byte here (see *UART0 TX forwarding*); the meter itself never needs our TX |
+|P1 GND                       |P1 interface GND → board GND (common ground with the meter interface)                                   |
+|P1 request                   |Externally enabled in this release (the meter's request line stays asserted)                            |
+|Console                      |Native USB serial/JTAG (the `usbmodem` port used for flashing), never UART0                             |
 
 The receiver always uses hardware UART0 on the fixed P1 pins RX GPIO44 and
 TX GPIO43; the P1 port selection is no longer configurable. The console runs
@@ -157,7 +224,9 @@ start; the console confirms it with `P1 RX on UART0 gpio 44, polarity
 `diagnostic: size limit` or `diagnostic: inter-byte timeout`, the bytes are
 arriving but are unreadable — a wrong RX polarity (or a baud/frame mismatch)
 is the usual cause, so try the other switch position. The former build-time
-Kconfig polarity choice is retired.
+Kconfig polarity choice is retired. The *P1 Tx polarity (Forwarding Data)*
+toggle of the same Settings group picks the polarity of the copy that leaves
+the TX pin during a forwarding burst (see *UART0 TX forwarding*).
 
 ## 5. Wi-Fi first-boot setup
 
@@ -579,9 +648,7 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/device`                        |Console state block as JSON: copyright, hostname, versions, chip, heap, PSRAM, image and flash facts |
 |GET    |`/api/v3/telegrams`                     |Metadata of retained records (incl. `meterTimeText` from OBIS `0-0:1.0.0`), newest first |
 |GET    |`/api/v3/telegram`                      |Decoded fields of the most recently accepted telegram         |
-|GET    |`/api/v3/telegram/<seq>`                |Decoded detail of one retained record                         |
 |GET    |`/api/v3/raw`                           |Exact bytes of the most recently accepted telegram (`text/plain`) |
-|GET    |`/api/v3/raw/<seq>`                     |Exact accepted frame bytes as `text/plain`                    |
 |GET    |`/api/v3/power`                         |Realtime power frame of the newest accepted telegram (phases and total watts/amps/volts, meter time, scale ladder step, history of the newest 100 accepted total watts) |
 |GET    |`/api/v3/ringfile?ring=hours\|days\|months` |Records of one meter ring (hours by default), newest first |
 |GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and network costs (`nc`) stored with the period, oldest first |
@@ -606,8 +673,9 @@ once an M-Bus channel is declared as an expected device type, its reading).
 A (re)started generator reads at least one complete telegram right away —
 after an interval change or any reconfiguration the view never waits a whole
 interval for the first reading.
-The frames follow the shapes of the verified parser fixtures, so Dutch and
-Belgian profiles both decode. The status strip then shows
+The frames are shaped by the selected profile — its version line and the
+fields that profile defines — so a generated telegram decodes exactly like a
+real one. The status strip then shows
 *test data (no UART)*. Both data-source selections (live on GPIO44, test on
 `-1`) and the interval bounds are validated by the settings service for
 every save path.

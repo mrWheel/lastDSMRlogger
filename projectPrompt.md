@@ -1,9 +1,9 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [3] - 03-12-2026 - 08:18
+fileVersion: [4] - 03-12-2026 - 09:43
 -->
-Buildnumber: 31
+Buildnumber: 32
 Last update-date: 2026-12-03
 <!--
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
@@ -121,7 +121,7 @@ The API surface for the editor is `GET /api/v3/ringedit?ring=<hours|days|months>
 
 9. Web API
 
-Everything the console and the SPA can request shall be retrievable as a plain GET under `/api/v3/`, each endpoint under a short descriptive English name, the JSON answers carrying the same `type` tags the WebSocket uses; `/api/v3` lists the surface live from the device. There shall be no unversioned `/api/` surface. POSTs in the same namespace cover: save settings, report the viewed screen, the ring-editor save and the tariff-schedule upload; a populate import stays on the console. The WebSocket `/ws` carries the SPA pushes (status every second, telegrams on every accepted-count change, power on every accepted telegram) and commands (`config`, `save`, `status`, `telegrams`, `telegram`, `raw`, `power`, `ringfile`, `graph`, `actualgraph`, `hoursgraph`, `view`); raw bytes travel as a binary frame. The MQTT password never leaves the device (section 4). The reception state, counters, last diagnostic and uptime, the version line (firmware, parserDSMR, ESP-IDF, gcc, compile stamp and managed component versions), the device state block (copyright, hostname, chip, heap, PSRAM, image and flash facts), retained telegram metadata, one telegram's decoded detail and exact bytes (by sequence or newest), the realtime power frame (phases and total watts/amps/volts, meter time, scale ladder step and the newest-100 total-watt history), ring records (`?ring=`), per-period graph differences, the actual-graph rolling table, the LittleFS volume listing and the csv download shall each have their own endpoint mirroring the console answers.
+Everything the console and the SPA can request shall be retrievable as a plain GET under `/api/v3/`, each endpoint under a short descriptive English name, the JSON answers carrying the same `type` tags the WebSocket uses; `/api/v3` lists the surface live from the device. There shall be no unversioned `/api/` surface. POSTs in the same namespace cover: save settings, report the viewed screen, the ring-editor save and the tariff-schedule upload; a populate import stays on the console. The WebSocket `/ws` carries the SPA pushes (status every second, telegrams on every accepted-count change, power on every accepted telegram) and commands (`config`, `save`, `status`, `telegrams`, `telegram`, `raw`, `power`, `ringfile`, `graph`, `actualgraph`, `hoursgraph`, `view`); raw bytes travel as a binary frame. The MQTT password never leaves the device (section 4). The reception state, counters, last diagnostic and uptime, the version line (firmware, parserDSMR, ESP-IDF, gcc, compile stamp and managed component versions), the device state block (copyright, hostname, chip, heap, PSRAM, image and flash facts), retained telegram metadata, one telegram's decoded detail and exact bytes (newest only), the realtime power frame (phases and total watts/amps/volts, meter time, scale ladder step and the newest-100 total-watt history), ring records (`?ring=`), per-period graph differences, the actual-graph rolling table, the LittleFS volume listing and the csv download shall each have their own endpoint mirroring the console answers.
 
 10. Control channels and telnet console
 
