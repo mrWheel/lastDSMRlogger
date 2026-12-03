@@ -366,6 +366,37 @@ typedef struct
   bool overflow;
 } stringBuilder;
 
+//-- Response and request buffers are sized to whole telegrams (up to 24 KB)
+//-- while the internal heap must also carry the network stacks: with plain
+//-- malloc() those large allocations then fail now and then and the answers
+//-- come back "out of memory" while the PSRAM sits idle. The buffers
+//-- therefore live in PSRAM whenever it can carry them, falling back to the
+//-- internal heap when it cannot (the pattern the receiver already uses).
+static void* webAllocate(size_t size)
+{
+  void* buffer = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
+  if (buffer == NULL)
+  {
+    buffer = malloc(size);
+  }
+
+  return buffer;
+}
+
+//-- Zeroed variant of webAllocate for the collector and edit arrays.
+static void* webAllocateZeroed(size_t count, size_t itemSize)
+{
+  void* buffer = heap_caps_calloc(count, itemSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
+  if (buffer == NULL)
+  {
+    buffer = calloc(count, itemSize);
+  }
+
+  return buffer;
+}
+
 static void sbInit(stringBuilder* sb, char* buffer, size_t capacity)
 {
   sb->buffer = buffer;
@@ -1516,7 +1547,7 @@ static void appendPowerJson(stringBuilder* sb)
   //-- The sample array is heap-allocated: appendPowerJson runs on the small
   //-- wsPush task stack too, where 90 samples do not fit. Out of memory
   //-- simply sends an empty history.
-  loggerPowerHistorySample* history = malloc(sizeof *history * LOGGER_POWER_HISTORY_CAPACITY);
+  loggerPowerHistorySample* history = webAllocate(sizeof *history * LOGGER_POWER_HISTORY_CAPACITY);
 
   if (history != NULL)
   {
@@ -1790,7 +1821,7 @@ static uint64_t nextPeriodKey(loggerMeterRing_t ring, uint64_t key)
 //-- the four decimals its Netw. column reads.
 static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, const char* typeName)
 {
-  PeriodGraphCollect* collect = calloc(1u, sizeof *collect);
+  PeriodGraphCollect* collect = webAllocateZeroed(1u, sizeof *collect);
 
   if (collect == NULL)
   {
@@ -1884,7 +1915,7 @@ static void appendActualGraphJson(stringBuilder* sb)
     capacity = LOGGER_POWER_HISTORY_CAPACITY;
   }
 
-  loggerPowerHistorySample* history = malloc(sizeof *history * capacity);
+  loggerPowerHistorySample* history = webAllocate(sizeof *history * capacity);
 
   if (history != NULL)
   {
@@ -1987,7 +2018,7 @@ static esp_err_t handleFavicon(httpd_req_t* req)
 
 static esp_err_t handleConfigGet(httpd_req_t* req)
 {
-  char* buffer = malloc(WEB_CONFIG_JSON_BYTES);
+  char* buffer = webAllocate(WEB_CONFIG_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -2056,7 +2087,7 @@ static esp_err_t handleTelegramsGet(httpd_req_t* req)
 //-- answers like the console reports it.
 static esp_err_t serveTelegramRawBytes(httpd_req_t* req, uint32_t sequence)
 {
-  loggerTelegramRecord* record = malloc(sizeof *record);
+  loggerTelegramRecord* record = webAllocate(sizeof *record);
 
   if (record == NULL)
   {
@@ -2083,7 +2114,7 @@ static esp_err_t serveTelegramRawBytes(httpd_req_t* req, uint32_t sequence)
 //-- the cmd=telegram answer sends). Used by the v3 telegram endpoint.
 static esp_err_t serveTelegramDetailJson(httpd_req_t* req, uint32_t sequence)
 {
-  char* json = malloc(WEB_DETAIL_JSON_BYTES);
+  char* json = webAllocate(WEB_DETAIL_JSON_BYTES);
 
   if (json == NULL)
   {
@@ -2113,7 +2144,7 @@ static esp_err_t handlePowerGet(httpd_req_t* req)
 {
   //-- The frame plus its 90-sample history is sized for the heap: the httpd
   //-- task stack stays free of the large buffer, as on the other JSON paths.
-  char* buffer = malloc(WEB_POWER_JSON_BYTES);
+  char* buffer = webAllocate(WEB_POWER_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -2147,7 +2178,7 @@ static esp_err_t handleRingFileGet(httpd_req_t* req)
     return sendError(req, 400, "unknown ring");
   }
 
-  char* buffer = malloc(WEB_RINGFILE_JSON_BYTES);
+  char* buffer = webAllocate(WEB_RINGFILE_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -2209,7 +2240,7 @@ static void appendRingEditSnapshotJson(stringBuilder* sb, loggerMeterRing_t ring
   memset(&meta, 0, sizeof meta);
 
   loggerStoreEditorRecord* rows =
-      malloc(sizeof(loggerStoreEditorRecord) * LOGGER_STORE_EDITOR_MAX_EDITS);
+      webAllocate(sizeof(loggerStoreEditorRecord) * LOGGER_STORE_EDITOR_MAX_EDITS);
 
   if (rows == NULL)
   {
@@ -2253,7 +2284,7 @@ static esp_err_t handleRingEditGet(httpd_req_t* req)
     return sendError(req, 400, "unknown ring");
   }
 
-  char* buffer = malloc(WEB_RINGEDIT_JSON_BYTES);
+  char* buffer = webAllocate(WEB_RINGEDIT_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -2332,7 +2363,7 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
     return sendError(req, 400, "the request exceeds the editor bound");
   }
 
-  char* body = malloc((size_t)contentLength + 1u);
+  char* body = webAllocate((size_t)contentLength + 1u);
 
   if (body == NULL)
   {
@@ -2423,7 +2454,7 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
 
   if (refusal == ESP_OK)
   {
-    edits = calloc((size_t)(requestSize > 0 ? requestSize : 1), sizeof *edits);
+    edits = webAllocateZeroed((size_t)(requestSize > 0 ? requestSize : 1), sizeof *edits);
 
     if (edits == NULL)
     {
@@ -2588,7 +2619,7 @@ static esp_err_t handleGraphGet(httpd_req_t* req)
     return sendError(req, 400, "unknown ring");
   }
 
-  char* buffer = malloc(WEB_HOURSGRAPH_JSON_BYTES);
+  char* buffer = webAllocate(WEB_HOURSGRAPH_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -2613,7 +2644,7 @@ static esp_err_t handleActualGraphGet(httpd_req_t* req)
 {
   //-- The rolling per-phase table of the Actual Graph view for diagnostics:
   //-- the same frame the cmd=actualgraph answer sends.
-  char* buffer = malloc(WEB_ACTUALGRAPH_JSON_BYTES);
+  char* buffer = webAllocate(WEB_ACTUALGRAPH_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -2787,18 +2818,6 @@ static bool tariffBucketVisitor(const loggerTariffBucket* bucket, void* userData
   return true;
 }
 
-static void* tariffQueryAllocate(size_t size)
-{
-  void* buffer = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-  if (buffer == NULL)
-  {
-    buffer = malloc(size);
-  }
-
-  return buffer;
-}
-
 static esp_err_t handleTariffsCurrentGet(httpd_req_t* req)
 {
   char topic[LOGGER_TARIFF_TOPIC_MAX];
@@ -2928,7 +2947,7 @@ static esp_err_t handleTariffsQueryGet(httpd_req_t* req, const char* query)
     return sendError(req, 400, "unknown resolution (raw, hour, day or month)");
   }
 
-  char* buffer = tariffQueryAllocate(WEB_TARIFF_QUERY_JSON_BYTES);
+  char* buffer = webAllocate(WEB_TARIFF_QUERY_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -3013,7 +3032,7 @@ static esp_err_t handleTariffsElectricityPost(httpd_req_t* req)
     return sendError(req, 400, "the document exceeds the tariff payload bound");
   }
 
-  char* body = tariffQueryAllocate((size_t)contentLength + 1u);
+  char* body = webAllocate((size_t)contentLength + 1u);
 
   if (body == NULL)
   {
@@ -3129,7 +3148,7 @@ static const ApiV3Entry apiV3Entries[] = {
 
 static esp_err_t handleApiV3IndexGet(httpd_req_t* req)
 {
-  char* buffer = malloc(WEB_CONFIG_JSON_BYTES);
+  char* buffer = webAllocate(WEB_CONFIG_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -3276,7 +3295,7 @@ static esp_err_t handleApiV3DeviceGet(httpd_req_t* req)
     return sendError(req, 500, "device facts unavailable");
   }
 
-  char* buffer = malloc(WEB_DEVICE_JSON_BYTES);
+  char* buffer = webAllocate(WEB_DEVICE_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -3370,7 +3389,7 @@ static esp_err_t handleApiV3StoreGet(httpd_req_t* req)
 {
   //-- The console's filesystem list command as JSON: every file on the
   //-- mounted LittleFS volume with its size, then the capacity block.
-  char* buffer = malloc(WEB_STORE_JSON_BYTES);
+  char* buffer = webAllocate(WEB_STORE_JSON_BYTES);
 
   if (buffer == NULL)
   {
@@ -3550,7 +3569,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
   if (strcmp(command, "config") == 0)
   {
-    char* buffer = malloc(WEB_CONFIG_JSON_BYTES);
+    char* buffer = webAllocate(WEB_CONFIG_JSON_BYTES);
 
     if (buffer == NULL)
     {
@@ -3581,7 +3600,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
   if (strcmp(command, "power") == 0)
   {
-    char* buffer = malloc(WEB_POWER_JSON_BYTES);
+    char* buffer = webAllocate(WEB_POWER_JSON_BYTES);
 
     if (buffer == NULL)
     {
@@ -3607,7 +3626,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
       return;
     }
 
-    char* buffer = malloc(WEB_RINGFILE_JSON_BYTES);
+    char* buffer = webAllocate(WEB_RINGFILE_JSON_BYTES);
 
     if (buffer == NULL)
     {
@@ -3641,7 +3660,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
       return;
     }
 
-    char* buffer = malloc(WEB_HOURSGRAPH_JSON_BYTES);
+    char* buffer = webAllocate(WEB_HOURSGRAPH_JSON_BYTES);
 
     if (buffer == NULL)
     {
@@ -3670,7 +3689,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
   if (strcmp(command, "hoursgraph") == 0)
   {
-    char* buffer = malloc(WEB_HOURSGRAPH_JSON_BYTES);
+    char* buffer = webAllocate(WEB_HOURSGRAPH_JSON_BYTES);
 
     if (buffer == NULL)
     {
@@ -3695,7 +3714,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
   if (strcmp(command, "actualgraph") == 0)
   {
-    char* buffer = malloc(WEB_ACTUALGRAPH_JSON_BYTES);
+    char* buffer = webAllocate(WEB_ACTUALGRAPH_JSON_BYTES);
 
     if (buffer == NULL)
     {
@@ -3728,7 +3747,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
   if (strcmp(command, "telegrams") == 0)
   {
-    char* buffer = malloc(WEB_LIST_JSON_BYTES);
+    char* buffer = webAllocate(WEB_LIST_JSON_BYTES);
 
     if (buffer == NULL)
     {
@@ -3760,7 +3779,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
     if (rawRequest)
     {
-      loggerTelegramRecord* record = malloc(sizeof *record);
+      loggerTelegramRecord* record = webAllocate(sizeof *record);
 
       if (record == NULL)
       {
@@ -3794,7 +3813,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
       return;
     }
 
-    char* json = malloc(WEB_DETAIL_JSON_BYTES);
+    char* json = webAllocate(WEB_DETAIL_JSON_BYTES);
 
     if (json == NULL)
     {
@@ -3833,7 +3852,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
     //-- A successful save shows the active configuration: send the fresh
     //-- config snapshot right away.
-    char* buffer = malloc(WEB_CONFIG_JSON_BYTES);
+    char* buffer = webAllocate(WEB_CONFIG_JSON_BYTES);
 
     if (buffer != NULL)
     {
@@ -3916,7 +3935,7 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
     //-- would desynchronise the next frame read.
     if (frame.len > 0u)
     {
-      char* payload = malloc(frame.len + 1u);
+      char* payload = webAllocate(frame.len + 1u);
 
       if (payload != NULL)
       {
@@ -3943,7 +3962,7 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
     //-- stays aligned in the socket stream.
     if (frame.len > 0u)
     {
-      char* payload = malloc(frame.len + 1u);
+      char* payload = webAllocate(frame.len + 1u);
 
       if (payload != NULL)
       {
@@ -3963,7 +3982,7 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
     return ESP_OK;
   }
 
-  char* body = calloc(1u, frame.len + 1u);
+  char* body = webAllocateZeroed(1u, frame.len + 1u);
 
   if (body == NULL)
   {
@@ -4014,7 +4033,7 @@ static void wsPushTaskLoop(void* argument)
 
     if (status.acceptedCount != wsPushedAcceptedCount)
     {
-      char* list = malloc(WEB_LIST_JSON_BYTES);
+      char* list = webAllocate(WEB_LIST_JSON_BYTES);
 
       if (list != NULL)
       {
@@ -4043,7 +4062,7 @@ static void wsPushTaskLoop(void* argument)
     if (loggerReceiverGetPowerSnapshot(&power, &powerUptimeMs) &&
         (power.sequence != wsPushedPowerSequence))
     {
-      char* powerJson = malloc(WEB_POWER_JSON_BYTES);
+      char* powerJson = webAllocate(WEB_POWER_JSON_BYTES);
 
       if (powerJson != NULL)
       {

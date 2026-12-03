@@ -144,6 +144,22 @@ static char* allocateTariffBuffer(void)
   return heap_caps_malloc(LOGGER_TARIFF_JSON_MAX_BYTES + 1u, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
+//-- The published telegram document is sized to the worst case of a whole
+//-- telegram: the internal heap must also carry the network stacks, so the
+//-- document lives in PSRAM whenever it can carry it, falling back to the
+//-- internal heap when it cannot (the pattern the receiver already uses).
+static char* mqttAllocate(size_t size)
+{
+  void* buffer = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
+  if (buffer == NULL)
+  {
+    buffer = malloc(size);
+  }
+
+  return (char*)buffer;
+}
+
 //-- Reassembles one MQTT message on the tariff topic (fragmented payloads
 //-- included) and hands the complete document to the tariff store through
 //-- the pending slot. Foreign topics are skipped whole; anything that
@@ -656,7 +672,7 @@ static bool publishLatestTelegram(const MqttSettings* source)
   //-- full-sized frame: snprintf reports what it *would* have written, the
   //-- cursor ran past the buffer and wrote over the heap.)
   size_t needed = MQTT_DOC_BASE_BYTES + (size_t)meta.fieldCount * MQTT_FIELD_BUDGET_BYTES;
-  char* json = malloc(needed);
+  char* json = mqttAllocate(needed);
 
   if (json == NULL)
   {

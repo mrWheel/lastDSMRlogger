@@ -26,11 +26,13 @@ CONFIG_HTTPD_WS_SUPPORT=y
 CONFIG_LWIP_MAX_SOCKETS=16
 
 # The module also carries an 8 MB octal PSRAM chip: enable it at boot so the
-# receiver can carve its large telegram buffers (retained history, staging
-# record, parser workspace) from external RAM. CAPS_ALLOC keeps plain
-# malloc() on the internal heap; only the explicit heap_caps_malloc() calls
-# of the receiver target PSRAM. IGNORE_NOTFOUND keeps the firmware booting
-# on a module without PSRAM; the receiver then falls back to internal RAM.
+# large buffers (receiver telegram records, parser workspace, web response
+# and request buffers, telnet answer buffers, MQTT documents) can be carved
+# from external RAM. CAPS_ALLOC keeps plain malloc() on the internal heap;
+# the components route their big buffers to PSRAM through explicit
+# heap_caps_malloc() calls with an internal-heap fallback. IGNORE_NOTFOUND
+# keeps the firmware booting on a module without PSRAM; those paths then
+# fall back to internal RAM.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_TYPE_ESPPSRAM64=y

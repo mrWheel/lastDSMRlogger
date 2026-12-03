@@ -1052,9 +1052,27 @@ static bool latestAcceptedSequence(uint32_t* outSequence)
   return true;
 }
 
+//-- Answers are built in RAM buffers the size of a whole record (the
+//-- retained record structure plus a 4 KB output staging buffer). The
+//-- internal heap must also carry the network stacks, so plain malloc()
+//-- fails those allocations now and then while the PSRAM sits idle: the
+//-- buffers live in PSRAM whenever it can carry them, falling back to the
+//-- internal heap when it cannot (the pattern the receiver already uses).
+static void* telnetAllocate(size_t size)
+{
+  void* buffer = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
+  if (buffer == NULL)
+  {
+    buffer = malloc(size);
+  }
+
+  return buffer;
+}
+
 static void printTelegramDetail(int fd, uint32_t sequence)
 {
-  loggerTelegramRecord* record = malloc(sizeof *record);
+  loggerTelegramRecord* record = telnetAllocate(sizeof *record);
 
   if (record == NULL)
   {
@@ -1070,7 +1088,7 @@ static void printTelegramDetail(int fd, uint32_t sequence)
   }
 
   TelnetOut out;
-  char* buffer = malloc(TELNET_OUT_BUFFER_BYTES);
+  char* buffer = telnetAllocate(TELNET_OUT_BUFFER_BYTES);
 
   if (buffer == NULL)
   {
@@ -1138,7 +1156,7 @@ static void printTelegramDetail(int fd, uint32_t sequence)
 
 static void printTelegramRaw(int fd, uint32_t sequence)
 {
-  loggerTelegramRecord* record = malloc(sizeof *record);
+  loggerTelegramRecord* record = telnetAllocate(sizeof *record);
 
   if (record == NULL)
   {
@@ -1234,7 +1252,7 @@ static void printRingFile(int fd, const char* periodText)
   }
 
   TelnetOut out;
-  char* buffer = malloc(TELNET_OUT_BUFFER_BYTES);
+  char* buffer = telnetAllocate(TELNET_OUT_BUFFER_BYTES);
 
   if (buffer == NULL)
   {
@@ -1287,7 +1305,7 @@ static void printStore(int fd)
   }
 
   TelnetOut out;
-  char* buffer = malloc(TELNET_OUT_BUFFER_BYTES);
+  char* buffer = telnetAllocate(TELNET_OUT_BUFFER_BYTES);
 
   if (buffer == NULL)
   {
