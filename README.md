@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [74] - 03-12-2026 - 21:07
+fileVersion: [76] - 04-12-2026 - 09:27
 
-Buildnumber: 46
-Last update-date: 2026-12-03
+Buildnumber: 48
+Last update-date: 2026-12-04
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -145,7 +145,7 @@ trusted local network only.
 
 |Dependency                |Source                                                                                                     |Pin                                                          |
 |--------------------------|-----------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
-|parserDSMR                |ESP Component Registry `mrwheel/parserdsmr`, published from `https://github.com/mrWheel/parserDSMR`           |`^0.9.2` — added with `idf.py add-dependency "mrwheel/parserDSMR^0.9.2"` (registry names are lowercase; the `REQUIRES` name and the status console report the lowercase `parserdsmr`) |
+|parserDSMR                |ESP Component Registry `mrwheel/parserdsmr`, published from `https://github.com/mrWheel/parserDSMR`           |`^0.9.2` — added with `idf.py add-dependency "mrwheel/parserDSMR^0.9.2"` (registry names are lowercase; the `REQUIRES` name and the console `version` command report the lowercase `parserdsmr`) |
 |esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |component version `v1.6.1` (the `PROG_VERSION` string in `esp32_s3_piggyback.c`), vendored under `components/` — the only dependency not taken from the registry (see below) |
 |esp-idf-wifi-provisioner  |ESP Component Registry `michmich/esp-idf-wifi-provisioner`                                                  |version `0.4.0` (upstream commit `2c7aaa6aa0e319a429186ee470e137b8579f632f`) |
 |ring_file_store           |ESP Component Registry `mrwheel/ring_file_store`                                                            |`^0.1.3` |
@@ -166,7 +166,7 @@ idf.py add-dependency "mrwheel/parserDSMR^<version>"
 
 The registry component name is lowercase: `idf.py add-dependency`
 normalises `parserDSMR` to `parserdsmr`, `REQUIRES` must name the component
-`parserdsmr`, and the status console reports it under that name. No sibling
+`parserdsmr`, and the console `version` command reports it under that name. No sibling
 checkout is involved any more.
 
 The raw byte view on `dsmrTelegramResult` (`rawBytes`/`rawLength`, the exact
@@ -772,9 +772,9 @@ the device after a typed confirmation):
 |Command          |Shows                                                            |
 |-----------------|-----------------------------------------------------------------|
 |`help`           |the command list                                                 |
-|`status`         |reception state, counters, clock, Wi-Fi, control owner, the two retained telegrams **and** the device state block (copyright, hostname, versions, memory, chip, flash) |
+|`status`         |reception state, counters, clock, Wi-Fi, control owner **and** the device state block (copyright, hostname, firmware and toolchain versions, memory and flash sizes scaled to bytes/Kbytes/Mbytes, hexadecimal chip id); uptime reads `<n> d, hh:mm:ss.mmm`; the retained telegrams are no longer listed here |
 |`version`        |firmware, parserDSMR and managed component versions              |
-|`telegram`       |decoded fields of the most recently accepted telegram (there is no `[seq]` argument any more; `status` shows the two telegrams retained in RAM) |
+|`telegram`       |decoded fields of the most recently accepted telegram (there is no `[seq]` argument any more) |
 |`raw`            |exact accepted bytes of the most recently accepted telegram, same newest-only rule |
 |`power`          |the realtime power frame of the newest accepted telegram         |
 |`showring <ring>`|stored records of one meter ring: `month`, `days` or `hours` (hours by default; `ringfile` stays as the old synonym) |

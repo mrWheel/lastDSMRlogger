@@ -203,7 +203,6 @@ static const char* const verboseLevelNames[] = {"0", "1", "2", "3"};
 static bool telnetPrintf(int fd, const char* format, ...);
 static void printState(int fd);
 static void printComponentVersions(int fd);
-static void printLatestTelegrams(int fd);
 
 //-- Resolves one typed command word to the command it names: a
 //-- case-insensitive exact match always wins, otherwise the word must be an
@@ -555,9 +554,9 @@ static void printHelp(int fd)
   telnetSendText(
       fd, "\r\navailable commands:\r\n"
           "  help               this command list\r\n"
-          "  status             reception, counters, clock, Wi-Fi, control owner,\r\n"
-          "                     device state (copyright, identity, versions,\r\n"
-          "                     memory, flash) and the last processed telegrams\r\n"
+          "  status             reception, counters, clock, Wi-Fi, control owner\r\n"
+          "                     and device state (copyright, identity, firmware\r\n"
+          "                     and toolchain versions, memory, chip, flash)\r\n"
           "  version            firmware and managed component versions\r\n"
           "  telegram           decoded fields of the last accepted telegram\r\n"
           "  raw                exact bytes of the last accepted telegram\r\n"
@@ -615,7 +614,18 @@ static void printStatus(int fd)
                loggerSettingsIsTestGpio(status.rxGpio) ? "test data" : "live P1");
   telnetPrintf(fd, "profile      : %s   interval: %" PRIu32 " s\r\n", status.activeProfileId,
                status.intervalSeconds);
-  telnetPrintf(fd, "uptime       : %" PRIu32 " ms\r\n", status.uptimeMs);
+  //-- The uptime the operator reads: whole days, then the rest of the day as
+  //-- a zero-padded hh:mm:ss.mmm clock.
+  uint32_t uptimeDays = status.uptimeMs / 86400000u;
+  uint32_t uptimeHours = (status.uptimeMs / 3600000u) % 24u;
+  uint32_t uptimeMinutes = (status.uptimeMs / 60000u) % 60u;
+  uint32_t uptimeSeconds = (status.uptimeMs / 1000u) % 60u;
+  uint32_t uptimeMillis = status.uptimeMs % 1000u;
+
+  telnetPrintf(fd,
+               "uptime       : %" PRIu32 " d, %02" PRIu32 ":%02" PRIu32 ":%02" PRIu32 ".%03" PRIu32
+               "\r\n",
+               uptimeDays, uptimeHours, uptimeMinutes, uptimeSeconds, uptimeMillis);
   telnetPrintf(
       fd, "counters     : accepted %" PRIu32 ", rejected %" PRIu32 ", data loss %" PRIu32 "\r\n",
       status.acceptedCount, status.rejectedCount, status.dataLossCount);
@@ -691,12 +701,9 @@ static void printStatus(int fd)
                loggerControlGetOwner(LOGGER_CONTROL_TELNET, &telnetOwnerFd) ? "claimed" : "free");
 
   //-- The former separate state command is part of status now: reception
-  //-- and device identity in one answer.
+  //-- and device identity in one answer. The retained telegrams are no
+  //-- longer listed here (the telegram and raw commands show the newest).
   printState(fd);
-
-  //-- The former separate telegrams command is part of status too: the
-  //-- retained (processed) telegrams, newest first.
-  printLatestTelegrams(fd);
 }
 
 static void printVersion(int fd)
@@ -934,9 +941,28 @@ const loggerTelnetComponentVersion* loggerTelnetGetComponentVersions(size_t* cou
   return COMPONENT_VERSIONS;
 }
 
+//-- Renders a byte count in the unit that fits the value best: plain bytes
+//-- below a kibibyte, Kbytes up to a mebibyte and Mbytes from there up.
+static void formatByteSize(uint64_t bytes, char* outText, size_t outSize)
+{
+  if (bytes < 1024ULL)
+  {
+    snprintf(outText, outSize, "%" PRIu64 " bytes", bytes);
+  }
+  else if (bytes < (1024ULL * 1024ULL))
+  {
+    snprintf(outText, outSize, "%.1f Kbytes", (double)bytes / 1024.0);
+  }
+  else
+  {
+    snprintf(outText, outSize, "%.1f Mbytes", (double)bytes / (1024.0 * 1024.0));
+  }
+}
+
 static void printState(int fd)
 {
   loggerTelnetDeviceInfo info;
+  char sizeText[32];
 
   if (!loggerTelnetGetDeviceInfo(&info))
   {
@@ -947,36 +973,40 @@ static void printState(int fd)
   telnetPrintf(fd, "hostname       : %s\r\n", info.hostname);
   telnetPrintf(fd, "firmware       : %s (%s)\r\n", info.firmwareVersion, info.compileDate);
   telnetPrintf(fd, "compiled       : %s\r\n", info.compileStamp);
-  //-- The parser is not named here: the version command (and the component
-  //-- table below) already reports it.
+  //-- The parser is not named here: the version command reports it (the
+  //-- component table belongs to that command alone).
   telnetPrintf(fd, "compiled with  : ESP-IDF %s, gcc %s\r\n", info.idfVersion,
                info.compilerVersion);
   telnetPrintf(fd, "sdk version    : %s\r\n", info.idfVersion);
 
-  printComponentVersions(fd);
-
   telnetPrintf(fd, "chip model     : %s (revision %u.%u, %d core(s))\r\n", info.chipModel,
                info.chipRevisionMajor, info.chipRevisionMinor, info.chipCores);
-  telnetPrintf(fd, "chip ID        : %" PRIu64 " (efuse mac)\r\n", info.chipId);
+  //-- The chip identity reads as the twelve hexadecimal digits of the efuse
+  //-- mac it was folded from.
+  telnetPrintf(fd, "chip ID        : 0x%012" PRIX64 " (efuse mac)\r\n", info.chipId);
   telnetPrintf(fd, "CPU freq       : %d MHz (configured)\r\n", info.cpuFreqMhz);
-  telnetPrintf(fd, "free heap      : %" PRIu32 " bytes\r\n", info.freeHeapBytes);
-  telnetPrintf(fd, "min free heap  : %" PRIu32 " bytes (lowest since boot)\r\n",
-               info.minFreeHeapBytes);
-  telnetPrintf(fd, "max block      : %u bytes (largest free block)\r\n",
-               (unsigned)info.largestFreeBlockBytes);
-  telnetPrintf(fd, "free PSRAM     : %u bytes\r\n", (unsigned)info.psramFreeBytes);
-  telnetPrintf(fd, "PSRAM size     : %u bytes\r\n", (unsigned)info.psramTotalBytes);
+  formatByteSize(info.freeHeapBytes, sizeText, sizeof sizeText);
+  telnetPrintf(fd, "free heap      : %s\r\n", sizeText);
+  formatByteSize(info.minFreeHeapBytes, sizeText, sizeof sizeText);
+  telnetPrintf(fd, "min free heap  : %s (lowest since boot)\r\n", sizeText);
+  formatByteSize(info.largestFreeBlockBytes, sizeText, sizeof sizeText);
+  telnetPrintf(fd, "max block      : %s (largest free block)\r\n", sizeText);
+  formatByteSize(info.psramFreeBytes, sizeText, sizeof sizeText);
+  telnetPrintf(fd, "free PSRAM     : %s\r\n", sizeText);
+  formatByteSize(info.psramTotalBytes, sizeText, sizeof sizeText);
+  telnetPrintf(fd, "PSRAM size     : %s\r\n", sizeText);
 
   if (info.hasAppPartition)
   {
-    telnetPrintf(fd, "program size   : %" PRIu32 " bytes (running app partition)\r\n",
-                 info.appPartitionBytes);
+    formatByteSize(info.appPartitionBytes, sizeText, sizeof sizeText);
+    telnetPrintf(fd, "program size   : %s (running app partition)\r\n", sizeText);
 
     if (info.imageVerified)
     {
-      telnetPrintf(fd, "program used   : %" PRIu32 " bytes\r\n", info.imageBytes);
-      telnetPrintf(fd, "free sketch    : %" PRIu32 " bytes\r\n",
-                   info.appPartitionBytes - info.imageBytes);
+      formatByteSize(info.imageBytes, sizeText, sizeof sizeText);
+      telnetPrintf(fd, "program used   : %s\r\n", sizeText);
+      formatByteSize(info.appPartitionBytes - info.imageBytes, sizeText, sizeof sizeText);
+      telnetPrintf(fd, "free sketch    : %s\r\n", sizeText);
     }
     else
     {
@@ -992,7 +1022,8 @@ static void printState(int fd)
 
   if (info.flashSizeReadable)
   {
-    telnetPrintf(fd, "flash size     : %" PRIu32 " bytes\r\n", info.flashBytes);
+    formatByteSize(info.flashBytes, sizeText, sizeof sizeText);
+    telnetPrintf(fd, "flash size     : %s\r\n", sizeText);
   }
   else
   {
@@ -1001,38 +1032,12 @@ static void printState(int fd)
 
   if (info.hasStoragePartition)
   {
-    telnetPrintf(fd, "littlefs size  : %" PRIu32 " kB\r\n", info.storageKb);
+    formatByteSize((uint64_t)info.storageKb * 1024ULL, sizeText, sizeof sizeText);
+    telnetPrintf(fd, "littlefs size  : %s\r\n", sizeText);
   }
   else
   {
     telnetPrintf(fd, "littlefs size  : no storage partition\r\n");
-  }
-}
-
-//-- The processed telegrams the status command reports: the whole retained
-//-- history (two entries), newest first — the lines the former telegrams
-//-- command printed, now folded into status.
-static void printLatestTelegrams(int fd)
-{
-  loggerTelegramMeta records[LOGGER_HISTORY_CAPACITY];
-  uint16_t count = loggerReceiverListRecords(records, LOGGER_HISTORY_CAPACITY);
-
-  telnetPrintf(fd, "\r\nlast telegrams (newest first):\r\n");
-
-  for (uint16_t index = 0u; index < count; index++)
-  {
-    telnetPrintf(fd, "  #%" PRIu32 "  meter %s  crc %s  %u bytes  %u fields  %s  ver %s\r\n",
-                 records[index].sequence,
-                 (records[index].meterTimeText[0] != '\0') ? records[index].meterTimeText
-                                                           : "--:--:--",
-                 records[index].crcVerified ? "ok" : "missing", (unsigned)records[index].rawLength,
-                 (unsigned)records[index].fieldCount, records[index].profileId,
-                 records[index].reportedVersion);
-
-    if (records[index].notes[0] != '\0')
-    {
-      telnetPrintf(fd, "        notes: %s\r\n", records[index].notes);
-    }
   }
 }
 
