@@ -78,4 +78,19 @@ config TFT_EC11_LONG_MS
     default 900
     range 200 10000
 
+config TFT_EC11_FONT_EMBED
+    bool "Embed DejaVu Sans Mono Regular in the app image"
+    default y
+    help
+      Embed the reference monospaced TrueType font (DejaVu Sans Mono
+      Regular) into the application image so every text entry
+      point works with no filesystem setup. The asset counts toward the
+      application size and each populated app/OTA slot.
+
+      Turn this off only for a LittleFS (or other VFS) font deployment
+      where the application provides the file through
+      tft_ec11_font_set_source(). A LittleFS-only build returns
+      documented font errors until the sources are configured; graphics,
+      the encoder and the buttons keep working.
+
 endmenu

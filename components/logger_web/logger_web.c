@@ -3330,6 +3330,10 @@ static esp_err_t handleApiV3DeviceGet(httpd_req_t* req)
   sbAppendFmt(&sb, ",\"largestFreeBlockBytes\":%" PRIu32, info.largestFreeBlockBytes);
   sbAppendFmt(&sb, ",\"psramFreeBytes\":%" PRIu32, info.psramFreeBytes);
   sbAppendFmt(&sb, ",\"psramTotalBytes\":%" PRIu32, info.psramTotalBytes);
+  sbAppendFmt(&sb, ",\"internalFreeBytes\":%" PRIu32, info.internalFreeBytes);
+  sbAppendFmt(&sb, ",\"internalTotalBytes\":%" PRIu32, info.internalTotalBytes);
+  sbAppendFmt(&sb, ",\"internalLargestFreeBlockBytes\":%" PRIu32,
+              info.internalLargestFreeBlockBytes);
   sbAppendFmt(&sb, ",\"hasAppPartition\":%s", info.hasAppPartition ? "true" : "false");
   sbAppendFmt(&sb, ",\"appPartitionBytes\":%" PRIu32, info.appPartitionBytes);
   sbAppendFmt(&sb, ",\"imageVerified\":%s", info.imageVerified ? "true" : "false");

@@ -13,7 +13,7 @@
 ## The registry tooling needs a static version: field here, so keep this
 ## value in sync with PROG_VERSION (without the leading 'v').
 
-version: "1.6.1"
+version: "1.7.2"
 license: "GPL-3.0-or-later"
 description: "Native ESP-IDF driver for the ESP32-S3 Piggyback board"
 url: "https://github.com/mrWheel/esp32-s3-Piggyback"
@@ -35,3 +35,4 @@ targets:
 
 dependencies:
   idf: ">=6.0.2"
+  espressif/freetype: "==2.15.0"

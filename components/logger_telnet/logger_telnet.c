@@ -849,6 +849,14 @@ bool loggerTelnetGetDeviceInfo(loggerTelnetDeviceInfo* out)
   out->psramFreeBytes = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
   out->psramTotalBytes = (uint32_t)heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
 
+  //-- The internal heap is the scarce one: task stacks, DMA buffers and the
+  //-- network stacks live there, and the PSRAM figures above can mask an
+  //-- almost full internal heap in the combined totals. Report it apart.
+  out->internalFreeBytes = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  out->internalTotalBytes = (uint32_t)heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+  out->internalLargestFreeBlockBytes =
+      (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+
   //-- The running application image: partition total, verified image length
   //-- and the room left in the partition (the sketch space).
   const esp_partition_t* app = esp_ota_get_running_partition();
@@ -995,6 +1003,12 @@ static void printState(int fd)
   telnetPrintf(fd, "free PSRAM     : %s\r\n", sizeText);
   formatByteSize(info.psramTotalBytes, sizeText, sizeof sizeText);
   telnetPrintf(fd, "PSRAM size     : %s\r\n", sizeText);
+  formatByteSize(info.internalFreeBytes, sizeText, sizeof sizeText);
+  telnetPrintf(fd, "free internal  : %s\r\n", sizeText);
+  formatByteSize(info.internalTotalBytes, sizeText, sizeof sizeText);
+  telnetPrintf(fd, "internal size  : %s\r\n", sizeText);
+  formatByteSize(info.internalLargestFreeBlockBytes, sizeText, sizeof sizeText);
+  telnetPrintf(fd, "max int block  : %s (largest free internal block)\r\n", sizeText);
 
   if (info.hasAppPartition)
   {

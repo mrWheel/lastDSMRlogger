@@ -30,23 +30,10 @@ extern "C"
     TFT_EC11_PRESS_LONG
   } tft_ec11_press_t;
 
-  //-- Native bitmap font faces. Prefer the TFT_EC11_FONT_<matrix> names, which
-  //-- are named after the character cell (the glyph bitmap is 1 px narrower
-  //-- than the cell: the extra column is the inter-character gap). Each face
-  //-- stores its own glyph bitmaps and is drawn pixel-accurate at its own
-  //-- size; glyphs are never scaled or interpolated.
-  //--   6x8    = 5x7 glyph     8x12   = 7x12 glyph    9x16   = 8x16 glyph
-  //-- The legacy size names are kept as aliases for the same values and must
-  //-- keep the original enum values for backwards compatibility.
-  typedef enum
-  {
-    TFT_EC11_FONT_6x8 = 0,
-    TFT_EC11_FONT_8x12 = 1,
-    TFT_EC11_FONT_9x16 = 2,
-    TFT_EC11_FONT_SMALL = TFT_EC11_FONT_6x8,
-    TFT_EC11_FONT_MEDIUM = TFT_EC11_FONT_8x12,
-    TFT_EC11_FONT_LARGE = TFT_EC11_FONT_9x16
-  } tft_ec11_font_t;
+  //-- The legacy fixed-cell font-face API was removed; the pixel-height API
+  //-- (tft_ec11_draw_text_px and friends, see below) replaces every face.
+  //-- Migrate old cell sizes to the closest exposed height of
+  //-- TFT_EC11_FONT_HEIGHTS_PX.
   typedef enum
   {
     TFT_EC11_EVENT_ROTATE,
@@ -83,55 +70,121 @@ extern "C"
   esp_err_t tft_ec11_draw_text_simple(int x, int y, const char* text);
   esp_err_t tft_ec11_draw_text_styled(int x, int y, const char* text, uint16_t background,
                                       uint8_t font_scale, uint16_t foreground);
-  //-- Same as tft_ec11_draw_text_styled with a bold option: every lit pixel
-  //-- of the scalable 6x8 face is also drawn one pixel to the right, so the
-  //-- strokes read a pixel heavier (the extra pixel may take the
-  //-- inter-character gap). bold false keeps the plain rendering.
-  esp_err_t tft_ec11_draw_text_styled_bold(int x, int y, const char* text, uint16_t background,
-                                           uint8_t font_scale, uint16_t foreground, bool bold);
   esp_err_t tft_ec11_draw_text(int x, int y, size_t slot_chars, const char* text);
-  esp_err_t tft_ec11_draw_text_font(int x, int y, const char* text, tft_ec11_font_t font,
-                                    uint16_t background, uint16_t foreground);
-  //-- Same as tft_ec11_draw_text_font with a bold option: every run of lit
-  //-- glyph pixels is also drawn one pixel to the right, so the native faces
-  //-- read a pixel heavier (the extra pixel may take the 1 px
-  //-- inter-character gap). bold false keeps the plain rendering.
-  esp_err_t tft_ec11_draw_text_font_bold(int x, int y, const char* text, tft_ec11_font_t font,
-                                         uint16_t background, uint16_t foreground, bool bold);
 
-//-- Pixel-height text API (independent of the enum faces above). The
-//-- requested height is the number of rows of the glyph canvas in physical
-//-- TFT pixels, 10 through 18 px inclusive; 11 px is the recommended default
-//-- size. Every character of one face shares its baseline, canvas height
-//-- and monospaced advance (the advance includes the spacing columns). The
-//-- canvas includes room for descenders; the character cell is exactly
-//-- height_px tall, so add your own vertical spacing between lines. The
-//-- same UTF-8/Latin-1 accent folding and the same hollow-box fallback
-//-- glyph as the native faces are used; all nine faces draw lowercase as
-//-- lowercase (10 through 13 px: authored lowercase with real descenders
-//-- for g j p q y; 14 through 18 px: compact lowercase without
-//-- descenders, kept inside the cell).
-#define TFT_EC11_FONT_MIN_HEIGHT_PX 10
-#define TFT_EC11_FONT_MAX_HEIGHT_PX 18
+//-- Pixel-height text API. The
+//-- requested height is the exact character cell height in physical TFT
+//-- pixels. The engine exposes the sizes listed in TFT_EC11_FONT_HEIGHTS_PX
+//-- (16, 17, 18, 19, 20, 22, 24, 26 and 30 px); TFT_EC11_FONT_DEFAULT_HEIGHT_PX
+//-- (18 px) is the recommended default size. Every height from
+//-- TFT_EC11_FONT_MIN_HEIGHT_PX..TFT_EC11_FONT_MAX_HEIGHT_PX (12..30 px) can
+//-- be requested: a height that is not one of the exposed sizes snaps up to
+//-- the next exposed size (12..15 -> 16, 21 -> 22, 23 -> 24, 25 -> 26,
+//-- 27..29 -> 30); a height outside the 12..30 px request range returns
+//-- ESP_ERR_INVALID_ARG.
+//-- All text is rendered by the FreeType backend from the DejaVu Sans Mono
+//-- Regular face (see tft_ec11_font_style_t).
+//-- Every character of one height shares its baseline, cell height and
+//-- monospaced advance (the advance includes the spacing columns). The cell
+//-- includes room for ascents, accents and descenders: g j p q y and , ;
+//-- reach below the shared baseline (the baseline sits at row ascent - 1,
+//-- the descent rows lie below it). Valid UTF-8 decodes to Unicode code
+//-- points; the declared repertoire covers printable ASCII plus the Dutch
+//-- accented Latin letters, the degree sign and the euro sign, and anything
+//-- unsupported or malformed renders the hollow-box fallback glyph.
+#define TFT_EC11_FONT_MIN_HEIGHT_PX 12
+#define TFT_EC11_FONT_MAX_HEIGHT_PX 30
+#define TFT_EC11_FONT_DEFAULT_HEIGHT_PX 18
+
+//-- The exact pixel heights the text engine exposes (sorted, no gaps in the
+//-- list itself); a requested height between two exposed sizes snaps up to
+//-- the next one. Use this list to walk the supported sizes.
+#define TFT_EC11_FONT_HEIGHT_COUNT_PX 9
+#define TFT_EC11_FONT_HEIGHTS_PX {16, 17, 18, 19, 20, 22, 24, 26, 30}
+
+  //-- FreeType styles of the reference monospaced family. Only Regular
+  //-- exists; the enum is kept so the style-aware entry points keep their
+  //-- signature.
+  typedef enum
+  {
+    TFT_EC11_FONT_STYLE_REGULAR = 0,
+    TFT_EC11_FONT_STYLE_COUNT = 1
+  } tft_ec11_font_style_t;
+
+  //-- Where one style's TrueType asset comes from. Exactly one source is
+  //-- set: an absolute path on an already-mounted VFS (the application owns
+  //-- mounting and unmounting; keep the filesystem mounted until every face
+  //-- using it is closed; the path string must stay valid), or a
+  //-- flash-mapped byte range (pass the original linker-provided bytes;
+  //-- they must remain available until the style's face is closed - no RAM
+  //-- copy of the TTF is made). A file source that cannot be opened falls
+  //-- back to the embedded face when embedded fonts are configured
+  //-- (CONFIG_TFT_EC11_FONT_EMBED).
+  typedef struct
+  {
+    const char* vfs_path;
+    const uint8_t* memory_bytes;
+    size_t memory_length;
+  } tft_ec11_font_source_t;
+
+  //-- Configure one style's asset (NULL restores the default embedded
+  //-- source). Validated immediately: returns ESP_ERR_INVALID_ARG for a bad
+  //-- combination, ESP_ERR_NOT_FOUND when the asset cannot be opened and no
+  //-- embedded fallback exists, ESP_ERR_NOT_SUPPORTED when the asset is not
+  //-- a fixed-width TrueType family. Call before first use of the style;
+  //-- reconfiguring a style that is already open closes and reopens it.
+  esp_err_t tft_ec11_font_set_source(tft_ec11_font_style_t style,
+                                     const tft_ec11_font_source_t* source);
+
+  //-- Explicit lifecycle (optional: every other text call initialises the
+  //-- font engine lazily, and tft_ec11_init() initialises it eagerly).
+  esp_err_t tft_ec11_font_init(void);
+  void tft_ec11_font_deinit(void);
 
   typedef struct
   {
     uint8_t advance_px;
     uint8_t cell_height_px;
+    //-- Rows from the top of the cell through the baseline row (the
+    //-- baseline row itself included), so the baseline sits at row
+    //-- ascent_px - 1; descent_px is the number of rows below the
+    //-- baseline reserved for descenders. ascent_px + descent_px ==
+    //-- cell_height_px.
+    uint8_t ascent_px;
+    uint8_t descent_px;
   } tft_ec11_font_metrics_t;
 
-  //-- Query the monospaced advance and cell height of one supported pixel
-  //-- height. Works before tft_ec11_init(). Returns ESP_ERR_INVALID_ARG for
+  //-- Query the monospaced advance, cell height and vertical metrics of one
+  //-- pixel height (Regular style). A requestable height that is not one of
+  //-- the exposed sizes reports the metrics of the height it snaps up to
+  //-- (cell_height_px is the snapped height). Works before tft_ec11_init().
+  //-- Returns ESP_ERR_INVALID_ARG for
   //-- a height outside TFT_EC11_FONT_MIN_HEIGHT_PX..TFT_EC11_FONT_MAX_HEIGHT_PX
-  //-- or a null metrics pointer.
+  //-- or a null metrics pointer; ESP_ERR_NOT_FOUND when the font asset of
+  //-- the style cannot be opened.
   esp_err_t tft_ec11_get_font_metrics_px(int height_px, tft_ec11_font_metrics_t* metrics);
 
+  //-- Same metrics for one explicit style (only Regular exists).
+  esp_err_t tft_ec11_get_font_metrics_style_px(int height_px, tft_ec11_font_style_t style,
+                                               tft_ec11_font_metrics_t* metrics);
+
+  //-- Measure text: width in pixels = decoded glyph count times the cell
+  //-- advance of the height/style (identical to the width the draw
+  //-- functions clear and paint). Returns ESP_ERR_INVALID_ARG for null or
+  //-- overflowing input, ESP_ERR_NOT_FOUND when the asset is unavailable.
+  esp_err_t tft_ec11_measure_text_px(const char* text, int height_px, tft_ec11_font_style_t style,
+                                     int* width_px, tft_ec11_font_metrics_t* metrics);
+
   //-- Draw text with the bitmap face of the requested pixel height. x, y is
-  //-- the top-left corner of the first cell. The draw first clears exactly
+  //-- the top-left corner of the first cell (one cell = ascent + descent
+  //-- rows = height_px). The draw first clears exactly
   //-- the cells it occupies (decoded character count x advance) with the
   //-- background colour, then paints the lit glyph pixels with the foreground
-  //-- colour. An empty string, a null text pointer and an unsupported height
-  //-- return ESP_ERR_INVALID_ARG before any LCD transfer; text drawn entirely
+  //-- colour. A requestable height that is not one of the exposed sizes
+  //-- draws at the next exposed size (cell height and advance are those of
+  //-- the snapped height). An empty string, a null text pointer and a height
+  //-- outside the request range return ESP_ERR_INVALID_ARG before any LCD
+  //-- transfer; text drawn entirely
   //-- outside the display returns ESP_ERR_INVALID_ARG like the existing
   //-- native entry points, and genuine LCD transfer failures are propagated.
   //-- Each draw clears only its own cells: to replace a longer label with a
@@ -140,28 +193,21 @@ extern "C"
   esp_err_t tft_ec11_draw_text_px(int x, int y, const char* text, int height_px,
                                   uint16_t background, uint16_t foreground);
 
-  //-- Same as tft_ec11_draw_text_px with a bold option: every run of lit
-  //-- glyph pixels is also drawn one pixel to the right, so the faces read a
-  //-- pixel heavier; the extra pixel stays inside the cell, including its
-  //-- spacing columns, and the advance and height stay stable. bold false
-  //-- keeps the plain rendering.
-  esp_err_t tft_ec11_draw_text_px_bold(int x, int y, const char* text, int height_px,
-                                       uint16_t background, uint16_t foreground, bool bold);
+  //-- Pixel-height drawing with an explicit style (only Regular exists).
+  esp_err_t tft_ec11_draw_text_style_px(int x, int y, const char* text, int height_px,
+                                        tft_ec11_font_style_t style, uint16_t background,
+                                        uint16_t foreground);
 
-  //-- Nearest-neighbour enlargement of one pixel-height face: every source
-  //-- glyph pixel is painted as a scale by scale block of TFT pixels, so a
-  //-- 10..18 px strike draws at whole multiples of its size without any new
-  //-- bitmap data. scale must be 1..8 (1 renders exactly like
-  //-- tft_ec11_draw_text_px_bold). The cleared background rectangle and the
-  //-- advance scale with it: the text occupies decoded character count x
-  //-- advance x scale pixels, (height_px x scale) rows tall. bold paints
-  //-- every lit pixel a second time one destination pixel to the right, so
-  //-- the extra column stays inside the scaled cell exactly as on the plain
-  //-- faces. Argument checks and error behaviour match
-  //-- tft_ec11_draw_text_px_bold.
-  esp_err_t tft_ec11_draw_text_px_bold_scaled(int x, int y, const char* text, int height_px,
-                                              int scale, uint16_t background, uint16_t foreground,
-                                              bool bold);
+  //-- Development support for the on-screen pixel-size browser (fontsChoice.md
+  //-- decision D7, candidate review). tft_ec11_font_px_source_count() reports
+  //-- how many drawing sources a height offers right now (1 = only the
+  //-- shipping face); tft_ec11_font_px_select_source() chooses the source used
+  //-- by the next tft_ec11_draw_text_px() calls (0 = shipping face,
+  //-- the default; a source that is not registered falls back to 0). These
+  //-- calls are inert once every height carries exactly one face again: the
+  //-- released component ships one table per height.
+  int tft_ec11_font_px_source_count(int height_px);
+  void tft_ec11_font_px_select_source(int source_index);
 
   esp_err_t tft_ec11_inputs_start(size_t queue_length);
   void tft_ec11_inputs_stop(void);

@@ -55,7 +55,10 @@ typedef struct
   uint32_t largestFreeBlockBytes;
   uint32_t psramFreeBytes;
   uint32_t psramTotalBytes;
-  bool hasAppPartition; //-- false when the running partition is unknown
+  uint32_t internalFreeBytes;             //-- free bytes of the internal (non-PSRAM) heap
+  uint32_t internalTotalBytes;            //-- capacity of the internal heap
+  uint32_t internalLargestFreeBlockBytes; //-- largest free block of the internal heap
+  bool hasAppPartition;                   //-- false when the running partition is unknown
   uint32_t appPartitionBytes;
   bool imageVerified;  //-- false when the image length could not be read
   uint32_t imageBytes; //-- verified image length (sketch space left: partition minus this)

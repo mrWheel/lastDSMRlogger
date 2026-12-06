@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.h - on-device TFT debug lines and user screens
-//-- Date: 2026-12-03 · Build: 20
+//-- Date: 2026-12-06 · Build: 21
 //--
 //-- Before the first telegram the TFT shows debug lines describing what the
 //-- device is doing: the active browser screen name, telegram reception on
@@ -11,15 +11,17 @@
 //-- bars per phase plus the total, consumption red and feed-in green, the
 //-- bar track a few pixels away from both panel edges on a fully white
 //-- body, the bar scale following the ladder 100..18000 W), one PHASE
-//-- POWER screen per phase plus a TOTAL screen (each showing the delivered
-//-- and the returned watts of its channel as two large watt values under
-//-- their left aligned captions) and three SYSTEM INFO screens (the device
-//-- facts grouped in logical sections, every line title case in the 13 px
+//-- POWER screen per phase plus a TOTAL screen (each showing only the
+//-- active direction of its channel: the direction word, the watts of that
+//-- direction as one large value and the running cost line) and three
+//-- SYSTEM INFO screens (the device
+//-- facts grouped in logical sections, every line title case in the 16 px
 //-- face with the colons of a screen aligned on one shared label column and
 //-- no data ever wrapping). Every screen has a light blue heading row with the
 //-- screen name left and its function right, a light blue status row at the
 //-- bottom carrying the accepted and rejected telegram counters and a fully
-//-- white body; every text is drawn in the component's bold rendering, all
+//-- white body; every text is drawn through the component's FreeType
+//-- pixel-height API (Regular face), all
 //-- texts are English and no line wraps. The rotary encoder is the only
 //-- means to browse the screens; the AUX button never switches a screen, it
 //-- only lights a dark panel, and every event on any button restarts the
@@ -175,27 +177,29 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- Clears the screen and takes it over completely with the power screens:
 //-- every screen starts with one light blue heading row (black screen name
 //-- left aligned, screen function right aligned, both in the 16 px face)
-//-- and ends with a light blue status row in the 11 px face carrying the
+//-- and ends with a light blue status row in the 16 px face carrying the
 //-- telegram and error counters; the body stays fully
-//-- white. Every text on every screen is drawn in the component's bold
-//-- rendering. The PHASE LOAD screen shows a
-//-- row per phase plus Total, each with a header band (phase current left,
-//-- phase label centred and voltage right, all in the 10 px face), a
-//-- centre-zero watt bar carrying its integer 10 px scale labels inside the
-//-- bar, its track a few pixels away from both panel edges and whose scale
+//-- white. Every text on every screen is drawn through the component's
+//-- FreeType pixel-height API (tft_ec11_draw_text_px, Regular face,
+//-- exposed sizes 16..30 px). The PHASE LOAD screen shows a
+//-- row per phase plus Total, each with a header band (channel label left,
+//-- absolute current and voltage right, all in the 16 px face), a
+//-- centre-zero watt bar carrying its 16 px zero label, its track a few
+//-- pixels away from both panel edges and whose scale
 //-- follows the largest absolute watt on the smallest of the steps
 //-- 100/200/400/800/1500/3000/6000/12000/18000 W, and the watt value in
-//-- the 14 px face. The PHASE POWER screens are four
-//-- separate screens — one per phase plus the total — each showing that
-//-- channel's delivered (import, red) and returned (export, green) watts
-//-- as two large 18 px values centred on the white body under their left
-//-- aligned 12 px captions "Delivered (Import)" and "Returned (Export)",
-//-- each beside a black-framed tariff price box ("Cost kWh" and
-//-- "Return kWh") carrying the active price per kWh of its direction.
+//-- the 16 px face flanked by the integer scale labels of the bar. The
+//-- PHASE POWER screens are four
+//-- separate screens — one per phase plus the total — each showing only
+//-- the active direction of its channel: the word Import (red) or Export
+//-- (green) left aligned just under the heading row in the 17 px face, the
+//-- watts of that direction as the 30 px face value with the unit W behind
+//-- it, and the running cost of that channel's own flow as a plain 16 px
+//-- line above the status row.
 //-- The three
 //-- SYSTEM INFO screens group the device facts into sections, every line
-//-- title case in the 13 px face (the largest face that still spells lower
-//-- case) with the colons of a screen aligned on one shared label column;
+//-- title case in the 16 px face with the colons of a screen aligned on
+//-- one shared label column;
 //-- data never wraps and a value too long for the panel is clipped with a
 //-- trailing ellipsis.
 //-- No debug lines are drawn while the power screens are active, and new
