@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_mqtt.c - MQTT telegram publication and tariff ingestion
-//-- Date: 2026-11-24 · Build: 9
+//-- Date: 2026-11-24 · Build: 10
 //--
 //-- One background task owns the esp_mqtt client and the broadcast cadence.
 //-- It keeps a copy of the relevant settings behind a mutex; the settings
@@ -96,6 +96,11 @@ static SemaphoreHandle_t settingsMutex;
 static esp_mqtt_client_handle_t client;
 static SemaphoreHandle_t clientMutex;
 static bool taskStarted = false;
+
+//-- Telegram documents the client has published since boot: the MQTT task
+//-- increments it under clientMutex right after a successful publish and
+//-- the status readers only read the 32-bit value. A reboot starts at zero.
+static volatile uint32_t publishedCount = 0u;
 
 //-- --------------------------------------------------------------------------
 //-- Tariff ingestion (the subscription side of the client)
@@ -693,6 +698,12 @@ static bool publishLatestTelegram(const MqttSettings* source)
 
     xSemaphoreTake(clientMutex, portMAX_DELAY);
     published = ((client != NULL) && (esp_mqtt_client_publish(client, topic, json, -1, 0, 0) >= 0));
+
+    if (published)
+    {
+      publishedCount++;
+    }
+
     xSemaphoreGive(clientMutex);
 
     if (published)
@@ -916,4 +927,26 @@ bool loggerMqttIsConnected(void)
   xSemaphoreGive(clientMutex);
 
   return connected;
+}
+
+void loggerMqttGetStatus(loggerMqttStatus* status)
+{
+  if (status == NULL)
+  {
+    return;
+  }
+
+  memset(status, 0, sizeof *status);
+
+  if (!ensureMutexes())
+  {
+    return;
+  }
+
+  xSemaphoreTake(settingsMutex, portMAX_DELAY);
+  status->intervalSeconds = settings.intervalSeconds;
+  xSemaphoreGive(settingsMutex);
+
+  status->connected = loggerMqttIsConnected();
+  status->publishedCount = publishedCount;
 }

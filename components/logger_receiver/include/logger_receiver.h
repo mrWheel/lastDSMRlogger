@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_receiver.h - P1 receiver, parser state and telegram history
-//-- Date: 2026-11-21 · Build: 8
+//-- Date: 2026-11-21 · Build: 9
 //--
 //-- One receive task owns the receiver and parser state: the parserDSMR UART
 //-- adapter task feeds the parser and the event callback copies everything the
@@ -175,6 +175,12 @@ typedef struct
   //-- while a change is in progress.
   int rxGpio;
 
+  //-- P1 RX polarity of the live input (true: inverted; the test generator
+  //-- ignores it) and the polarity of the UART0 TX forwarding bursts
+  //-- (true: inverted).
+  bool rxInverted;
+  bool txInverted;
+
   //-- Active read interval in seconds: at most one telegram is accepted
   //-- per interval.
   uint32_t intervalSeconds;
@@ -188,6 +194,11 @@ typedef struct
 
   uint32_t acceptedCount;
   uint32_t rejectedCount;
+
+  //-- Telegrams the forwarding task has sent on the UART0 TX pin (GPIO 43):
+  //-- one count per accepted or interval-skipped frame whose burst reached
+  //-- the wire. Persisted to NVS like the accepted and rejected totals.
+  uint32_t sentCount;
   uint32_t dataLossCount;
   char lastDiagReason[48];
   char lastDiagObis[LOGGER_SNAPSHOT_OBIS_MAX];
@@ -217,11 +228,12 @@ esp_err_t loggerReceiverApplyConfig(const loggerSettingsConfig* config);
 //-- Copies a consistent status snapshot. Safe from any task.
 void loggerReceiverGetStatus(loggerReceiverStatus* status);
 
-//-- Sets the accepted and rejected telegram counters back to zero (the
-//-- telnet zerocounters command): both running totals are cleared and the
-//-- zeroed pair is written to NVS at once, so a reboot cannot restore the
-//-- old values. The data loss counter and the telegram sequence numbers
-//-- stay untouched; counting simply continues from zero. Safe from any task.
+//-- Sets the accepted, rejected and sent telegram counters back to zero
+//-- (the telnet zerocounters command): all three running totals are cleared
+//-- and the zeroed values are written to NVS at once, so a reboot cannot
+//-- restore the old values. The data loss counter and the telegram sequence
+//-- numbers stay untouched; counting simply continues from zero. Safe from
+//-- any task.
 void loggerReceiverZeroCounters(void);
 
 //-- Copies the configuration the receiver is currently running with. False

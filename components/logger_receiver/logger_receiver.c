@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_receiver.c - P1 receiver, parser state and telegram history
-//-- Date: 2026-12-03 · Build: 22
+//-- Date: 2026-12-03 · Build: 23
 //--
 //-- The parserDSMR adapter task owns the parser instance while it runs. The
 //-- event callback copies the complete accepted frame and the decoded fields
@@ -109,12 +109,12 @@ static const char* tag = "loggerReceiver";
 //-- even with a 600 s interval.
 #define LOGGER_TEST_TASK_SLICE_MS 50u
 
-//-- The accepted and rejected telegram totals are persisted to NVS whenever
-//-- either counter completes another block of 25: the first counter to
-//-- reach +25 triggers the write, so the running counters survive a reset
-//-- or a power cycle. Both counters always reach NVS in the same commit so
-//-- the stored pair stays consistent. On boot the receiver restores the
-//-- last persisted values and counts on from there.
+//-- The accepted, rejected and sent telegram totals are persisted to NVS
+//-- whenever any counter completes another block of 25: the first counter
+//-- to reach +25 triggers the write, so the running counters survive a
+//-- reset or a power cycle. All three always reach NVS in the same commit
+//-- so the stored values stay consistent. On boot the receiver restores
+//-- the last persisted values and counts on from there.
 #define LOGGER_TELEGRAM_COUNTER_PERSIST_EVERY_N 25u
 #define LOGGER_TELEGRAM_COUNTER_TASK_STACK_BYTES 4096
 #define LOGGER_TELEGRAM_COUNTER_TASK_PRIORITY 3
@@ -124,6 +124,7 @@ static const char* tag = "loggerReceiver";
 #define LOGGER_NVS_NAMESPACE "dsmrlog"
 #define LOGGER_NVS_KEY_TELEGRAM_COUNT "telegramCount"
 #define LOGGER_NVS_KEY_REJECTED_COUNT "rejectedCount"
+#define LOGGER_NVS_KEY_SENT_COUNT "sentCount"
 #define LOGGER_NVS_KEY_REJECTED_REBASE "rejectedRebase"
 
 typedef struct
@@ -213,6 +214,10 @@ typedef struct
 
   uint32_t acceptedCount;
   uint32_t rejectedCount;
+
+  //-- Telegrams the forwarding task has sent on the UART0 TX pin (GPIO 43),
+  //-- persisted to NVS like the accepted and rejected totals.
+  uint32_t sentCount;
   uint32_t dataLossCount;
   char lastDiagReason[48];
   char lastDiagObis[LOGGER_SNAPSHOT_OBIS_MAX];
@@ -751,27 +756,20 @@ static void copyFieldSnapshot(const dsmrTelegramField* field, loggerFieldSnapsho
   }
 }
 
-//-- True when a parser diagnostic reports a telegram that was read in but
-//-- found faulty (a crc mismatch, a syntax error, an oversized or
-//-- incomplete frame): only these count as rejected. The timeout
-//-- diagnostics merely abandon a partial frame after the meter paused -
-//-- nothing is wrong with a telegram, the next complete one is simply
-//-- awaited. Data loss is a stream event tracked by its own counter, and an
-//-- M-Bus type mismatch annotates an already accepted telegram.
+//-- True when a parser diagnostic reports a telegram that failed its CRC
+//-- check (a mismatch, or no CRC at all where the profile requires one):
+//-- only a CRC error counts as rejected. The other faulty-frame diagnostics
+//-- (a syntax error, an oversized or malformed frame, ...) do not. The
+//-- timeout diagnostics merely abandon a partial frame after the meter
+//-- paused - nothing is wrong with a telegram, the next complete one is
+//-- simply awaited. Data loss is a stream event tracked by its own counter,
+//-- and an M-Bus type mismatch annotates an already accepted telegram.
 static bool diagnosticCountsAsRejection(dsmrDiagReason reason)
 {
   switch (reason)
   {
   case DSMR_DIAG_MISSING_CRC:
-  case DSMR_DIAG_MALFORMED_TRAILER:
   case DSMR_DIAG_CRC_MISMATCH:
-  case DSMR_DIAG_MISSING_VERSION:
-  case DSMR_DIAG_INVALID_VERSION:
-  case DSMR_DIAG_SYNTAX_ERROR:
-  case DSMR_DIAG_SIZE_LIMIT:
-  case DSMR_DIAG_DUPLICATE_FIELD:
-  case DSMR_DIAG_VALUE_OVERFLOW:
-  case DSMR_DIAG_INVALID_TIMESTAMP:
     return true;
   default:
     return false;
@@ -919,9 +917,9 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
     self->lastAcceptedUptimeMs = result->receiveTimeMs;
     self->lastError[0] = '\0';
 
-    //-- Every 25th accepted telegram asks the counter task to write both
-    //-- running totals to NVS; the rejected counter triggers the same joint
-    //-- write in the diagnostic path, whichever of the two reaches +25 first.
+    //-- Every 25th accepted telegram asks the counter task to write the
+    //-- running totals to NVS; the rejected and sent counters trigger the
+    //-- same joint write in their paths, whichever reaches +25 first.
     counterPersistDue = ((self->acceptedCount % LOGGER_TELEGRAM_COUNTER_PERSIST_EVERY_N) == 0u);
 
     //-- Snapshot of the counters and the active configuration for the TFT
@@ -1034,19 +1032,18 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
 
     xSemaphoreTake(self->mutex, portMAX_DELAY);
 
-    //-- Only a telegram that was read in and found faulty is a rejection
-    //-- (see diagnosticCountsAsRejection): the timeout diagnostics for an
-    //-- abandoned partial frame are not errors - the next complete telegram
-    //-- is simply awaited - and data loss and M-Bus type mismatches have
-    //-- their own paths.
+    //-- Only a CRC failure counts as a rejection (see
+    //-- diagnosticCountsAsRejection): the other faulty-frame diagnostics
+    //-- and the timeout diagnostics for an abandoned partial frame are not
+    //-- errors - the next complete telegram is simply awaited - and data
+    //-- loss and M-Bus type mismatches have their own paths.
     if (diagnosticCountsAsRejection(diagnostic->reason))
     {
       self->rejectedCount++;
 
-      //-- Every 25th rejected telegram asks the counter task to write both
-      //-- running totals to NVS; the accepted counter triggers the same
-      //-- joint write in the telegram path, whichever of the two reaches
-      //-- +25 first.
+      //-- Every 25th rejected telegram asks the counter task to write the
+      //-- running totals to NVS; the accepted and sent counters trigger the
+      //-- same joint write in their paths, whichever reaches +25 first.
       counterPersistDue = ((self->rejectedCount % LOGGER_TELEGRAM_COUNTER_PERSIST_EVERY_N) == 0u);
     }
 
@@ -1686,30 +1683,48 @@ static void forwardTaskLoop(void* argument)
                 (unsigned)(uptimeMs() - startMs), (unsigned)esp_get_free_heap_size());
 
     xSemaphoreTake(self->mutex, portMAX_DELAY);
+
+    //-- One count per telegram that reached the wire: the sent total the
+    //-- status console shows next to the accepted and rejected counters.
+    bool sentPersistDue = false;
+
+    if (ok)
+    {
+      self->sentCount++;
+      sentPersistDue = ((self->sentCount % LOGGER_TELEGRAM_COUNTER_PERSIST_EVERY_N) == 0u);
+    }
+
     self->forwarding = false;
     xSemaphoreGive(self->mutex);
+
+    if (sentPersistDue && (counterTaskHandle != NULL))
+    {
+      xTaskNotifyGive(counterTaskHandle);
+    }
 
     xSemaphoreGive(self->controlMutex);
   }
 }
 
 //-- --------------------------------------------------------------------------
-//-- Accepted and rejected telegram counter persistence (dedicated task)
+//-- Accepted, rejected and sent telegram counter persistence (dedicated task)
 //-- --------------------------------------------------------------------------
 
-//-- Writes both telegram totals to NVS. The write is skipped when neither
+//-- Writes all three telegram totals to NVS. The write is skipped when no
 //-- value has changed since the last persist so an idle or unconfigured
-//-- meter does not wear the flash for nothing. Both keys share one commit,
-//-- so the stored pair always belongs to the same moment.
+//-- meter does not wear the flash for nothing. All keys share one commit,
+//-- so the stored values always belong to the same moment.
 static void persistCounters(LoggerReceiver* self, uint32_t* lastPersistedAccepted,
-                            uint32_t* lastPersistedRejected)
+                            uint32_t* lastPersistedRejected, uint32_t* lastPersistedSent)
 {
   xSemaphoreTake(self->mutex, portMAX_DELAY);
   uint32_t accepted = self->acceptedCount;
   uint32_t rejected = self->rejectedCount;
+  uint32_t sent = self->sentCount;
   xSemaphoreGive(self->mutex);
 
-  if ((accepted == *lastPersistedAccepted) && (rejected == *lastPersistedRejected))
+  if ((accepted == *lastPersistedAccepted) && (rejected == *lastPersistedRejected) &&
+      (sent == *lastPersistedSent))
   {
     return;
   }
@@ -1732,6 +1747,11 @@ static void persistCounters(LoggerReceiver* self, uint32_t* lastPersistedAccepte
 
   if (result == ESP_OK)
   {
+    result = nvs_set_u32(handle, LOGGER_NVS_KEY_SENT_COUNT, sent);
+  }
+
+  if (result == ESP_OK)
+  {
     result = nvs_commit(handle);
   }
 
@@ -1745,32 +1765,37 @@ static void persistCounters(LoggerReceiver* self, uint32_t* lastPersistedAccepte
 
   *lastPersistedAccepted = accepted;
   *lastPersistedRejected = rejected;
-  LOGGER_LOGI(tag, "telegram counters persisted: %" PRIu32 " accepted, %" PRIu32 " rejected",
-              accepted, rejected);
+  *lastPersistedSent = sent;
+  LOGGER_LOGI(tag,
+              "telegram counters persisted: %" PRIu32 " accepted, %" PRIu32 " rejected, %" PRIu32
+              " sent",
+              accepted, rejected, sent);
 }
 
-//-- Blocks until the receive task signals a new block of accepted telegrams
-//-- and then persists both counters. The task never touches the parser or
-//-- the receiver control state and only reads the counters under the data
-//-- mutex, so it needs no join path.
+//-- Blocks until a task signals a new block of accepted, rejected or sent
+//-- telegrams and then persists the three counters. The task never touches
+//-- the parser or the receiver control state and only reads the counters
+//-- under the data mutex, so it needs no join path.
 static void telegramCounterTaskLoop(void* argument)
 {
   LoggerReceiver* self = (LoggerReceiver*)argument;
   uint32_t lastPersistedAccepted = self->acceptedCount;
   uint32_t lastPersistedRejected = self->rejectedCount;
+  uint32_t lastPersistedSent = self->sentCount;
 
   for (;;)
   {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    persistCounters(self, &lastPersistedAccepted, &lastPersistedRejected);
+    persistCounters(self, &lastPersistedAccepted, &lastPersistedRejected, &lastPersistedSent);
   }
 }
 
-//-- Zeroes both telegram totals on operator request (the telnet zerocounters
-//-- command): the running counters are cleared under the data mutex and the
-//-- counter task is notified straight away, so the zeroed pair reaches NVS
-//-- before any reboot could restore the old values. The data loss counter
-//-- and the telegram sequence are untouched; counting continues from zero.
+//-- Zeroes all three telegram totals on operator request (the telnet
+//-- zerocounters command): the running counters are cleared under the data
+//-- mutex and the counter task is notified straight away, so the zeroed
+//-- values reach NVS before any reboot could restore the old ones. The data
+//-- loss counter and the telegram sequence are untouched; counting continues
+//-- from zero.
 void loggerReceiverZeroCounters(void)
 {
   LoggerReceiver* self = &instance;
@@ -1778,6 +1803,7 @@ void loggerReceiverZeroCounters(void)
   xSemaphoreTake(self->mutex, portMAX_DELAY);
   self->acceptedCount = 0u;
   self->rejectedCount = 0u;
+  self->sentCount = 0u;
   xSemaphoreGive(self->mutex);
 
   if (counterTaskHandle != NULL)
@@ -1785,7 +1811,8 @@ void loggerReceiverZeroCounters(void)
     xTaskNotifyGive(counterTaskHandle);
   }
 
-  LOGGER_LOGI(tag, "telegram counters zeroed by the console: accepted and rejected are 0 again");
+  LOGGER_LOGI(tag,
+              "telegram counters zeroed by the console: accepted, rejected and sent are 0 again");
 }
 
 //-- --------------------------------------------------------------------------
@@ -1969,10 +1996,10 @@ esp_err_t loggerReceiverInit(void)
   LOGGER_LOGI(tag, "power history table: %" PRIu16 " measurement slots",
               self->powerHistoryCapacity);
 
-  //-- The accepted and rejected telegram totals continue across a reset or
-  //-- power cycle: the values the counter task last persisted are the
-  //-- starting point of the new reception session. Missing keys (first boot)
-  //-- simply keep zero.
+  //-- The accepted, rejected and sent telegram totals continue across a
+  //-- reset or power cycle: the values the counter task last persisted are
+  //-- the starting point of the new reception session. Missing keys (first
+  //-- boot) simply keep zero.
   nvs_handle_t handle;
   esp_err_t nvsResult = nvs_open(LOGGER_NVS_NAMESPACE, NVS_READONLY, &handle);
 
@@ -1980,6 +2007,7 @@ esp_err_t loggerReceiverInit(void)
   {
     uint32_t storedAccepted = 0u;
     uint32_t storedRejected = 0u;
+    uint32_t storedSent = 0u;
 
     if (nvs_get_u32(handle, LOGGER_NVS_KEY_TELEGRAM_COUNT, &storedAccepted) == ESP_OK)
     {
@@ -1991,10 +2019,16 @@ esp_err_t loggerReceiverInit(void)
       self->rejectedCount = storedRejected;
     }
 
+    if (nvs_get_u32(handle, LOGGER_NVS_KEY_SENT_COUNT, &storedSent) == ESP_OK)
+    {
+      self->sentCount = storedSent;
+    }
+
     nvs_close(handle);
     LOGGER_LOGI(tag,
-                "telegram counters restored from NVS: %" PRIu32 " accepted, %" PRIu32 " rejected",
-                self->acceptedCount, self->rejectedCount);
+                "telegram counters restored from NVS: %" PRIu32 " accepted, %" PRIu32 " rejected, "
+                "%" PRIu32 " sent",
+                self->acceptedCount, self->rejectedCount, self->sentCount);
   }
   else if (nvsResult == ESP_ERR_NVS_NOT_FOUND)
   {
@@ -2007,11 +2041,12 @@ esp_err_t loggerReceiverInit(void)
   }
 
   //-- One-time rebase of the persisted rejected total: earlier firmware
-  //-- counted every parser diagnostic as a rejection, the timeout
-  //-- diagnostics for abandoned partial frames included, so a stored total
-  //-- holds mostly events that were never a faulty telegram. The first boot
-  //-- after this firmware zeroes the rejected counter once; the marker key
-  //-- keeps every later boot restoring the running total as usual.
+  //-- counted every parser diagnostic as a rejection, then every faulty
+  //-- frame, while this firmware counts only the CRC failures (a mismatch
+  //-- or a missing CRC), so a stored total holds events the current rule
+  //-- does not count. The first boot after such a firmware zeroes the
+  //-- rejected counter once; the marker key keeps every later boot
+  //-- restoring the running total as usual.
   bool rejectedRebaseNeeded = false;
 
   if (nvsResult == ESP_OK)
@@ -2020,7 +2055,8 @@ esp_err_t loggerReceiverInit(void)
     {
       uint32_t rebaseMarker = 0u;
 
-      if (nvs_get_u32(handle, LOGGER_NVS_KEY_REJECTED_REBASE, &rebaseMarker) != ESP_OK)
+      if ((nvs_get_u32(handle, LOGGER_NVS_KEY_REJECTED_REBASE, &rebaseMarker) != ESP_OK) ||
+          (rebaseMarker < 2u))
       {
         rejectedRebaseNeeded = true;
       }
@@ -2034,13 +2070,13 @@ esp_err_t loggerReceiverInit(void)
     if (nvs_open(LOGGER_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK)
     {
       nvs_set_u32(handle, LOGGER_NVS_KEY_REJECTED_COUNT, 0u);
-      nvs_set_u32(handle, LOGGER_NVS_KEY_REJECTED_REBASE, 1u);
+      nvs_set_u32(handle, LOGGER_NVS_KEY_REJECTED_REBASE, 2u);
       nvs_commit(handle);
       nvs_close(handle);
     }
 
     self->rejectedCount = 0u;
-    LOGGER_LOGI(tag, "rejected counter rebased: earlier totals also counted parser timeouts");
+    LOGGER_LOGI(tag, "rejected counter rebased: earlier totals also counted non-CRC diagnostics");
   }
 
   //-- The console line, the telegram list and the panel number accepted
@@ -2203,6 +2239,7 @@ void loggerReceiverGetStatus(loggerReceiverStatus* status)
   status->receiverRunning = self->receiverRunning;
   status->acceptedCount = self->acceptedCount;
   status->rejectedCount = self->rejectedCount;
+  status->sentCount = self->sentCount;
   status->dataLossCount = self->dataLossCount;
   copyBounded(status->lastDiagReason, sizeof status->lastDiagReason, self->lastDiagReason);
   copyBounded(status->lastDiagObis, sizeof status->lastDiagObis, self->lastDiagObis);
@@ -2211,6 +2248,8 @@ void loggerReceiverGetStatus(loggerReceiverStatus* status)
   if (self->hasActiveConfig)
   {
     status->rxGpio = self->activeConfig.rxGpio;
+    status->rxInverted = self->activeConfig.rxInverted;
+    status->txInverted = self->activeConfig.txInverted;
     status->intervalSeconds = self->activeConfig.intervalSeconds;
     copyBounded(status->activeProfileId, sizeof status->activeProfileId,
                 self->activeConfig.profileId);

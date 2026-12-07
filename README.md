@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [78] - 07-12-2026 - 07:15
+fileVersion: [80] - 07-12-2026 - 10:40
 
-Buildnumber: 50
+Buildnumber: 52
 Last update-date: 2026-12-07
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -611,17 +611,22 @@ console at most once per reception session — it shows again after a boot or
 a settings change, which resets the deduplication. The reception counters
 and the web status strip stay complete regardless.
 
-Only a telegram that was read in and found faulty raises the rejected
-count: a crc mismatch, a syntax error, an oversized frame. Nothing else
-does: telegrams skipped because they arrive inside the read interval stay
-out of every counter, and an abandoned partial frame (the parser's
-inter-byte or frame timeout, the meter pausing between bursts) is not an
-error — the logger simply awaits the next complete telegram. Data loss has
-its own counter and an M-Bus type mismatch annotates an accepted telegram,
-so neither adds to the rejected total. Because older firmware totals also
-counted parser timeouts, the persisted rejected total is rebased to zero
-once after this firmware boots (`rejected counter rebased: earlier totals
-also counted parser timeouts`).
+Only a telegram that failed its CRC check raises the rejected count: a CRC
+mismatch, or no CRC at all where the profile requires one. Nothing else
+does: the other faulty-frame diagnostics (a syntax error, an oversized or
+malformed frame) do not raise it, telegrams skipped because they arrive
+inside the read interval stay out of every counter, and an abandoned
+partial frame (the parser's inter-byte or frame timeout, the meter pausing
+between bursts) is not an error — the logger simply awaits the next
+complete telegram. Data loss has its own counter and an M-Bus type mismatch
+annotates an accepted telegram, so neither adds to the rejected total.
+Every telegram whose forwarded frame reaches the TX pin raises the **sent**
+count instead (accepted and interval-skipped alike; kept in NVS like the
+accepted and rejected totals and shown by the `status` command). Because
+earlier firmware totals also counted non-CRC diagnostics, the persisted
+rejected total is rebased to zero once after this firmware boots
+(`rejected counter rebased: earlier totals also counted non-CRC
+diagnostics`).
 
 ### API — standard data calls under /api/v3/
 
@@ -688,10 +693,11 @@ every save path.
 
 Every read-in telegram — accepted **and** interval-skipped alike — schedules
 one forwarding burst: exactly one copy of the exact accepted frame bytes
-goes out on the UART0 TX pin (GPIO43). Each burst uses the profile's line
-settings (the same baud, data bits, parity and stop bits the meter uses) and
-runs on its own low-priority forwarding task, so the blocking writes never
-stall reception. The receive task stages the exact bytes of the read-in
+goes out on the UART0 TX pin (GPIO43). Every burst that reaches the wire
+raises the **sent** counter the `status` command shows next to the accepted
+and rejected totals. Each burst uses the profile's line settings (the same
+baud, data bits, parity and stop bits the meter uses) and runs on its own
+low-priority forwarding task, so the blocking writes never stall reception. The receive task stages the exact bytes of the read-in
 frame under the history lock; the burst copies them into its own private
 buffer, so reception can already move on while the bytes are on the wire and
 the forwarded bytes are exactly the bytes that were read in. The per-burst
@@ -772,7 +778,7 @@ the device after a typed confirmation):
 |Command          |Shows                                                            |
 |-----------------|-----------------------------------------------------------------|
 |`help`           |the command list                                                 |
-|`status`         |reception state, counters, the boot counter (how often the logger has started since the counters were last zeroed, kept in NVS) and the last reset reason (the ESP-IDF reset reason of the latest boot; a crash reads as `PANIC` or a watchdog reason), clock, Wi-Fi, control owner **and** the device state block (copyright, hostname, firmware and toolchain versions, memory and flash sizes scaled to bytes/Kbytes/Mbytes, hexadecimal chip id); uptime reads `<n> d, hh:mm:ss.mmm`; the retained telegrams are no longer listed here |
+|`status {short\|long}` |reception state, the P1 pins with their polarity (`rx gpio` with `normal`/`inverted`, `tx gpio` with `normal`/`inverted`), counters (accepted, rejected — CRC failures only —, sent over the TX pin, data loss), the boot counter (how often the logger has started since the counters were last zeroed, kept in NVS) and the last reset reason (the ESP-IDF reset reason of the latest boot; a crash reads as `PANIC` or a watchdog reason), the MQTT broker link and published-message count (only while a broadcast interval is configured), clock, Wi-Fi, control owner and the firmware version (`short`, the default) — `long` adds the device state block (copyright, hostname, firmware and toolchain versions, memory and flash sizes scaled to bytes/Kbytes/Mbytes, hexadecimal chip id); uptime reads `<n> d, hh:mm:ss.mmm`; the retained telegrams are no longer listed here |
 |`version`        |firmware, parserDSMR and component versions (the table also names the vendored `esp32_s3_piggyback` board component) |
 |`telegram`       |decoded fields of the most recently accepted telegram (there is no `[seq]` argument any more) |
 |`raw`            |exact accepted bytes of the most recently accepted telegram, same newest-only rule |
@@ -784,7 +790,7 @@ the device after a typed confirmation):
 |`settings <action> [file]`|`save` asks the ini file name (empty = `YYMMDDhhmm-settings.ini`, a plain name gets the `.ini` suffix) and writes every NVS entry to the volume; `load` asks the file and stores its values back into NVS (a restart applies them); the file name may follow the action directly |
 |`sync`           |write all ring files to storage at once and restart the synchronisation interval |
 |`verbose {0..3}`  |set console event reporting: 0 no debug lines, 1 events + errors, 2 + telegram related, 3 + info + warnings (see below) |
-|`zerocounters`   |zero the accepted, rejected and boot counters (asks `zero the accepted, rejected and boot counters? are you sure (N/y)?`, anything but `y`/`yes` cancels; the last reset reason is kept) |
+|`zerocounters`   |zero the accepted, rejected, sent and boot counters (asks `zero the accepted, rejected, sent and boot counters? are you sure (N/y)?`, anything but `y`/`yes` cancels; the last reset reason is kept) |
 |`restart`        |synchronise the ring files and reboot the device (asks `restart the device now? are you sure (N/y)?`, anything but `y`/`yes` cancels) |
 |`quit`           |close the session (`exit` is the synonym)                          |
 
@@ -826,7 +832,7 @@ store running?)` when even that is not enough) — so no staged records are
 lost by the reboot. It reboots the device and
 only does so after a typed `y` (or `yes`); an empty line or anything else
 cancels. `zerocounters` follows the same confirm-before-write pattern and
-resets only the accepted and rejected reception counters and the boot
+resets only the accepted, rejected and sent reception counters and the boot
 counter (how often the logger has started since the counters were last
 zeroed); the last reset reason is kept.
 

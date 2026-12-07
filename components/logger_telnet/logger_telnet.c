@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_telnet.c - telnet console server on port 23
-//-- Date: 2026-12-03 · Build: 27
+//-- Date: 2026-12-03 · Build: 28
 //--
 //-- A plain BSD-socket console task: it listens on port 23, serves exactly
 //-- one session at a time and answers a command set from the receiver,
@@ -13,7 +13,7 @@
 //-- back into NVS),
 //-- sync (commits all ring files at once), restart (first synchronises the
 //-- ring files and then reboots the device) and zerocounters (sets the
-//-- accepted, rejected and boot counters to zero), all after a typed
+//-- accepted, rejected, sent and boot counters to zero), all after a typed
 //-- confirmation). The verbose {0,1,2,3} command sets
 //-- the reporting level at which the background event lines the store, MQTT
 //-- and API paths send through the control arbiter reach the console (at
@@ -72,6 +72,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "logger_control.h"
+#include "logger_mqtt.h"
 #include "logger_receiver.h"
 #include "logger_settings.h"
 #include "logger_store.h"
@@ -205,6 +206,7 @@ static const char* const settingsActions[] = {"save", "load"};
 static const char* const ringSelections[] = {"hours", "days", "months"};
 static const char* const populateModeNames[] = {"overwrite", "update"};
 static const char* const verboseLevelNames[] = {"0", "1", "2", "3"};
+static const char* const statusForms[] = {"short", "long"};
 
 //-- The printf-style session writer is defined further down, the device
 //-- state block (part of the status command) further up than its user.
@@ -562,9 +564,13 @@ static void printHelp(int fd)
   telnetSendText(
       fd, "\r\navailable commands:\r\n"
           "  help               this command list\r\n"
-          "  status             reception, counters, clock, Wi-Fi, control owner\r\n"
-          "                     and device state (copyright, identity, firmware\r\n"
-          "                     and toolchain versions, memory, chip, flash)\r\n"
+          "  status {short|long}\r\n"
+          "                     short (the default): the firmware version plus\r\n"
+          "                     reception, the P1 pins with their polarity,\r\n"
+          "                     counters, MQTT, clock, Wi-Fi and control owner;\r\n"
+          "                     long also the device state (copyright, identity,\r\n"
+          "                     firmware and toolchain versions, memory, chip,\r\n"
+          "                     flash)\r\n"
           "  version            firmware and managed component versions\r\n"
           "  telegram           decoded fields of the last accepted telegram\r\n"
           "  raw                exact bytes of the last accepted telegram\r\n"
@@ -606,8 +612,8 @@ static void printHelp(int fd)
                      "                     (3 also mirrors the serial console log)\r\n"
                      "  restart            synchronise the ring files and reboot the device\r\n"
                      "                     (asks for confirmation)\r\n"
-                     "  zerocounters       set the accepted, rejected and boot counters to zero\r\n"
-                     "                     (asks for confirmation)\r\n"
+                     "  zerocounters       set the accepted, rejected, sent and boot counters\r\n"
+                     "                     to zero (asks for confirmation)\r\n"
                      "  quit               close this session\r\n\n");
 }
 
@@ -655,15 +661,65 @@ static const char* resetReasonName(uint32_t reason)
   }
 }
 
-static void printStatus(int fd)
+static void printStatus(int fd, char* arguments)
 {
+  bool longForm = false;
+
+  //-- The optional form picks the depth of the answer: short (the default
+  //-- when no form is typed) shows the live operational data plus the
+  //-- firmware version; long adds the device state block (copyright,
+  //-- identity, build versions, memory layout, chip and flash) after it.
+  if (arguments != NULL)
+  {
+    char* formText = nextArgument(&arguments);
+
+    if (formText != NULL)
+    {
+      const char* form = resolveOption(fd, formText, statusForms,
+                                       sizeof statusForms / sizeof statusForms[0], "status form");
+
+      if (form == NULL)
+      {
+        return; //-- resolveOption reported the unknown or ambiguous form.
+      }
+
+      longForm = (strcasecmp(form, "long") == 0);
+    }
+  }
+
   loggerReceiverStatus status;
   loggerReceiverGetStatus(&status);
 
-  telnetPrintf(fd, "\r\nstate        : %s (%s)\r\n", stateName(status.state),
+  //-- The leading blank line separates the answer from the command echo;
+  //-- the short form leads with the firmware version the operator checks
+  //-- first, the long form with the reception state (its version then
+  //-- follows inside the device state block).
+  telnetSendText(fd, "\r\n");
+
+  if (!longForm)
+  {
+    telnetPrintf(fd, "firmware     : %s\r\n", getAppVersion());
+  }
+
+  telnetPrintf(fd, "state        : %s (%s)\r\n", stateName(status.state),
                status.receiverRunning ? "receiver running" : "receiver stopped");
-  telnetPrintf(fd, "rx gpio      : %d (%s)\r\n", status.rxGpio,
-               loggerSettingsIsTestGpio(status.rxGpio) ? "test data" : "live P1");
+
+  //-- The P1 pins and their polarity: RX is the live input (or the test
+  //-- generator, which ignores the polarity), TX carries the forwarded
+  //-- frames; normal reads or sends the signal as-is, inverted flips the
+  //-- line for interface boards that invert before the ESP32-S3.
+  if (loggerSettingsIsTestGpio(status.rxGpio))
+  {
+    telnetPrintf(fd, "rx gpio      : %d (test data)\r\n", status.rxGpio);
+  }
+  else
+  {
+    telnetPrintf(fd, "rx gpio      : %d (live P1, %s)\r\n", status.rxGpio,
+                 status.rxInverted ? "inverted" : "normal");
+  }
+
+  telnetPrintf(fd, "tx gpio      : %d (%s)\r\n", LOGGER_P1_UART0_TX_GPIO,
+               status.txInverted ? "inverted" : "normal");
   telnetPrintf(fd, "profile      : %s   interval: %" PRIu32 " s\r\n", status.activeProfileId,
                status.intervalSeconds);
   //-- The uptime the operator reads: whole days, then the rest of the day as
@@ -678,9 +734,14 @@ static void printStatus(int fd)
                "uptime       : %" PRIu32 " d, %02" PRIu32 ":%02" PRIu32 ":%02" PRIu32 ".%03" PRIu32
                "\r\n",
                uptimeDays, uptimeHours, uptimeMinutes, uptimeSeconds, uptimeMillis);
-  telnetPrintf(
-      fd, "counters     : accepted %" PRIu32 ", rejected %" PRIu32 ", data loss %" PRIu32 "\r\n",
-      status.acceptedCount, status.rejectedCount, status.dataLossCount);
+  //-- The counters the operator reads: "rejected" counts only the CRC
+  //-- failures (a mismatch or a missing CRC), and "sent" the telegrams
+  //-- whose forwarded frame reached the UART0 TX pin (GPIO 43, the line
+  //-- above). All three totals are kept in NVS across a reboot.
+  telnetPrintf(fd,
+               "counters     : accepted %" PRIu32 ", rejected %" PRIu32 ", sent %" PRIu32
+               ", data loss %" PRIu32 "\r\n",
+               status.acceptedCount, status.rejectedCount, status.sentCount, status.dataLossCount);
 
   //-- The boot statistics the application keeps in NVS: how often the logger
   //-- has started since the counters were last zeroed (zerocounters), and
@@ -750,6 +811,19 @@ static void printStatus(int fd)
 
   telnetPrintf(fd, "wifi         : '%s' at %s\r\n", ssid, ip);
 
+  //-- The MQTT publication side, shown only while a broadcast interval is
+  //-- configured: the broker link state and the telegram documents the
+  //-- client has published since boot.
+  loggerMqttStatus mqttStatus;
+  loggerMqttGetStatus(&mqttStatus);
+
+  if (mqttStatus.intervalSeconds > 0u)
+  {
+    telnetPrintf(fd, "mqtt         : broker %s, published %" PRIu32 " (interval %" PRIu32 " s)\r\n",
+                 mqttStatus.connected ? "connected" : "not connected", mqttStatus.publishedCount,
+                 mqttStatus.intervalSeconds);
+  }
+
   //-- One slot per channel: a browser page and this console can each hold
   //-- their own at the same time, so both are reported.
   int webOwnerFd = -1;
@@ -762,7 +836,12 @@ static void printStatus(int fd)
   //-- The former separate state command is part of status now: reception
   //-- and device identity in one answer. The retained telegrams are no
   //-- longer listed here (the telegram and raw commands show the newest).
-  printState(fd);
+  //-- The device state block belongs to the long form only; the short form
+  //-- stops at the live operational data plus the firmware version above.
+  if (longForm)
+  {
+    printState(fd);
+  }
 }
 
 static void printVersion(int fd)
@@ -2085,6 +2164,18 @@ static void handleTab(int fd, char* line, size_t* linePos)
           return;
         }
       }
+      else if (strcmp(command, "status") == 0)
+      {
+        if (wordIndex == 1u)
+        {
+          tableNames = statusForms;
+          tableNameCount = sizeof statusForms / sizeof statusForms[0];
+        }
+        else
+        {
+          return;
+        }
+      }
       else
       {
         return;
@@ -2299,7 +2390,7 @@ static bool handleLine(int fd, char* line)
     {
       loggerReceiverZeroCounters();
       bootCountZero();
-      telnetPrintf(fd, "\r\nthe accepted, rejected and boot counters are zeroed\r\n");
+      telnetPrintf(fd, "\r\nthe accepted, rejected, sent and boot counters are zeroed\r\n");
     }
     else
     {
@@ -2492,7 +2583,7 @@ static bool handleLine(int fd, char* line)
   }
   else if (strcmp(command, "status") == 0)
   {
-    printStatus(fd);
+    printStatus(fd, arguments);
   }
   else if (strcmp(command, "version") == 0)
   {
@@ -2651,7 +2742,8 @@ static bool handleLine(int fd, char* line)
     //-- asks for a typed confirmation; the answer block above takes it.
     zeroAwaitingConfirm = true;
     loggerControlConsoleSetPrompt(NULL);
-    telnetPrintf(fd, "\r\nzero the accepted, rejected and boot counters? are you sure (N/y)? ");
+    telnetPrintf(fd,
+                 "\r\nzero the accepted, rejected, sent and boot counters? are you sure (N/y)? ");
     return true; //-- the answer replaces the next prompt
   }
   else if (strcmp(command, "filesystem") == 0)
