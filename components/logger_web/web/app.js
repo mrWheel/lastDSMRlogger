@@ -16,7 +16,8 @@
 // device pushes status, the telegram list and the realtime power frame, the
 // browser sends form-urlencoded commands (cmd=config, cmd=save,
 // cmd=telegram, cmd=raw, cmd=view, cmd=telegrams, cmd=power,
-// cmd=ringfile, cmd=graph&ring=hours|days|months, cmd=actualgraph). Raw telegram
+// cmd=ringfile, cmd=graph&ring=hours|days|months, cmd=actualgraph,
+// cmd=sync, cmd=restart — the system bar's [Restart] button). Raw telegram
 // bytes arrive as a binary frame
 // behind their JSON header. Every rendering path uses textContent so
 // telegram text is never interpreted as HTML. The active screen name is
@@ -63,6 +64,11 @@ const state =
   // takeover popup. A moment of real traffic resets the streak.
   wsOpenedAt: 0,
   rapidCloseStreak: 0,
+  // The [Restart] flow of the system bar: restartSyncPending waits for the
+  // device's sync answer before the restart popup opens, restartSent marks
+  // the reboot command on its way (see startRestartFlow).
+  restartSyncPending: false,
+  restartSent: false,
   lastStatus: null,
   powerLastSeq: null,
   powerHistory: [],
@@ -166,12 +172,14 @@ function bindElements()
                "monthsGraphCanvasWrap", "monthsGraphTableWrap", "monthsGraphTable",
                "monthsGraphCostsTableWrap", "monthsGraphCostsTable",
                "actualGraphState", "refreshActualGraph", "actualGraphCanvas", "actualGraphChecks",
-               "tariffsState", "refreshTariffs", "tariffsTable",
+               "tariffsState", "refreshTariffs", "tariffsTable", "tariffsTableWrap",
+               "tariffsGraphCanvasWrap", "tariffsGraphCanvas",
                "viewSettings", "viewTelegrams", "viewPower", "viewRingFile", "viewRingEdit",
                "viewHoursGraph",
                "viewDaysGraph", "viewMonthsGraph", "viewActualGraph", "viewTariffs", "viewApi",
                "apiState", "apiList",
-               "takeoverModal", "takeoverMessage", "takeoverTakeBack"];
+               "takeoverModal", "takeoverMessage", "takeoverTakeBack",
+               "restartModal", "restartMessage", "restartConfirm", "restartCancel"];
 
   ids.forEach((id) =>
   {
@@ -241,6 +249,12 @@ function wsConnect()
   {
     state.wsReady = false;
     state.ws = null;
+
+    //-- The restart popup only lives while the link holds: a closing socket
+    // (the reboot itself, or a network blip) retires it and re-arms its
+    // button; the reconnect loop below takes the page back when the device
+    // is up again.
+    closeRestartModal();
 
     // Control was taken over (or the socket was closed right after the
     // takeover message): the popup owns the screen now and auto-reconnect
@@ -340,6 +354,12 @@ function handleTextMessage(message)
 
     case "config":
       renderSettings(message);
+      //-- the tariffs graph reads the five fixed prices from the config
+      //-- frame, so redraw the view when it arrives while the view is open
+      if (state.screen === "tariffs")
+      {
+        showTariffsView();
+      }
       break;
 
     case "telegram":
@@ -377,6 +397,14 @@ function handleTextMessage(message)
       handleSaveResult(message);
       break;
 
+    case "sync":
+      handleSyncResult(message);
+      break;
+
+    case "restart":
+      handleRestartResult(message);
+      break;
+
     case "takenover":
       showTakeoverModal(message.message);
       break;
@@ -407,6 +435,78 @@ function showTakeoverModal(message)
 
   el.statusStrip.textContent = "Control was taken over by another browser page.";
   el.takeoverModal.hidden = false;
+}
+
+//-- --------------------------------------------------------------------------
+//-- Restart flow (the [Restart] button of the system bar)
+//-- --------------------------------------------------------------------------
+//
+// The button's first job is synchronising the ring files (the tables): it
+// asks the device for cmd=sync, which commits all three rings at once like
+// the telnet sync command. Only the device's answer opens the popup with
+// the [Are you sure] button, so the operator knows the staged records
+// reached storage before deciding. [Are you sure] sends cmd=restart: the
+// device synchronises the rings once more (bounded, like the telnet
+// restart) and reboots, the socket drops right after its answer and the
+// reconnect loop below brings the page back. The popup closes without
+// restarting when its dim overlay is clicked or Escape is pressed.
+
+function startRestartFlow()
+{
+  if (!state.wsReady)
+  {
+    el.statusStrip.textContent = "Not connected to the logger — the [Restart] button needs the web link.";
+    return;
+  }
+
+  state.restartSyncPending = true;
+  el.statusStrip.textContent = "Synchronising the ring files ...";
+  wsSend("cmd=sync");
+}
+
+// The sync answer of the restart flow opens the popup: its text names
+// whether the ring files reached storage, and the [Are you sure] button
+// now asks for the reboot.
+function handleSyncResult(message)
+{
+  if (!state.restartSyncPending)
+  {
+    return;
+  }
+
+  state.restartSyncPending = false;
+
+  el.restartMessage.textContent = message.ok
+      ? "The ring files are synchronized. Restart the device now?"
+      : "The ring files could not be synchronized (is the meter store running?). Restart the device now anyway?";
+
+  el.restartModal.hidden = false;
+}
+
+// The restart answer confirms the reboot is under way: the device
+// synchronises the rings once more and reboots, so the socket drops right
+// after this frame.
+function handleRestartResult(message)
+{
+  if (!state.restartSent)
+  {
+    return;
+  }
+
+  el.restartMessage.textContent = message.ok
+      ? "The device is restarting ..."
+      : "The device is restarting (the ring synchronisation did not confirm) ...";
+}
+
+// Retires the restart popup and its pending state — a cancel (overlay or
+// Escape), a closing socket or a finished flow. The [Are you sure] button
+// is re-armed for the next press.
+function closeRestartModal()
+{
+  el.restartModal.hidden = true;
+  state.restartSyncPending = false;
+  state.restartSent = false;
+  el.restartConfirm.disabled = false;
 }
 
 function handleRawFrame(buffer)
@@ -5530,18 +5630,34 @@ function formatTariffDateTime(isoText)
          " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
 }
 
+// The view's cached schedule: the intervals and the currency of the newest
+// successful read (both presentations draw from this cache) and the
+// presentation the radio group selected ("table" or "graph"). Switching
+// the presentation never needs a device round trip. The layout and the tip
+// carry the graph's hover state: the drawing geometry of the newest canvas
+// frame (null until drawn or after a redraw) and the tooltip card.
+const tariffsView = {intervals: [], currency: "EUR", mode: "table",
+                     layout: null, tip: null};
+
 // Reads the stored schedule from GET /api/v3/tariffs with resolution=raw
 // (the same answer the API view can open in a tab): the query window starts
 // a week back so an interval that covers the present but started earlier
-// (a gas day spanning many quarter-hours) is never cut off, and runs a
-// year ahead so it reaches the last stored interval whatever the supplier
-// posted. The walk returns every interval overlapping the window; the
-// render pass keeps only those that still stand (their end lies ahead of
-// now), so expired records never show. Plain HTTP like the API view: no
-// WebSocket command is involved.
+// (a gas day spanning many quarter-hours) is never cut off — and so the
+// recently expired records come back into the table and the graph — and
+// runs a year ahead so it reaches the last stored interval whatever the
+// supplier posted. The walk returns every interval overlapping the window.
+// The graph's lighter reference lines need the fixed manual prices, so the
+// view asks for the config frame as well (state.config rides along and the
+// Settings view refreshes it the same way). Plain HTTP like the API view:
+// no WebSocket command answers the schedule itself.
 function refreshTariffs()
 {
   setTariffsState("Reading the tariff schedule from /api/v3/tariffs...");
+
+  //-- The graph draws the fixed manual prices (Tariff 1/2 Delivered,
+  // Tariff 1/2 Received and Tariff Gas Delivered) as lighter reference
+  // lines; the config frame carries them and keeps them current.
+  wsSend("cmd=config");
 
   const nowMs = Date.now();
   const from = new Date(nowMs - 7 * 24 * 60 * 60 * 1000);
@@ -5566,7 +5682,9 @@ function refreshTariffs()
     })
     .then((data) =>
     {
-      renderTariffTable(data);
+      tariffsView.intervals = (data && Array.isArray(data.intervals)) ? data.intervals : [];
+      tariffsView.currency = (data && data.currency) ? data.currency : "EUR";
+      showTariffsView();
     })
     .catch((error) =>
     {
@@ -5574,32 +5692,80 @@ function refreshTariffs()
     });
 }
 
-// Builds the tariff table: one row per still-standing interval (end after
-// now), oldest first — the row that covers the present moment carries the
-// tariffNowRow highlight. All text goes in through textContent.
-function renderTariffTable(data)
+// Puts the view in the presentation its radio group selects: the table rows
+// or the graph canvas, both drawn from the cached schedule. The view empties
+// (both presentations) when no dynamic price is stored at all or the present
+// lies at or past the last interval's end — the same empty screen the view
+// showed before the expired records came back.
+function showTariffsView()
+{
+  const graphMode = (tariffsView.mode === "graph");
+
+  //-- The sticky head (title, status line and presentation toolbar) only
+  // rides in Table mode, where the row list is the long part of the card
+  // (the user ruling of 07-12-2026); the graph stays at its natural place.
+  el.viewTariffs.classList.toggle("isTableMode", !graphMode);
+
+  el.tariffsTableWrap.hidden = graphMode;
+  el.tariffsGraphCanvasWrap.hidden = !graphMode;
+
+  const intervals = tariffsView.intervals;
+  const nowMs = Date.now();
+
+  //-- The schedule's last boundary (the newest finite end): the present at
+  // or past it means the dynamic prices are over and the view empties.
+  let lastEndMs = -Infinity;
+  let lastEndIso = "";
+
+  intervals.forEach((interval) =>
+  {
+    const endMs = Date.parse(interval.end);
+
+    if (Number.isFinite(endMs) && (endMs >= lastEndMs))
+    {
+      lastEndMs = endMs;
+      lastEndIso = interval.end;
+    }
+  });
+
+  if ((intervals.length === 0) || !Number.isFinite(lastEndMs) || (nowMs >= lastEndMs))
+  {
+    el.tariffsTable.tBodies[0].textContent = "";
+
+    setTariffsState((intervals.length === 0)
+                      ? "No dynamic tariff prices are stored on the device."
+                      : "The dynamic price schedule ended at " + formatTariffDateTime(lastEndIso) +
+                        " — no prices are in use.");
+
+    return;
+  }
+
+  if (graphMode)
+  {
+    setTariffsState(intervals.length + ((intervals.length === 1) ? " interval" : " intervals") +
+                    " plotted · prices in " + tariffsView.currency +
+                    " per kWh (import and export) and per m³ (gas) · the fixed manual prices" +
+                    " ride as lighter lines · read at " + new Date().toLocaleTimeString("en-GB"));
+
+    drawTariffsGraph();
+    return;
+  }
+
+  renderTariffRows(intervals);
+}
+
+// Builds the table presentation: one row per fetched interval, oldest first
+// — expired records are shown again. The row that covers the present moment
+// carries the tariffNowRow highlight (light blue background, bold values).
+// All text goes in through textContent.
+function renderTariffRows(intervals)
 {
   const tbody = el.tariffsTable.tBodies[0];
   tbody.textContent = "";
 
-  const intervals = (data && Array.isArray(data.intervals)) ? data.intervals : [];
-  const currency = (data && data.currency) ? data.currency : "EUR";
   const nowMs = Date.now();
 
-  const standing = intervals.filter((interval) =>
-  {
-    const endMs = Date.parse(interval.end);
-    return Number.isFinite(endMs) && (endMs > nowMs);
-  });
-
-  if (standing.length === 0)
-  {
-    setTariffsState("No tariff interval is in use or coming up " +
-                    "(expired records are not shown).");
-    return;
-  }
-
-  standing.forEach((interval) =>
+  intervals.forEach((interval) =>
   {
     const startMs = Date.parse(interval.start);
     const endMs = Date.parse(interval.end);
@@ -5638,10 +5804,739 @@ function renderTariffTable(data)
     tbody.appendChild(row);
   });
 
-  setTariffsState(standing.length + ((standing.length === 1) ? " interval" : " intervals") +
-                  " in use or coming up · prices in " + currency +
+  setTariffsState(intervals.length + ((intervals.length === 1) ? " interval" : " intervals") +
+                  " shown (expired records included) · prices in " + tariffsView.currency +
                   " per kWh (delivered and returned) and per m³ (gas) · read at " +
                   new Date().toLocaleTimeString("en-GB"));
+
+  //-- Seat the view on the active record: the current row lands five rows
+  // below the top of the visible window (a little expired context above
+  // it, the user ruling of 07-12-2026), so the eye lands on "now" when the
+  // table opens instead of at the end of a long expired-record list. The
+  // table wrap scrolls the page itself (no inner vertical scrollbar).
+  const nowRow = tbody.querySelector("tr.tariffNowRow");
+
+  if (nowRow !== null)
+  {
+    const rowAbove = nowRow.previousElementSibling;
+    const rowHeight = (rowAbove !== null ? rowAbove.offsetHeight : nowRow.offsetHeight) || 32;
+    const rowPageTop = nowRow.getBoundingClientRect().top + window.scrollY;
+    //-- The sticky head covers the top of the visible window once it pins,
+    // so the seat counts its five rows from below the head (the user ruling
+    // of 07-12-2026); without a pinned head the offset stays zero.
+    const head = document.querySelector("#viewTariffs.isTableMode .tariffsHead");
+    const headHeight = (head !== null) ? head.offsetHeight : 0;
+
+    window.scrollTo(0, Math.max(0, rowPageTop - headHeight - 5 * rowHeight));
+  }
+}
+
+//-- Price ladder of the graph's y axis: the smallest step whose grid lines
+//-- stay sparse enough for the plotted range (the same smallest-step-that-
+//-- fits idea as the kWh ladder of the period graphs).
+const TARIFF_PRICE_STEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];
+
+//-- Time tick ladder of the graph's x axis (milliseconds): the smallest step
+//-- that keeps the ticks at least 80 px apart on the plot.
+const TARIFF_TICK_STEPS_MS = [15 * 60e3, 30 * 60e3, 3600e3, 2 * 3600e3, 3 * 3600e3, 6 * 3600e3,
+                              12 * 3600e3, 86400e3, 2 * 86400e3, 7 * 86400e3, 14 * 86400e3,
+                              30 * 86400e3];
+
+//-- The graph's series colours: the dynamic step lines ride the established
+//-- red/green/blue of the period graphs, the fixed manual prices the same
+//-- hues in lighter shades (Tariff 1 and Tariff 2 get one shade each).
+const TARIFF_GRAPH_COLORS =
+{
+  import: "#ff3b30",
+  export: "#34c759",
+  gas: "#007aff",
+  importFixed1: "#ff8a80",
+  importFixed2: "#ffc9c4",
+  exportFixed1: "#8ce99a",
+  exportFixed2: "#c9f5d5",
+  gasFixed: "#a5d8ff",
+};
+
+// The fixed manual prices of the config frame as graph entries (null when
+// the frame has not arrived or the value is unusable): Tariff 1 and Tariff 2
+// Delivered (import), Tariff 1 and Tariff 2 Received (export) and Tariff Gas
+// Delivered, each riding its own lighter colour. The export pair carries
+// dash: true: a supplier may publish one price for both directions, and a
+// solid light-green line drawn over the solid lighter import shade would
+// hide it completely (the same ruling as the dynamic export line).
+function tariffFixedPrices()
+{
+  const settings = (state.config && state.config.settings) ? state.config.settings : null;
+
+  const pick = (name) => (settings && Number.isFinite(settings[name])) ? settings[name] : null;
+
+  return [
+    {color: TARIFF_GRAPH_COLORS.importFixed1, label: "Fixed import T1", unit: "/kWh", value: pick("tariff1ImportPricePerKwh"), dash: false},
+    {color: TARIFF_GRAPH_COLORS.importFixed2, label: "Fixed import T2", unit: "/kWh", value: pick("tariff2ImportPricePerKwh"), dash: false},
+    {color: TARIFF_GRAPH_COLORS.exportFixed1, label: "Fixed export T1", unit: "/kWh", value: pick("tariff1ExportPricePerKwh"), dash: true},
+    {color: TARIFF_GRAPH_COLORS.exportFixed2, label: "Fixed export T2", unit: "/kWh", value: pick("tariff2ExportPricePerKwh"), dash: true},
+    {color: TARIFF_GRAPH_COLORS.gasFixed, label: "Fixed gas", unit: "/m³", value: pick("tariffGasPricePerM3"), dash: false},
+  ];
+}
+
+// The cached schedule as plottable records: the interval boundaries as
+// millisecond instants (NaN when the text does not parse) beside the three
+// prices, so the table and the graph read one and the same cache.
+function tariffIntervalsWithTimes(intervals)
+{
+  return intervals.map((interval) =>
+  {
+    return {
+      startMs: Date.parse(interval.start),
+      endMs: Date.parse(interval.end),
+      import: interval.importPricePerKwh,
+      export: interval.exportPricePerKwh,
+      gas: interval.gasPricePerM3,
+    };
+  });
+}
+
+// One series as step-plot points: every plottable interval contributes its
+// start and end at its price (a flat segment), an unusable price contributes
+// nulls that break the line, so gaps and unknown prices never invent a value.
+function tariffSeriesPoints(records, pick)
+{
+  const points = [];
+
+  records.forEach((record) =>
+  {
+    const value = pick(record);
+
+    if (Number.isFinite(value) && Number.isFinite(record.startMs) && Number.isFinite(record.endMs))
+    {
+      points.push({t: record.startMs, v: value}, {t: record.endMs, v: value});
+    }
+    else
+    {
+      points.push(null, null);
+    }
+  });
+
+  return points;
+}
+
+// A step-plot polyline through the points (see tariffSeriesPoints): nulls
+// close the line, so a missing price leaves a gap instead of a false value.
+function drawTariffStepLine(ctx, points, xOf, yOf, color)
+{
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+
+  let open = false;
+
+  points.forEach((point) =>
+  {
+    if (point === null)
+    {
+      open = false;
+      return;
+    }
+
+    const x = xOf(point.t);
+    const y = yOf(point.v);
+
+    if (open)
+    {
+      ctx.lineTo(x, y);
+    }
+    else
+    {
+      ctx.moveTo(x, y);
+      open = true;
+    }
+  });
+
+  ctx.stroke();
+}
+
+// The legend above the panel: colour chip + label per entry, packed into as
+// many centred rows as the plot width needs (the tariff graph carries up to
+// eight entries: three dynamic step lines and five fixed ones). Returns the
+// height the legend occupies so the caller can seat the panel below it.
+function drawTariffLegend(ctx, entries, plotLeft, plotWidth, topY)
+{
+  ctx.font = "10px " + cssVar("--font", "sans-serif");
+
+  const secondaryColor = cssVar("--secondary", "#6e6e73");
+  const widths = entries.map((entry) => 11 + 4 + ctx.measureText(entry.label).width + 16);
+  const rows = [[]];
+  let rowWidth = 0;
+
+  entries.forEach((entry, index) =>
+  {
+    if ((rowWidth + widths[index] > plotWidth) && (rows[rows.length - 1].length > 0))
+    {
+      rows.push([]);
+      rowWidth = 0;
+    }
+
+    rows[rows.length - 1].push(index);
+    rowWidth += widths[index];
+  });
+
+  rows.forEach((row, rowIndex) =>
+  {
+    const total = row.reduce((sum, index) => sum + widths[index], 0);
+    let legendX = plotLeft + Math.max(0, (plotWidth - total) / 2);
+    const rowY = topY + rowIndex * 15;
+
+    row.forEach((index) =>
+    {
+      const entry = entries[index];
+
+      //-- A dashed series shows its chip as a dashed stroke so the legend
+      // tells the eye which line rides dashed on the plot.
+      if (entry.dash)
+      {
+        ctx.strokeStyle = entry.color;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(legendX, rowY - 2);
+        ctx.lineTo(legendX + 11, rowY - 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      else
+      {
+        ctx.fillStyle = entry.color;
+        ctx.fillRect(legendX, rowY - 8, 11, 11);
+      }
+
+      ctx.fillStyle = secondaryColor;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(entry.label, legendX + 15, rowY - 2);
+      legendX += widths[index];
+    });
+  });
+
+  return rows.length * 15 + 6;
+}
+
+// The x-axis ticks of the graph: the ladder step whose ticks stay at least
+// 80 px apart, both ladders aligned to local midnight (the sub-day ladder
+// steps on from that midnight, so a midnight tick — the one labelled with
+// the day — always exists on the axis; epoch-aligned ticks would land an
+// hour off local midnight and never label a day).
+function tariffTickList(t0, t1, step)
+{
+  const ticks = [];
+
+  const cursor = new Date(t0);
+  cursor.setHours(0, 0, 0, 0);
+
+  if (step >= 86400e3)
+  {
+    while (cursor.getTime() <= t1)
+    {
+      if (cursor.getTime() >= t0)
+      {
+        ticks.push(cursor.getTime());
+      }
+
+      cursor.setDate(cursor.getDate() + Math.round(step / 86400e3));
+    }
+  }
+  else
+  {
+    while (cursor.getTime() < t0)
+    {
+      cursor.setTime(cursor.getTime() + step);
+    }
+
+    while (cursor.getTime() <= t1)
+    {
+      ticks.push(cursor.getTime());
+      cursor.setTime(cursor.getTime() + step);
+    }
+  }
+
+  return ticks;
+}
+
+// One x-axis tick label: the local "DD-MM" day for the day-scale ticks and
+// for a sub-day tick landing on local midnight, the local "HH:MM" clock
+// time otherwise (a tick that is not midnight keeps its clock time — an
+// earlier "&&" here sent every on-the-hour tick to the day branch and
+// printed the same day twice per day-scale tick step).
+function tariffTickLabel(ms, step)
+{
+  const date = new Date(ms);
+  const pad = (value) => String(value).padStart(2, "0");
+
+  if ((step < 86400e3) && ((date.getHours() !== 0) || (date.getMinutes() !== 0)))
+  {
+    return pad(date.getHours()) + ":" + pad(date.getMinutes());
+  }
+
+  return pad(date.getDate()) + "-" + pad(date.getMonth() + 1);
+}
+
+// Draws the graph presentation: the import (red), export (green, dashed so
+// an identical import price stays visible) and gas (blue) prices of every
+// cached interval as step lines on a scaled time axis, with the fixed
+// manual prices of the config frame as lighter reference lines (the fixed
+// export pair rides dashed like the dynamic export line, see
+// TARIFF_GRAPH_COLORS). The y axis scales over every
+// plotted value — dynamic and fixed alike, zero included — on the price
+// ladder; the x axis carries the schedule's own span with clock ticks.
+// Null prices break their line, gaps stay gaps.
+function drawTariffsGraph()
+{
+  const canvas = el.tariffsGraphCanvas;
+
+  if (canvas === null)
+  {
+    return;
+  }
+
+  //-- A redraw invalidates the hover geometry and the tooltip card riding
+  // on it (the cursor may sit on another price after the rescale).
+  tariffsView.layout = null;
+
+  if (tariffsView.tip !== null)
+  {
+    tariffsView.tip.hidden = true;
+  }
+
+  const wrap = canvas.parentElement;
+  const cssWidth = Math.max(320, wrap.clientWidth - 16);
+  const ctx = canvas.getContext("2d");
+
+  const records = tariffIntervalsWithTimes(tariffsView.intervals)
+                    .filter((record) => Number.isFinite(record.startMs) && Number.isFinite(record.endMs));
+
+  //-- The export line is dashed: a supplier may publish one price for both
+  // directions (import == export on every interval), and a solid green line
+  // drawn over the solid red one would hide the import line completely —
+  // with the dashes the red stays visible underneath the green.
+  const dynamicEntries = [
+    {color: TARIFF_GRAPH_COLORS.import, label: "Import", pick: (record) => record.import, dash: false},
+    {color: TARIFF_GRAPH_COLORS.export, label: "Export", pick: (record) => record.export, dash: true},
+    {color: TARIFF_GRAPH_COLORS.gas, label: "Gas", pick: (record) => record.gas, dash: false},
+  ];
+
+  const fixedEntries = tariffFixedPrices();
+
+  //-- The legend entries: a dynamic series only when its price appears at
+  // least once, every fixed price that arrived with the config frame.
+  const legendEntries = [];
+
+  dynamicEntries.forEach((entry) =>
+  {
+    if (records.some((record) => Number.isFinite(entry.pick(record))))
+    {
+      legendEntries.push({color: entry.color, label: entry.label, dash: entry.dash});
+    }
+  });
+
+  fixedEntries.forEach((entry) =>
+  {
+    if (entry.value !== null)
+    {
+      legendEntries.push({color: entry.color, label: entry.label, dash: entry.dash});
+    }
+  });
+
+  const plotLeft = GRAPH_LAYOUT.marginLeft;
+  const plotWidth = Math.max(10, cssWidth - plotLeft - GRAPH_LAYOUT.marginRight);
+
+  //-- The legend is measured before the canvas is sized: its packed rows
+  // decide the canvas height, the panel and the label band keep their
+  // fixed reserves (the legend may wrap to more rows on a narrow screen).
+  ctx.font = "10px " + cssVar("--font", "sans-serif");
+
+  const legendWidths = legendEntries.map((entry) => 11 + 4 + ctx.measureText(entry.label).width + 16);
+  let legendRows = 1;
+  let rowWidth = 0;
+
+  legendWidths.forEach((width) =>
+  {
+    if ((rowWidth + width > plotWidth) && (rowWidth > 0))
+    {
+      legendRows++;
+      rowWidth = 0;
+    }
+
+    rowWidth += width;
+  });
+
+  const legendHeight = legendRows * 15 + 6;
+  const panelHeight = 280;
+  const labelsHeight = 38;
+  const bottomPad = 8;
+  const cssHeight = legendHeight + panelHeight + labelsHeight + bottomPad;
+  const dpr = window.devicePixelRatio || 1;
+
+  canvas.width = Math.round(cssWidth * dpr);
+  canvas.height = Math.round(cssHeight * dpr);
+  canvas.style.width = cssWidth + "px";
+  canvas.style.height = cssHeight + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+  if (records.length === 0)
+  {
+    return;
+  }
+
+  const panel = {y: legendHeight + 4, height: panelHeight};
+
+  let t0 = records[0].startMs;
+  let t1 = records[0].endMs;
+
+  records.forEach((record) =>
+  {
+    t0 = Math.min(t0, record.startMs);
+    t1 = Math.max(t1, record.endMs);
+  });
+
+  if (!(t1 > t0))
+  {
+    return;
+  }
+
+  //-- The y scale spans every plotted value — the three dynamic series and
+  // the fixed prices alike — with zero always inside, so a negative price
+  // hangs below the baseline like anywhere else in the SPA.
+  let lo = 0;
+  let hi = 0;
+
+  dynamicEntries.forEach((entry) =>
+  {
+    records.forEach((record) =>
+    {
+      const value = entry.pick(record);
+
+      if (Number.isFinite(value))
+      {
+        lo = Math.min(lo, value);
+        hi = Math.max(hi, value);
+      }
+    });
+  });
+
+  fixedEntries.forEach((entry) =>
+  {
+    if (entry.value !== null)
+    {
+      lo = Math.min(lo, entry.value);
+      hi = Math.max(hi, entry.value);
+    }
+  });
+
+  if (hi === lo)
+  {
+    hi = lo + 1;
+  }
+
+  let step = TARIFF_PRICE_STEPS[TARIFF_PRICE_STEPS.length - 1];
+
+  for (const candidate of TARIFF_PRICE_STEPS)
+  {
+    if ((hi - lo) <= candidate * 8)
+    {
+      step = candidate;
+      break;
+    }
+  }
+
+  const scaleTop = (hi > 0) ? Math.ceil(hi / step) * step : 0;
+  const scaleBottom = (lo < 0) ? -Math.ceil(-lo / step) * step : 0;
+  const range = (scaleTop - scaleBottom) || step;
+  const decimals = (step >= 0.1) ? 1 : 2;
+
+  function yOf(value)
+  {
+    return panel.y + ((scaleTop - value) / range) * panel.height;
+  }
+
+  function xOf(timeMs)
+  {
+    return plotLeft + ((timeMs - t0) / (t1 - t0)) * plotWidth;
+  }
+
+  //-- The drawing geometry of this frame for the hover tooltip: the time
+  // span, the plot box, the canvas size and the plottable records plus the
+  // fixed entries (the tooltip maps the cursor back to a time through it).
+  tariffsView.layout = {t0: t0, t1: t1, plotLeft: plotLeft, plotWidth: plotWidth,
+                        panelY: panel.y, panelHeight: panel.height,
+                        cssWidth: cssWidth, cssHeight: cssHeight,
+                        records: records, fixed: fixedEntries};
+
+  const gridColor = cssVar("--separator", "rgba(60, 60, 67, 0.12)");
+  const axisColor = cssVar("--hairline", "rgba(60, 60, 67, 0.29)");
+  const secondaryColor = cssVar("--secondary", "#6e6e73");
+
+  //-- Horizontal grid lines with their price labels left of the axis, above
+  // and below the zero line (a negative price is a real value here, so the
+  // lower labels carry their own minus sign).
+  ctx.font = "9px " + cssVar("--mono", "monospace");
+  ctx.lineWidth = 0.5;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+
+  for (let value = step; value <= scaleTop + (step / 100); value += step)
+  {
+    const y = yOf(value);
+    ctx.strokeStyle = gridColor;
+    ctx.beginPath();
+    ctx.moveTo(plotLeft, y);
+    ctx.lineTo(plotLeft + plotWidth, y);
+    ctx.stroke();
+    ctx.fillStyle = secondaryColor;
+    ctx.fillText(value.toFixed(decimals), plotLeft - 4, y);
+  }
+
+  for (let value = -step; value >= scaleBottom - (step / 100); value -= step)
+  {
+    const y = yOf(value);
+    ctx.strokeStyle = gridColor;
+    ctx.beginPath();
+    ctx.moveTo(plotLeft, y);
+    ctx.lineTo(plotLeft + plotWidth, y);
+    ctx.stroke();
+    ctx.fillStyle = secondaryColor;
+    ctx.fillText(value.toFixed(decimals), plotLeft - 4, y);
+  }
+
+  //-- Vertical grid lines and clock labels of the x axis: the ticks of the
+  // chosen ladder step, a label skipped when it would clip the canvas edge.
+  let tickStep = TARIFF_TICK_STEPS_MS[TARIFF_TICK_STEPS_MS.length - 1];
+
+  for (const candidate of TARIFF_TICK_STEPS_MS)
+  {
+    if ((plotWidth / ((t1 - t0) / candidate)) >= 80)
+    {
+      tickStep = candidate;
+      break;
+    }
+  }
+
+  ctx.lineWidth = 0.5;
+
+  tariffTickList(t0, t1, tickStep).forEach((tick) =>
+  {
+    const x = xOf(tick);
+    ctx.strokeStyle = gridColor;
+    ctx.beginPath();
+    ctx.moveTo(x, panel.y);
+    ctx.lineTo(x, panel.y + panel.height);
+    ctx.stroke();
+
+    const label = tariffTickLabel(tick, tickStep);
+    ctx.font = "9px " + cssVar("--mono", "monospace");
+    ctx.fillStyle = secondaryColor;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    const labelWidth = ctx.measureText(label).width;
+
+    if ((x - labelWidth / 2 >= 0) && (x + labelWidth / 2 <= cssWidth))
+    {
+      ctx.fillText(label, x, panel.y + panel.height + 12);
+    }
+  });
+
+  //-- Zero line, plot bottom and left axis (the same furniture as the
+  // period graphs) and the currency above the axis.
+  ctx.strokeStyle = axisColor;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(plotLeft, yOf(0));
+  ctx.lineTo(plotLeft + plotWidth, yOf(0));
+  ctx.moveTo(plotLeft, panel.y + panel.height);
+  ctx.lineTo(plotLeft + plotWidth, panel.y + panel.height);
+  ctx.moveTo(plotLeft, panel.y);
+  ctx.lineTo(plotLeft, panel.y + panel.height);
+  ctx.stroke();
+
+  ctx.fillStyle = secondaryColor;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(tariffsView.currency, 6, panel.y - 2);
+
+  //-- The fixed manual prices as lighter reference lines across the whole
+  // plot, then the dynamic step lines on top of them. The fixed export pair
+  // rides dashed for the same reason the dynamic export line does: where the
+  // config carries one price for both directions, a solid export shade drawn
+  // over the solid import shade would hide the import line completely.
+  fixedEntries.forEach((entry) =>
+  {
+    if (entry.value === null)
+    {
+      return;
+    }
+
+    ctx.setLineDash(entry.dash ? [6, 4] : []);
+    ctx.strokeStyle = entry.color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(plotLeft, yOf(entry.value));
+    ctx.lineTo(plotLeft + plotWidth, yOf(entry.value));
+    ctx.stroke();
+  });
+
+  ctx.setLineDash([]);
+
+  dynamicEntries.forEach((entry) =>
+  {
+    ctx.setLineDash(entry.dash ? [6, 4] : []);
+    drawTariffStepLine(ctx, tariffSeriesPoints(records, entry.pick), xOf, yOf, entry.color);
+  });
+
+  ctx.setLineDash([]);
+
+  //-- The legend last, above the panel (it was measured for the canvas
+  // height before the sizing above).
+  drawTariffLegend(ctx, legendEntries, plotLeft, plotWidth, panel.y - 10);
+}
+
+// The hover tooltip of the tariffs graph: one card for the interval the
+// cursor sits on — the dynamic period on top, the three dynamic prices
+// below and the fixed reference prices last, every amount riding its own
+// line colour (swatch and value; the card keeps a dark ground so the light
+// fixed shades stay readable in both themes). A price the schedule or the
+// settings do not carry shows a dash like the table. Where the schedule
+// carries a hole (two published blocks with a gap between them) the step
+// line still ramps across the hole, so the card falls back to the nearest
+// interval instead of vanishing there. The card follows the cursor and
+// flips back from the wrap's right and bottom edges.
+function updateTariffsTooltip(hoverX, hoverY)
+{
+  const canvas = el.tariffsGraphCanvas;
+
+  if (canvas === null)
+  {
+    return;
+  }
+
+  if (tariffsView.tip === null)
+  {
+    tariffsView.tip = document.createElement("div");
+    tariffsView.tip.className = "tariffsTooltip";
+    tariffsView.tip.hidden = true;
+    canvas.parentElement.appendChild(tariffsView.tip);
+  }
+
+  const tip = tariffsView.tip;
+  const layout = tariffsView.layout;
+
+  if ((layout === null) || (layout.records.length === 0) ||
+      (hoverX < layout.plotLeft) || (hoverX > layout.plotLeft + layout.plotWidth) ||
+      (hoverY < layout.panelY) || (hoverY > layout.panelY + layout.panelHeight))
+  {
+    tip.hidden = true;
+    return;
+  }
+
+  const timeMs = layout.t0 +
+                 ((hoverX - layout.plotLeft) / layout.plotWidth) * (layout.t1 - layout.t0);
+  const covered = layout.records.find((entry) => (entry.startMs <= timeMs) && (timeMs < entry.endMs));
+
+  //-- The covering interval wins; where the schedule carries a hole the
+  // step line still ramps across it, so the nearest interval answers and
+  // the card keeps riding the ramp the cursor sits on.
+  let record = covered;
+
+  if (record === undefined)
+  {
+    let bestDistance = Infinity;
+
+    layout.records.forEach((entry) =>
+    {
+      const distance = (timeMs < entry.startMs) ? (entry.startMs - timeMs) : (timeMs - entry.endMs);
+
+      if (distance < bestDistance)
+      {
+        bestDistance = distance;
+        record = entry;
+      }
+    });
+  }
+
+  if (record === undefined)
+  {
+    tip.hidden = true;
+    return;
+  }
+
+  tip.textContent = "";
+
+  const period = document.createElement("div");
+  period.className = "tipPeriod";
+  period.textContent = formatTariffDateTime(record.startMs) + " – " +
+                      formatTariffDateTime(record.endMs);
+  tip.appendChild(period);
+
+  const rows = [
+    {color: TARIFF_GRAPH_COLORS.import, name: "Import",
+     value: graphCellNumber(record.import, 4) + " " + tariffsView.currency + "/kWh"},
+    {color: TARIFF_GRAPH_COLORS.export, name: "Export",
+     value: graphCellNumber(record.export, 4) + " " + tariffsView.currency + "/kWh"},
+    {color: TARIFF_GRAPH_COLORS.gas, name: "Gas",
+     value: graphCellNumber(record.gas, 4) + " " + tariffsView.currency + "/m³"},
+  ];
+
+  layout.fixed.forEach((entry) =>
+  {
+    if (entry.value !== null)
+    {
+      rows.push({color: entry.color, name: entry.label,
+                 value: graphCellNumber(entry.value, 4) + " " + tariffsView.currency + entry.unit});
+    }
+  });
+
+  rows.forEach((row) =>
+  {
+    const line = document.createElement("div");
+    line.className = "tipRow";
+
+    const swatch = document.createElement("span");
+    swatch.className = "tipSwatch";
+    swatch.style.background = row.color;
+
+    const name = document.createElement("span");
+    name.className = "tipName";
+    name.textContent = row.name;
+
+    const value = document.createElement("span");
+    value.className = "tipValue";
+    value.style.color = row.color;
+    value.textContent = row.value;
+
+    line.appendChild(swatch);
+    line.appendChild(name);
+    line.appendChild(value);
+    tip.appendChild(line);
+  });
+
+  tip.hidden = false;
+
+  const tipWidth = tip.offsetWidth;
+  const tipHeight = tip.offsetHeight;
+  let left = hoverX + 14;
+  let top = hoverY + 14;
+
+  if ((left + tipWidth) > layout.cssWidth)
+  {
+    left = hoverX - 14 - tipWidth;
+  }
+
+  if ((top + tipHeight) > layout.cssHeight)
+  {
+    top = hoverY - 14 - tipHeight;
+  }
+
+  tip.style.left = (canvas.offsetLeft + Math.max(0, left)) + "px";
+  tip.style.top = (canvas.offsetTop + Math.max(0, top)) + "px";
 }
 
 //-- --------------------------------------------------------------------------
@@ -5678,6 +6573,20 @@ function buildTabBar()
     el.tabBar.appendChild(button);
     tabButtons[view.id] = button;
   });
+
+  //-- The [Restart] button rides the system bar (just before [Back]): it
+  // synchronises the ring files and then asks for the reboot confirmation
+  // in the popup (see startRestartFlow). It is an action, not a view, so it
+  // carries no tab role and never joins the tab map.
+  if (state.bar === "system")
+  {
+    const restartButton = document.createElement("button");
+    restartButton.type = "button";
+    restartButton.className = "tab";
+    restartButton.textContent = "Restart";
+    restartButton.addEventListener("click", startRestartFlow);
+    el.tabBar.appendChild(restartButton);
+  }
 
   // The bar switch sits at the right end of every bar: [System] opens the
   // system bar, [Back] returns to the logger screen last shown.
@@ -5764,10 +6673,25 @@ function showScreen(name)
   updateActualGraphPolling();
 }
 
+//-- The app header is sticky at the top of the page and wraps to more rows
+// on narrow screens: its measured height rides the --appHeaderHeight
+// variable so the Tariffs sticky head pins right below it (see the
+// #viewTariffs.isTableMode .tariffsHead rule in style.css).
+function syncAppHeaderHeight()
+{
+  const header = document.querySelector("header");
+
+  if (header !== null)
+  {
+    document.documentElement.style.setProperty("--appHeaderHeight", header.offsetHeight + "px");
+  }
+}
+
 function boot()
 {
   bindElements();
   buildTabBar();
+  syncAppHeaderHeight();
   el.settingsForm.addEventListener("submit", saveSettings);
 
   // The device never sends the stored MQTT password: the save only carries
@@ -5910,12 +6834,24 @@ function boot()
     drawActualGraph();
   });
 
-  // The tariff table is read on demand (and when the view opens): tariff
+  // The tariff schedule is read on demand (and when the view opens): tariff
   // batches arrive at their own pace, so the view does not poll and this
   // button re-reads the schedule from /api/v3/tariffs right away.
   el.refreshTariffs.addEventListener("click", () =>
   {
     refreshTariffs();
+  });
+
+  // The tariff presentation radio group switches the same cached schedule
+  // between the table rows and the graph canvas, so it only redraws without
+  // asking the device again (like the period graphs' presentation group).
+  document.querySelectorAll('input[name="tariffsMode"]').forEach((radio) =>
+  {
+    radio.addEventListener("change", () =>
+    {
+      tariffsView.mode = (radio.value === "graph") ? "graph" : "table";
+      showTariffsView();
+    });
   });
 
   // Take over control again after another browser page evicted this page:
@@ -5926,11 +6862,46 @@ function boot()
     location.reload();
   });
 
+  // The restart popup: [Are you sure] sends the reboot command (the device
+  // synchronises the rings once more and restarts); [Cancel], the dim overlay
+  // and the Escape key close the popup without restarting.
+  el.restartConfirm.addEventListener("click", () =>
+  {
+    if (!state.wsReady)
+    {
+      el.statusStrip.textContent = "Not connected to the logger — the restart was not sent.";
+      return;
+    }
+
+    state.restartSent = true;
+    el.restartConfirm.disabled = true;
+    el.restartMessage.textContent = "Restarting the device ...";
+    wsSend("cmd=restart");
+  });
+
+  el.restartModal.addEventListener("click", (event) =>
+  {
+    if (event.target === el.restartModal)
+    {
+      closeRestartModal();
+    }
+  });
+
+  document.addEventListener("keydown", (event) =>
+  {
+    if ((event.key === "Escape") && (el.restartModal.hidden === false))
+    {
+      closeRestartModal();
+    }
+  });
+
   // The bar history is drawn to the container width: redraw on resize while
   // the realtime view is open (before the first frame there is no scale to
   // draw with, so the last known one is guarded inside).
   window.addEventListener("resize", () =>
   {
+    syncAppHeaderHeight();
+
     if (state.screen === "power")
     {
       drawPowerSpark(lastPowerScale);
@@ -5939,6 +6910,11 @@ function boot()
     if (state.screen in periodGraphs)
     {
       drawPeriodGraph(state.screen);
+    }
+
+    if ((state.screen === "tariffs") && (tariffsView.mode === "graph"))
+    {
+      drawTariffsGraph();
     }
 
     if (state.screen === "actualGraph")
@@ -5999,6 +6975,26 @@ function boot()
     actualGraph.hoverY = null;
     updateActualGraphTooltip();
   });
+
+  // Hovering the tariffs graph pops up the interval card under the cursor
+  // (period on top, dynamic prices, fixed prices last); leaving the plot
+  // hides the card again.
+  el.tariffsGraphCanvas.addEventListener("mousemove", (event) =>
+  {
+    const rect = el.tariffsGraphCanvas.getBoundingClientRect();
+    updateTariffsTooltip(event.clientX - rect.left, event.clientY - rect.top);
+  });
+
+  el.tariffsGraphCanvas.addEventListener("mouseleave", () =>
+  {
+    if (tariffsView.tip !== null)
+    {
+      tariffsView.tip.hidden = true;
+    }
+  });
+
+  // [Cancel] retires the restart popup without sending the reboot.
+  el.restartCancel.addEventListener("click", closeRestartModal);
 
   wsConnect();
   // The realtime Phase Load view is the default screen at every start and

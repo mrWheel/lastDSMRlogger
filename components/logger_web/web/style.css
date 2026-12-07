@@ -1054,6 +1054,61 @@ footer
   border-left: 3px solid #007aff;
 }
 
+/* The Tariffs graph's hover tooltip: one dark-ground card per hovered
+   interval — the dynamic period on top, the dynamic prices below and the
+   fixed reference prices last, every amount in its own line colour (see
+   updateTariffsTooltip in app.js). The dark ground keeps the light fixed
+   shades readable in both themes; the values right-align on the card. */
+.tariffsTooltip
+{
+  position: absolute;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: rgba(28, 28, 30, 0.94);
+  color: #fff;
+  border: 1px solid var(--hairline);
+  font-family: var(--mono);
+  font-size: 11px;
+  pointer-events: none;
+  box-shadow: var(--shadow);
+  z-index: 5;
+  white-space: nowrap;
+}
+
+.tariffsTooltip .tipPeriod
+{
+  font-weight: 700;
+  margin-bottom: 3px;
+}
+
+.tariffsTooltip .tipRow
+{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.55;
+}
+
+.tariffsTooltip .tipSwatch
+{
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+.tariffsTooltip .tipName
+{
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.tariffsTooltip .tipValue
+{
+  margin-left: auto;
+  padding-left: 14px;
+}
+
 /* Colour chip in front of every Actual Graph phase checkbox, matching the
    stacked bar shades (see ACTUAL_COLORS in app.js). */
 .phaseSwatch
@@ -1249,12 +1304,13 @@ footer
 }
 
 /* --------------------------------------------------------------------------
-   Tariffs view: the table of the stored dynamic tariff schedule (only the
-   intervals in use now or coming up; see refreshTariffs in app.js). The
-   price columns reuse td.valueNumeric (right aligned); nowrap keeps every
-   interval on one line inside .tableWrap. The row covering the present
-   moment rides on a soft accent wash so the interval in use stands out in
-   both light and dark mode.
+   Tariffs view: the table of the stored dynamic tariff schedule (every
+   fetched interval, expired records included; see refreshTariffs in app.js)
+   and its graph presentation (drawTariffsGraph). The price columns reuse
+   td.valueNumeric (right aligned); nowrap keeps every interval on one line
+   inside .tableWrap. The row covering the present moment rides on a light
+   blue wash with bold values so the interval in use is unmistakable in both
+   light and dark mode.
    ------------------------------------------------------------------------ */
 #tariffsTable th,
 #tariffsTable td
@@ -1264,8 +1320,23 @@ footer
 
 #tariffsTable tr.tariffNowRow td
 {
-  background: rgba(0, 122, 255, 0.12);
-  font-weight: 600;
+  background: rgba(0, 122, 255, 0.18);
+  font-weight: 700;
+}
+
+/* The table view keeps its title, status line and presentation toolbar
+   pinned under the app header while the records scroll (the user ruling of
+   07-12-2026): the .tariffsHead wrapper rides sticky right below the app
+   header — its measured height rides the --appHeaderHeight variable app.js
+   keeps current, because the header wraps to more rows on narrow screens —
+   and only in Table mode, where the row list is the long part of the card;
+   the graph presentation stays at its natural place. */
+#viewTariffs.isTableMode .tariffsHead
+{
+  position: sticky;
+  top: var(--appHeaderHeight, 0px);
+  z-index: 5;
+  background: var(--card);
 }
 
 /* --------------------------------------------------------------------------
@@ -1439,7 +1510,11 @@ footer
   margin: 0 0 18px;
 }
 
-#takeoverTakeBack
+/* The popup action buttons: the takeover popup's [Take back control] and
+   the restart popup's [Are you sure] share this look (see #takeoverModal
+   and #restartModal in index.html). */
+#takeoverTakeBack,
+#restartConfirm
 {
   padding: 10px 22px;
   background: var(--accent);
@@ -1455,12 +1530,52 @@ footer
   transition: background 0.15s ease, transform 0.1s ease;
 }
 
-#takeoverTakeBack:hover
+#takeoverTakeBack:hover,
+#restartConfirm:hover:not(:disabled)
 {
   background: var(--accentPressed);
 }
 
-#takeoverTakeBack:active
+#takeoverTakeBack:active,
+#restartConfirm:active:not(:disabled)
+{
+  transform: scale(0.97);
+}
+
+/* The restart button greyed out while the reboot runs: the device has the
+   command and the socket is about to drop. */
+#restartConfirm:disabled
+{
+  background: var(--separator);
+  color: var(--secondary);
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+/* The restart popup's [Cancel] retires the popup without a reboot: the
+   same shape as [Are you sure] on a neutral ground. */
+#restartCancel
+{
+  margin-left: 10px;
+  padding: 10px 22px;
+  background: var(--controlFill);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  border: 1px solid var(--separator);
+  border-radius: 11px;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+
+#restartCancel:hover
+{
+  background: var(--separator);
+}
+
+#restartCancel:active
 {
   transform: scale(0.97);
 }

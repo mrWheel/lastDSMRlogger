@@ -1,0 +1,4 @@
+DIT MAG NOOIT HET VERZAMELEN VAN TELEGRAMMEN VOORKOMEN!!!
+
+State: Receiver or parser error · profile nl.dsmr.5.0 · read every 10 s · uptime 0h 26m 05s · accepted 137, rejected 99, data loss 0 · last diagnosti
+c: CRC mismatch · error: receiver could not resume after forwarding: ESP_ERR_NO_MEM

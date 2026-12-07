@@ -669,30 +669,58 @@
     </section>
 
     <section id="viewTariffs" class="card" hidden>
-      <h2>Tariffs</h2>
-      <div id="tariffsState" class="message"></div>
-      <div class="listToolbar">
-        <!-- The tariff table is read over plain HTTP from GET
-             /api/v3/tariffs?from=<utc>&to=<utc>&resolution=raw (see
-             refreshTariffs in app.js): the button re-reads the schedule
-             and switching to the view loads it as well. -->
-        <button id="refreshTariffs" type="button">Refresh</button>
+      <!-- The table view keeps this block (title, status line and the
+           presentation toolbar) pinned under the app header while the rows
+           scroll (the user ruling of 07-12-2026): the .tariffsHead wrapper
+           rides sticky under the app header, but only in Table mode (the
+           .isTableMode class app.js keeps on the card), where the row list
+           is the long part of the card. -->
+      <div class="tariffsHead">
+        <h2>Tariffs</h2>
+        <div id="tariffsState" class="message"></div>
+        <div class="listToolbar">
+          <!-- Presentation radio group (see app.js): Table lists the stored
+               schedule rows (the view's original presentation, the default),
+               Graph draws the same intervals as price lines over time with
+               the fixed manual prices of the Settings as lighter reference
+               lines; switching never needs a device round trip. The tariff
+               table is read over plain HTTP from GET
+               /api/v3/tariffs?from=<utc>&to=<utc>&resolution=raw (see
+               refreshTariffs in app.js): the button re-reads the schedule
+               and switching to the view loads it as well. -->
+          <div class="ringRadioGroup">
+            <span class="graphModeCaption">Presentation:</span>
+            <label><input type="radio" name="tariffsMode" value="table" checked> Table</label>
+            <label><input type="radio" name="tariffsMode" value="graph"> Graph</label>
+          </div>
+          <button id="refreshTariffs" type="button">Refresh</button>
+        </div>
       </div>
       <!-- The stored dynamic tariff schedule (see app.js): one row per
-           interval that is in use now or starts in the future, oldest
-           first; intervals that already expired are not shown. Times are
-           the browser's local time, prices are per kWh (delivered and
-           returned) and per m³ (gas) in the currency the device reports;
-           an unknown price shows a dash. The row covering the present
-           moment is highlighted (see the tariffNowRow style). Rows are
-           built by app.js. -->
-      <div class="tableWrap">
+           fetched interval, oldest first — expired records are shown again
+           (the view empties only when no price is stored at all or the
+           present lies at or past the last interval's end). Times are the
+           browser's local time, prices are per kWh (delivered and returned)
+           and per m³ (gas) in the currency the device reports; an unknown
+           price shows a dash. The row covering the present moment is
+           highlighted (see the tariffNowRow style: light blue background
+           with bold values). Rows are built by app.js. -->
+      <div class="tableWrap" id="tariffsTableWrap">
         <table id="tariffsTable">
           <thead>
             <tr><th>Date/Time from</th><th>Date/Time to</th><th class="valueNumeric">Tariff Delivered</th><th class="valueNumeric">Tariff Returned</th><th class="valueNumeric">Tariff Gas</th></tr>
           </thead>
           <tbody></tbody>
         </table>
+      </div>
+      <!-- The graph presentation of the same schedule (see drawTariffsGraph
+           in app.js): the import (red), export (green) and gas (blue) prices
+           of every interval as step lines on a scaled time axis, with the
+           fixed manual prices (Tariff 1/2 Delivered, Tariff 1/2 Received and
+           Tariff Gas Delivered from the Settings) as lighter reference lines.
+           The canvas is drawn by app.js. -->
+      <div class="hoursGraphWrap" id="tariffsGraphCanvasWrap" hidden>
+        <canvas id="tariffsGraphCanvas" class="graphCanvas"></canvas>
       </div>
     </section>
 
@@ -728,6 +756,20 @@
       <h2>Control taken over</h2>
       <p id="takeoverMessage">Control of the logger was taken over by another browser page.</p>
       <button id="takeoverTakeBack" type="button">Take back control</button>
+    </div>
+  </div>
+
+  <!-- Restart popup (see the restart flow in app.js): shown after the
+       [Restart] button of the system bar has synchronised the ring files.
+       [Are you sure] confirms the reboot — the device synchronises the
+       rings once more and restarts. [Cancel], clicking the dim overlay or
+       pressing Escape closes the popup without restarting. -->
+  <div id="restartModal" class="modal" hidden>
+    <div class="modalCard">
+      <h2>Restart the device</h2>
+      <p id="restartMessage">The ring files are synchronized. Restart the device now?</p>
+      <button id="restartConfirm" type="button">Are you sure</button>
+      <button id="restartCancel" type="button">Cancel</button>
     </div>
   </div>
 

@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [80] - 07-12-2026 - 10:40
+fileVersion: [86] - 07-12-2026 - 13:32
 
-Buildnumber: 52
+Buildnumber: 58
 Last update-date: 2026-12-07
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -300,13 +300,23 @@ answer to the view's command on the device. The registry's `group` property
 assigns every view to one of the two bars: the **logger bar** shows the
 feature views (Telegrams, Phase Load, Hours, Days, Months, Actual) and ends
 with a **System** button, the **system bar** shows the settings views
-(Settings, Show RingFile, Edit, Tariffs, API) and ends with a **Back**
-button.
+(Settings, Show RingFile, Edit, Tariffs, API), carries a **Restart**
+action button and ends with a **Back** button.
 Pressing System swaps to the system bar and opens its first view (Settings);
 pressing Back swaps to the logger bar and restores the logger screen last
 shown. Each
 bar is named by a macOS-style leading caption left of the pills: **Logger:**
 before the feature buttons and **System:** before the settings buttons.
+
+The system bar's **Restart** button is an action, not a view: it asks the
+device to synchronise the three ring files (`cmd=sync`) and, once the device
+answers, opens a popup — *The ring files are synchronized. Restart the
+device now?* — with an **Are you sure** button and a **Cancel** button
+(`cmd=restart`, which synchronises the rings once more, bounded at 10 s,
+and only then reboots, the same order as the telnet `restart`). [Cancel],
+the dim overlay or Escape closes the popup without rebooting, and it also
+closes when the web link drops; a cancelled or failed sync still offers the
+restart, with the popup saying so.
 
 - **Settings**: prefilled with the configuration currently stored in NVS and
   refilled after every save, so the form always shows the settings in force.
@@ -514,15 +524,35 @@ before the feature buttons and **System:** before the settings buttons.
   shifts one slot left with every accepted telegram once the table is
   full. The view polls on the Phase Load timer; hovering a slot pops up a
   chip with the sample time, the per-phase kW and the gas m³/h.
-- **Tariffs**: the stored dynamic tariff schedule as a plain table — one
-  row per interval that is **in use now or starts in the future**, oldest
-  first, with the columns *Date/Time from*, *Date/Time to*, *Tariff
-  Delivered*, *Tariff Returned* and *Tariff Gas* (prices per kWh and per m³ in
-  the document currency; an unknown price shows a dash and the row
-  covering the present moment is highlighted). Expired intervals are not
-  shown. The table reads `GET /api/v3/tariffs?from=<now-7d>&to=<now+366d>&resolution=raw`
+- **Tariffs**: the stored dynamic tariff schedule in two presentations
+  behind a **Table/Graph** radio (Table is the default). The **table** lists
+  every fetched interval oldest first — **expired records included** — with
+  the columns *Date/Time from*, *Date/Time to*, *Tariff Delivered*,
+  *Tariff Returned* and *Tariff Gas* (prices per kWh and per m³ in the
+  document currency; an unknown price shows a dash). The row covering the
+  present moment is tinted light blue and all of its values are bold, and
+  when the table opens the page is scrolled so that row sits five rows
+  below the top of the visible window. In Table mode the title, the status
+  line and the presentation toolbar stay pinned under the app header while
+  the records scroll; the graph presentation stays at its natural place.
+  The
+  **graph** draws the same window as step lines — dynamic import/export/gas
+  in clear colours (red, green — dashed, so a schedule publishing one price
+  for both directions keeps its import line visible — and blue) plus the
+  five manual fixed prices as lighter reference lines (fixed import T1/T2
+  solid, fixed export T1/T2 dashed so an identical fixed import price stays
+  visible underneath, fixed gas) — with a wrapping legend, a price scale and
+  time labels, and scales with the window and the canvas size. Hovering the
+  plot pops up a card for the interval under the cursor: the dynamic period
+  on top, the dynamic prices below and the fixed prices last, every amount
+  in its own line colour. Over a hole in the schedule (a gap between two
+  published blocks, which the step line ramps across) the card falls back to
+  the nearest interval instead of vanishing. Both stay empty (one status line
+  only) while no interval is stored or the current time is past the last
+  stored end. The view reads `GET /api/v3/tariffs?from=<now-7d>&to=<now+366d>&resolution=raw`
   over plain HTTP when the view opens and on **Refresh** (like the API
-  view the tariff table needs no WebSocket command), so it always shows
+  view the tariff table needs no WebSocket command; the graph's fixed
+  reference lines come from the `config` frame), so it always shows
   what the tariff store holds right now.
 
 On-device TFT debug lines show the parserDSMR version, the active browser
@@ -648,7 +678,7 @@ and a save that omits the `mqttPassword` field keeps the stored password
 
 |Method |Path                                    |Purpose                                                       |
 |-------|----------------------------------------|--------------------------------------------------------------|
-|WS     |`/ws`                                   |SPA transport: status/telegram/power pushes + `cmd=config\|save\|status\|telegrams\|telegram\|raw\|power\|ringfile\|graph\|actualgraph\|hoursgraph\|view`, raw bytes as binary frame |
+|WS     |`/ws`                                   |SPA transport: status/telegram/power pushes + `cmd=config\|save\|status\|telegrams\|telegram\|raw\|power\|ringfile\|graph\|actualgraph\|hoursgraph\|view\|sync\|restart`, raw bytes as binary frame |
 |GET    |`/api/v3`                               |Index: lists all v3 endpoints with descriptions               |
 |GET    |`/api/v3/config`                        |NVS settings + active state + valid choices (data sources, interval bounds, countries, profiles); never includes `mqttPassword` |
 |POST   |`/api/v3/config`                        |Save form-urlencoded settings incl. `rxGpio`, `rxInverted` (0/1) and `interval` (interval clamped to 2..600; one atomic operation; omitted `mqttPassword` keeps the stored password) |

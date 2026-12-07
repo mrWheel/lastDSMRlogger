@@ -8,7 +8,8 @@
 //-- form-urlencoded commands (cmd=config, cmd=save, cmd=telegrams,
 //-- cmd=telegram, cmd=raw, cmd=power, cmd=ringfile, cmd=graph,
 //-- cmd=actualgraph, cmd=hoursgraph (alias of graph&ring=hours),
-//-- cmd=view);
+//-- cmd=view, cmd=sync and cmd=restart — the system bar's [Restart] button
+//-- synchronises the rings and, after the popup confirmation, reboots);
 //-- raw telegram bytes travel as a binary frame behind their JSON header so
 //-- no client ever interprets telegram text as HTML. Browser to device
 //-- messages stay form-urlencoded so no third-party JSON parser is required
@@ -2702,6 +2703,11 @@ static esp_err_t handleViewReport(httpd_req_t* req)
 //-- wanting more must narrow the range.
 #define WEB_TARIFF_RAW_JSON_MAX 2048u
 
+//-- The bounded wait the [Restart] flow gives the store task for its commit
+//-- (the same bound as the telnet restart): the rings must reach storage
+//-- before the reboot tears the stack down.
+#define WEB_RESTART_SYNC_TIMEOUT_MS 10000u
+
 typedef struct
 {
   stringBuilder* sb;
@@ -3855,6 +3861,39 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
     loggerBoardShowScreen(screen);
     wsSendReply(req, "{\"type\":\"view\",\"ok\":true}");
+    return;
+  }
+
+  if (strcmp(command, "sync") == 0)
+  {
+    //-- The first step of the SPA [Restart] flow (and the telnet sync
+    //-- command's behaviour on the web side): commit all three ring files
+    //-- now and answer whether the commit completed, so the popup can name
+    //-- the result before it asks for the reboot.
+    bool synced = loggerStoreRequestSyncAndWait(WEB_RESTART_SYNC_TIMEOUT_MS);
+
+    wsSendReply(req, synced ? "{\"type\":\"sync\",\"ok\":true}"
+                            : "{\"type\":\"sync\",\"ok\":false,"
+                              "\"error\":\"the meter store did not confirm in time\"}");
+    return;
+  }
+
+  if (strcmp(command, "restart") == 0)
+  {
+    //-- The confirmed [Are you sure] press of the SPA [Restart] button: the
+    //-- rings are synchronised once more (bounded, like the telnet restart)
+    //-- so records staged since the first sync also reach storage, the
+    //-- answer leaves the socket and only then the device reboots.
+    bool synced = loggerStoreRequestSyncAndWait(WEB_RESTART_SYNC_TIMEOUT_MS);
+
+    wsSendReply(req, synced ? "{\"type\":\"restart\",\"ok\":true}"
+                            : "{\"type\":\"restart\",\"ok\":false,"
+                              "\"error\":\"the meter store did not confirm in time\"}");
+
+    //-- A short grace period so the answer really leaves the socket before
+    //-- the reboot takes the stack down.
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
     return;
   }
 
