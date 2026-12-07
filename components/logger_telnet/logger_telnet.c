@@ -13,7 +13,7 @@
 //-- back into NVS),
 //-- sync (commits all ring files at once), restart (first synchronises the
 //-- ring files and then reboots the device) and zerocounters (sets the
-//-- accepted and rejected telegram counters to zero), all after a typed
+//-- accepted, rejected and boot counters to zero), all after a typed
 //-- confirmation). The verbose {0,1,2,3} command sets
 //-- the reporting level at which the background event lines the store, MQTT
 //-- and API paths send through the control arbiter reach the console (at
@@ -86,6 +86,14 @@ extern const char* getAppVersion(void);
 //-- entry (main/app_main.c): the provisioner's own state latches, this one
 //-- follows the station.
 extern bool wifiManagerStationHasIp(void);
+
+//-- Boot statistics owned by the application entry (main/app_main.c) and
+//-- kept in NVS: how often the logger has started since the counters were
+//-- last zeroed (the zerocounters command zeroes it) and the reason this
+//-- boot happened for. The status command shows both.
+extern uint32_t bootCountGet(void);
+extern uint32_t bootResetReasonGet(void);
+extern void bootCountZero(void);
 
 static const char* tag = "loggerTelnet";
 
@@ -598,9 +606,53 @@ static void printHelp(int fd)
                      "                     (3 also mirrors the serial console log)\r\n"
                      "  restart            synchronise the ring files and reboot the device\r\n"
                      "                     (asks for confirmation)\r\n"
-                     "  zerocounters       set the accepted and rejected telegram counters to\r\n"
-                     "                     zero (asks for confirmation)\r\n"
+                     "  zerocounters       set the accepted, rejected and boot counters to zero\r\n"
+                     "                     (asks for confirmation)\r\n"
                      "  quit               close this session\r\n\n");
+}
+
+//-- Human-readable name of an esp_reset_reason_t value: the reason the last
+//-- boot happened for. A crash reads here as PANIC or one of the watchdog
+//-- reasons, a plain restart (the restart command, an OTA update) as SW.
+static const char* resetReasonName(uint32_t reason)
+{
+  switch (reason)
+  {
+  case ESP_RST_POWERON:
+    return "POWERON (power-on)";
+  case ESP_RST_EXT:
+    return "EXT (external pin)";
+  case ESP_RST_SW:
+    return "SW (software reset, e.g. restart command or OTA update)";
+  case ESP_RST_PANIC:
+    return "PANIC (crash: software exception)";
+  case ESP_RST_INT_WDT:
+    return "INT_WDT (crash: interrupt watchdog)";
+  case ESP_RST_TASK_WDT:
+    return "TASK_WDT (crash: task watchdog)";
+  case ESP_RST_WDT:
+    return "WDT (crash: other watchdog)";
+  case ESP_RST_DEEPSLEEP:
+    return "DEEPSLEEP (wake from deep sleep)";
+  case ESP_RST_BROWNOUT:
+    return "BROWNOUT (supply voltage dropped)";
+  case ESP_RST_SDIO:
+    return "SDIO (reset over SDIO)";
+  case ESP_RST_USB:
+    return "USB (reset by the USB peripheral)";
+  case ESP_RST_JTAG:
+    return "JTAG (reset over JTAG)";
+  case ESP_RST_EFUSE:
+    return "EFUSE (efuse error)";
+  case ESP_RST_PWR_GLITCH:
+    return "PWR_GLITCH (power glitch detected)";
+  case ESP_RST_CPU_LOCKUP:
+    return "CPU_LOCKUP (crash: CPU lockup)";
+  case ESP_RST_UNKNOWN:
+    return "UNKNOWN (reason could not be determined)";
+  default:
+    return "UNKNOWN (reason could not be determined)";
+  }
 }
 
 static void printStatus(int fd)
@@ -629,6 +681,13 @@ static void printStatus(int fd)
   telnetPrintf(
       fd, "counters     : accepted %" PRIu32 ", rejected %" PRIu32 ", data loss %" PRIu32 "\r\n",
       status.acceptedCount, status.rejectedCount, status.dataLossCount);
+
+  //-- The boot statistics the application keeps in NVS: how often the logger
+  //-- has started since the counters were last zeroed (zerocounters), and
+  //-- the reason the last boot happened for (a crash reads as PANIC or a
+  //-- watchdog reason, a restart command or OTA update as SW).
+  telnetPrintf(fd, "boot count   : %u (since zerocounters)\r\n", (unsigned)bootCountGet());
+  telnetPrintf(fd, "last reset   : %s\r\n", resetReasonName(bootResetReasonGet()));
 
   if (status.hasLastAccepted)
   {
@@ -910,13 +969,15 @@ bool loggerTelnetGetDeviceInfo(loggerTelnetDeviceInfo* out)
   return true;
 }
 
-//-- The managed component table the console and the /api/v3/version endpoint
-//-- report from (see logger_telnet.h). The name and version strings are
-//-- injected by this component's CMakeLists, which reads them from the
-//-- idf_component.yml manifests the component manager fetched, so both
-//-- report exactly the releases this firmware was built with.
+//-- The component table the console and the /api/v3/version endpoint report
+//-- from (see logger_telnet.h). The name and version strings are injected by
+//-- this component's CMakeLists, which reads them from the idf_component.yml
+//-- manifests the component manager fetched and from the vendored board
+//-- component's own manifest, so both report exactly the releases this
+//-- firmware was built with.
 static const loggerTelnetComponentVersion COMPONENT_VERSIONS[] = {
     {PARSERDSMR_COMPONENT_NAME, PARSERDSMR_COMPONENT_VERSION},
+    {PIGBACK_COMPONENT_NAME, PIGBACK_COMPONENT_VERSION},
     {WIFI_PROVISIONER_COMPONENT_NAME, WIFI_PROVISIONER_COMPONENT_VERSION},
     {RING_FILE_STORE_COMPONENT_NAME, RING_FILE_STORE_COMPONENT_VERSION},
     {LITTLEFS_COMPONENT_NAME, LITTLEFS_COMPONENT_VERSION},
@@ -2237,7 +2298,8 @@ static bool handleLine(int fd, char* line)
     if ((strcasecmp(line, "y") == 0) || (strcasecmp(line, "yes") == 0))
     {
       loggerReceiverZeroCounters();
-      telnetPrintf(fd, "\r\nthe accepted and rejected telegram counters are zeroed\r\n");
+      bootCountZero();
+      telnetPrintf(fd, "\r\nthe accepted, rejected and boot counters are zeroed\r\n");
     }
     else
     {
@@ -2589,7 +2651,7 @@ static bool handleLine(int fd, char* line)
     //-- asks for a typed confirmation; the answer block above takes it.
     zeroAwaitingConfirm = true;
     loggerControlConsoleSetPrompt(NULL);
-    telnetPrintf(fd, "\r\nzero the accepted and rejected telegram counters? are you sure (N/y)? ");
+    telnetPrintf(fd, "\r\nzero the accepted, rejected and boot counters? are you sure (N/y)? ");
     return true; //-- the answer replaces the next prompt
   }
   else if (strcmp(command, "filesystem") == 0)

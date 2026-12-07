@@ -97,6 +97,14 @@ static const char* tag = "loggerReceiver";
 //-- when a burst suspends the parser.
 #define LOGGER_FORWARD_FEED_JOIN_MS 2000
 
+//-- Bounded retries of the adapter restart after a burst: a single failed
+//-- allocation (an ESP_ERR_NO_MEM during a memory peak, for instance a web
+//-- or MQTT burst alongside) must not park the receiver in the error state
+//-- until the next reboot. Every attempt is logged with the free heap at
+//-- that moment; only after the last attempt the error state stands.
+#define LOGGER_RESUME_ATTEMPTS 3u
+#define LOGGER_RESUME_RETRY_DELAY_MS 500u
+
 //-- Delay slice of the test data generator so a stop joins the task quickly
 //-- even with a 600 s interval.
 #define LOGGER_TEST_TASK_SLICE_MS 50u
@@ -1643,6 +1651,22 @@ static void forwardTaskLoop(void* argument)
       releaseForwardTxDriver(self);
 
       esp_err_t resumed = startLiveAdapter(self, &resume);
+
+      //-- A failed restart is retried a bounded number of times: a transient
+      //-- allocation failure must not park reception in the error state
+      //-- until the next reboot (the dsmrUartStart failure paths leave the
+      //-- UART driver deleted, so every attempt starts from a clean slate).
+      for (uint32_t attempt = 1u; (resumed != ESP_OK) && (attempt < LOGGER_RESUME_ATTEMPTS);
+           attempt++)
+      {
+        LOGGER_LOGW(tag,
+                    "adapter restart after forwarding failed (%s, attempt %u of %u, free heap %u), "
+                    "retrying in %u ms",
+                    esp_err_to_name(resumed), (unsigned)attempt, (unsigned)LOGGER_RESUME_ATTEMPTS,
+                    (unsigned)esp_get_free_heap_size(), (unsigned)LOGGER_RESUME_RETRY_DELAY_MS);
+        vTaskDelay(pdMS_TO_TICKS(LOGGER_RESUME_RETRY_DELAY_MS));
+        resumed = startLiveAdapter(self, &resume);
+      }
 
       if (resumed != ESP_OK)
       {

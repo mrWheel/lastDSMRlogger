@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v0.7.5";
+static const char* PROG_VERSION = "v0.7.6";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -44,6 +44,7 @@ static const char* PROG_VERSION = "v0.7.5";
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -1095,6 +1096,96 @@ bool wifiManagerStationHasIp(void)
   return stationHasIp;
 }
 
+//-- --------------------------------------------------------------------------
+//-- Boot statistics in NVS (start counter and last reset reason)
+//-- --------------------------------------------------------------------------
+
+//-- The boot statistics live in the same NVS namespace as the telegram
+//-- counters (the receiver owns that namespace; these keys are its own).
+#define BOOT_NVS_NAMESPACE "dsmrlog"
+#define BOOT_NVS_KEY_BOOT_COUNT "bootCount"
+#define BOOT_NVS_KEY_LAST_RESET "lastResetReason"
+
+//-- The running copies the console status answers from: how often the
+//-- logger has started since the counters were last zeroed, and the reason
+//-- this boot happened for (power-on, software reset, panic, watchdog,
+//-- brownout, ...). Both are restored and written back at boot.
+static uint32_t bootStartCount = 0u;
+static uint32_t bootLastResetReason = (uint32_t)ESP_RST_UNKNOWN;
+
+//-- Counts this start and stores the reason it happened for. Runs once per
+//-- boot, right after NVS comes up; a failed NVS access only costs the
+//-- persistence, the running counter still counts from zero.
+static void bootStatsInit(void)
+{
+  bootLastResetReason = (uint32_t)esp_reset_reason();
+
+  nvs_handle_t handle;
+  esp_err_t result = nvs_open(BOOT_NVS_NAMESPACE, NVS_READWRITE, &handle);
+
+  if (result != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "boot statistics could not open NVS: %s (counting from zero)",
+                esp_err_to_name(result));
+    bootStartCount = 1u;
+    return;
+  }
+
+  uint32_t storedCount = 0u;
+
+  if (nvs_get_u32(handle, BOOT_NVS_KEY_BOOT_COUNT, &storedCount) == ESP_OK)
+  {
+    bootStartCount = storedCount;
+  }
+
+  bootStartCount++;
+  nvs_set_u32(handle, BOOT_NVS_KEY_BOOT_COUNT, bootStartCount);
+  nvs_set_u32(handle, BOOT_NVS_KEY_LAST_RESET, bootLastResetReason);
+
+  result = nvs_commit(handle);
+  nvs_close(handle);
+
+  if (result != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "boot statistics could not be stored: %s", esp_err_to_name(result));
+  }
+
+  LOGGER_LOGI(tag, "start #%u since the counters were last zeroed, last reset reason %u",
+              (unsigned)bootStartCount, (unsigned)bootLastResetReason);
+}
+
+//-- Read-only accessors for the boot statistics, read by the telnet console
+//-- through the same extern pattern as getAppVersion(): `status` shows both
+//-- values and `zerocounters` zeroes the start counter.
+uint32_t bootCountGet(void)
+{
+  return bootStartCount;
+}
+
+uint32_t bootResetReasonGet(void)
+{
+  return bootLastResetReason;
+}
+
+//-- Zeroes the start counter on operator request (telnet `zerocounters`):
+//-- the running counter and its NVS copy are cleared together, so the next
+//-- start counts one again. The last reset reason is kept.
+void bootCountZero(void)
+{
+  bootStartCount = 0u;
+
+  nvs_handle_t handle;
+
+  if (nvs_open(BOOT_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK)
+  {
+    nvs_set_u32(handle, BOOT_NVS_KEY_BOOT_COUNT, 0u);
+    nvs_commit(handle);
+    nvs_close(handle);
+  }
+
+  LOGGER_LOGI(tag, "boot counter zeroed by the console");
+}
+
 //-- Tariff price provider of the phase power price boxes: answers with the
 //-- prices that value the energy at this very moment — the dynamic table's
 //-- prices while the dynamic tariffs switch is on and the table covers this
@@ -1183,6 +1274,10 @@ void app_main(void)
   LOGGER_LOGI(tag, "parserDSMR library version %s", dsmrParserVersion());
 
   initialiseNvs();
+
+  //-- The boot statistics (start counter and last reset reason) are read,
+  //-- counted and written back before anything else touches NVS.
+  bootStatsInit();
 
   //-- The board is brought up from the stored settings: the display mode
   //-- decides whether the panel and the board inputs are driven ("No

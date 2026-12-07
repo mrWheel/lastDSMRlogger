@@ -63,3 +63,27 @@ foreach(telnetComponentEntry IN ITEMS
 endforeach()
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE "${TELNET_COMPONENT_VERSION_DEFS}")
+
+# --- vendored board component version for the version command ---------------
+# esp32_s3_piggyback lives under components/ instead of being fetched by the
+# component manager, so its version is read from its own manifest the same
+# way: the version: field at column 0 is the component's own version. A
+# missing manifest or unreadable field falls back to "unknown".
+set(PIGBACK_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/../esp32_s3_piggyback/idf_component.yml")
+set(PIGBACK_COMPONENT_VERSION "unknown")
+
+if(EXISTS "${PIGBACK_MANIFEST}")
+  file(READ "${PIGBACK_MANIFEST}" pigbackManifestText)
+  string(REGEX REPLACE "[ \t]+version:[^\n]*\n" "" pigbackManifestText "${pigbackManifestText}")
+  string(REGEX MATCH "version:[ \t]*\"?([0-9][^\" \t\n]*)" pigbackVersionMatch "${pigbackManifestText}")
+
+  if(pigbackVersionMatch)
+    set(PIGBACK_COMPONENT_VERSION "${CMAKE_MATCH_1}")
+  endif()
+endif()
+
+message(STATUS "telnet version reports esp32_s3_piggyback ${PIGBACK_COMPONENT_VERSION}")
+
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+  PIGBACK_COMPONENT_NAME="esp32_s3_piggyback"
+  PIGBACK_COMPONENT_VERSION="${PIGBACK_COMPONENT_VERSION}")
