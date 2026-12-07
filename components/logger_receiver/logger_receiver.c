@@ -97,13 +97,20 @@ static const char* tag = "loggerReceiver";
 //-- when a burst suspends the parser.
 #define LOGGER_FORWARD_FEED_JOIN_MS 2000
 
-//-- Bounded retries of the adapter restart after a burst: a single failed
-//-- allocation (an ESP_ERR_NO_MEM during a memory peak, for instance a web
-//-- or MQTT burst alongside) must not park the receiver in the error state
-//-- until the next reboot. Every attempt is logged with the free heap at
-//-- that moment; only after the last attempt the error state stands.
-#define LOGGER_RESUME_ATTEMPTS 3u
+//-- Retries of the adapter restart after a burst: a failed allocation (an
+//-- ESP_ERR_NO_MEM during a memory peak, for instance a web or MQTT burst
+//-- alongside) must NEVER park telegram processing. The retry runs on
+//-- until the adapter is back: the first attempts use the short fixed delay
+//-- and are logged in full, after that the delay doubles up to the cap and
+//-- only every LOGGER_RESUME_LOG_EVERY_N-th attempt reaches the console.
+//-- The control mutex is released while waiting, so a settings save can
+//-- restart the receiver with its new configuration first; the retry then
+//-- stands down as soon as the receiver runs again. Every attempt records
+//-- the error and the free heap in the receiver state shown by the SPA.
+#define LOGGER_RESUME_LOG_ATTEMPTS 3u
+#define LOGGER_RESUME_LOG_EVERY_N 16u
 #define LOGGER_RESUME_RETRY_DELAY_MS 500u
+#define LOGGER_RESUME_MAX_DELAY_MS 5000u
 
 //-- Delay slice of the test data generator so a stop joins the task quickly
 //-- even with a 600 s interval.
@@ -413,6 +420,294 @@ static void extractMeterTimeText(loggerTelegramRecord* record)
     }
 
     return;
+  }
+}
+
+//-- --------------------------------------------------------------------------
+//-- Accepted reading feed (pricing)
+//-- --------------------------------------------------------------------------
+
+//-- Hook the receiver calls with every accepted telegram's reading (see
+//-- loggerReceiverSetReadingHook); NULL while no pricing consumer is wired.
+static void (*readingHook)(const loggerTelegramReading* reading) = NULL;
+
+void loggerReceiverSetReadingHook(void (*hook)(const loggerTelegramReading* reading))
+{
+  readingHook = hook;
+}
+
+//-- Days since the epoch for a civil calendar date (the days_from_civil
+//-- algorithm): the exact day count behind a wall-clock timestamp that
+//-- carries an explicit UTC offset.
+static int64_t daysFromCivil(int64_t year, unsigned month, unsigned day)
+{
+  year -= (month <= 2u) ? 1 : 0;
+
+  const int64_t era = (year >= 0) ? (year / 400) : ((year - 399) / 400);
+  const unsigned yearOfEra = (unsigned)(year - era * 400);
+  const unsigned dayOfYear = (153u * (month + ((month > 2u) ? 0u : 9u) - 3u) + 2u) / 5u + day - 1u;
+  const unsigned dayOfEra = yearOfEra * 365u + yearOfEra / 4u - yearOfEra / 100u + dayOfYear;
+
+  return era * 146097 + (int64_t)dayOfEra - 719468;
+}
+
+//-- Resolves a parser timestamp to UTC seconds. A timestamp with an
+//-- explicit offset converts from its wall clock directly; one without is
+//-- the meter's local wall clock and goes through mktime with the stamp's
+//-- summer/winter hint (the application sets the CET/CEST rules). False
+//-- when the timestamp is not valid or lands before the epoch floor the
+//-- project uses for a usable clock.
+static bool dsmrTimestampToUnix(const dsmrTimestamp* timestamp, uint64_t* outUnix)
+{
+  if ((timestamp == NULL) || !timestamp->valid)
+  {
+    return false;
+  }
+
+  if (timestamp->hasOffset)
+  {
+    int64_t unixSeconds =
+        daysFromCivil(timestamp->year, timestamp->month, timestamp->day) * 86400LL +
+        (int64_t)timestamp->hour * 3600LL + (int64_t)timestamp->minute * 60LL +
+        (int64_t)timestamp->second - (int64_t)timestamp->offsetMinutes * 60LL;
+
+    if (unixSeconds < 1700000000LL)
+    {
+      return false;
+    }
+
+    *outUnix = (uint64_t)unixSeconds;
+    return true;
+  }
+
+  struct tm brokenTime;
+  memset(&brokenTime, 0, sizeof brokenTime);
+  brokenTime.tm_year = timestamp->year - 1900;
+  brokenTime.tm_mon = timestamp->month - 1;
+  brokenTime.tm_mday = timestamp->day;
+  brokenTime.tm_hour = timestamp->hour;
+  brokenTime.tm_min = timestamp->minute;
+  brokenTime.tm_sec = timestamp->second;
+  brokenTime.tm_isdst = (timestamp->dst == 'S') ? 1 : ((timestamp->dst == 'W') ? 0 : -1);
+
+  time_t local = mktime(&brokenTime);
+
+  if (local < 1700000000)
+  {
+    return false;
+  }
+
+  *outUnix = (uint64_t)local;
+  return true;
+}
+
+//-- Resolves the plain YYMMDDHHMMSSW digit value of OBIS 0-0:1.0.0 (the
+//-- fallback when the parser carries no field timestamp) to UTC seconds:
+//-- the stamp is the meter's local wall clock, the trailing W/S character
+//-- the summer/winter hint mktime resolves against the device time zone.
+static bool meterStampTextToUnix(const char* text, uint64_t* outUnix)
+{
+  if ((text == NULL) || (strlen(text) < 12u))
+  {
+    return false;
+  }
+
+  for (uint8_t position = 0u; position < 12u; position++)
+  {
+    if (!isdigit((unsigned char)text[position]))
+    {
+      return false;
+    }
+  }
+
+  struct tm brokenTime;
+  memset(&brokenTime, 0, sizeof brokenTime);
+  brokenTime.tm_year = 100 + (int)((text[0] - '0') * 10 + (text[1] - '0'));
+  brokenTime.tm_mon = (text[2] - '0') * 10 + (text[3] - '0') - 1;
+  brokenTime.tm_mday = (text[4] - '0') * 10 + (text[5] - '0');
+  brokenTime.tm_hour = (text[6] - '0') * 10 + (text[7] - '0');
+  brokenTime.tm_min = (text[8] - '0') * 10 + (text[9] - '0');
+  brokenTime.tm_sec = (text[10] - '0') * 10 + (text[11] - '0');
+
+  if (strlen(text) >= 13u)
+  {
+    brokenTime.tm_isdst = (text[12] == 'S') ? 1 : ((text[12] == 'W') ? 0 : -1);
+  }
+
+  time_t local = mktime(&brokenTime);
+
+  if (local < 1700000000)
+  {
+    return false;
+  }
+
+  *outUnix = (uint64_t)local;
+  return true;
+}
+
+//-- Converts one parser value to thousandths of its unit: the mantissa
+//-- scaled by 10^(3-scale), so a kWh value lands in whole watt hours and a
+//-- m³ value in whole millim³. A value finer than thousandths loses its
+//-- surplus sub-unit digits (the counters publish at 0.001); a negative or
+//-- protocol-invalid value counts as unavailable and the caller keeps its
+//-- previous baseline for the channel.
+static bool dsmrValueToThousandths(const dsmrValue* value, int64_t* outThousandths)
+{
+  if ((value == NULL) || (value->kind != DSMR_VALUE_NUMBER) || value->protocolInvalid ||
+      (value->mantissa < 0) || (value->scale > 12u))
+  {
+    return false;
+  }
+
+  int64_t factor = 1;
+
+  if (value->scale <= 3u)
+  {
+    for (uint8_t step = 0u; step < (3u - value->scale); step++)
+    {
+      factor *= 10;
+    }
+
+    *outThousandths = value->mantissa * factor;
+  }
+  else
+  {
+    for (uint8_t step = 0u; step < (value->scale - 3u); step++)
+    {
+      factor *= 10;
+    }
+
+    *outThousandths = value->mantissa / factor;
+  }
+
+  return true;
+}
+
+//-- Finds the first field with the given OBIS code and converts its value
+//-- to thousandths of its unit. The first published value wins (the same
+//-- convention the store's counter scan uses); an unusable value on the
+//-- first match ends the search.
+static bool findThousandthsField(const dsmrTelegramResult* result, const char* obis,
+                                 int64_t* outThousandths)
+{
+  for (uint16_t index = 0u; index < result->fieldCount; index++)
+  {
+    const dsmrTelegramField* field = &result->fields[index];
+
+    if ((field->obis != NULL) && (strcmp(field->obis, obis) == 0))
+    {
+      return dsmrValueToThousandths(&field->value, outThousandths);
+    }
+  }
+
+  return false;
+}
+
+//-- Builds the coherent reading of one accepted telegram (see
+//-- loggerTelegramReading): the counters as integer thousandths, the
+//-- measurement time from the meter's own timestamp with the device clock
+//-- as fallback and the gas reading's own timestamp when the frame carries
+//-- one. Runs in the receive task right after the record is retained.
+static void extractReading(const dsmrTelegramResult* result, uint32_t sequence,
+                           loggerTelegramReading* reading)
+{
+  memset(reading, 0, sizeof *reading);
+  reading->sequence = sequence;
+
+  //-- Cumulative electricity counters: whole watt hours, first published
+  //-- value per OBIS code, negative refused as unavailable.
+  reading->hasEdT1 = findThousandthsField(result, "1-0:1.8.1", &reading->edT1Wh);
+  reading->hasEdT2 = findThousandthsField(result, "1-0:1.8.2", &reading->edT2Wh);
+  reading->hasErT1 = findThousandthsField(result, "1-0:2.8.1", &reading->erT1Wh);
+  reading->hasErT2 = findThousandthsField(result, "1-0:2.8.2", &reading->erT2Wh);
+
+  //-- Gas: the Dutch code first, the Belgian eMUCs code as fallback (the
+  //-- same pair the store collects), with the field's own timestamp when
+  //-- the frame carries one.
+  for (uint16_t index = 0u; index < result->fieldCount; index++)
+  {
+    const dsmrTelegramField* field = &result->fields[index];
+
+    if ((field->obis == NULL) ||
+        ((strcmp(field->obis, "0-1:24.2.1") != 0) && (strcmp(field->obis, "0-1:24.2.3") != 0)))
+    {
+      continue;
+    }
+
+    if (dsmrValueToThousandths(&field->value, &reading->gasMilliM3))
+    {
+      reading->hasGas = true;
+
+      if (field->hasTimestamp)
+      {
+        reading->hasGasTime = dsmrTimestampToUnix(&field->timestamp, &reading->gasTimeUnix);
+      }
+    }
+
+    break;
+  }
+
+  //-- The tariff indicator names the tariff the meter is on (001/002; the
+  //-- thousandths conversion lands 1000/2000): it only labels the live
+  //-- rate, the pricing follows the measured change in each register.
+  int64_t indicatorThousandths = 0;
+
+  if (findThousandthsField(result, "0-0:96.14.0", &indicatorThousandths))
+  {
+    const int64_t indicator = indicatorThousandths / 1000;
+
+    if ((indicator >= 1) && (indicator <= 2))
+    {
+      reading->tariffIndicator = (uint8_t)indicator;
+    }
+  }
+
+  //-- Measurement time: the meter's own timestamp (OBIS 0-0:1.0.0) first —
+  //-- the parser field timestamp when it carries one, else the plain
+  //-- digit value — and the device clock at reception as fallback. Without
+  //-- any usable source hasTime stays false and the pricing engine moves
+  //-- its baselines without pricing.
+  bool haveMeterStamp = false;
+
+  for (uint16_t index = 0u; index < result->fieldCount; index++)
+  {
+    const dsmrTelegramField* field = &result->fields[index];
+
+    if ((field->obis == NULL) || (strcmp(field->obis, "0-0:1.0.0") != 0))
+    {
+      continue;
+    }
+
+    if (field->hasTimestamp)
+    {
+      haveMeterStamp = dsmrTimestampToUnix(&field->timestamp, &reading->timeUnix);
+    }
+    else
+    {
+      char stampText[24];
+
+      if (dsmrFormatValue(&field->value, stampText, sizeof stampText) >= 0)
+      {
+        haveMeterStamp = meterStampTextToUnix(stampText, &reading->timeUnix);
+      }
+    }
+
+    break;
+  }
+
+  if (!haveMeterStamp)
+  {
+    time_t now = time(NULL);
+
+    if (now >= 1700000000)
+    {
+      reading->hasTime = true;
+      reading->timeUnix = (uint64_t)now;
+    }
+  }
+  else
+  {
+    reading->hasTime = true;
   }
 }
 
@@ -947,6 +1242,17 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
     }
 
     xSemaphoreGive(self->mutex);
+
+    //-- The pricing path consumes every accepted reading as it arrives: the
+    //-- hook runs outside the receiver lock, in this task, and must never
+    //-- block (see loggerReceiverSetReadingHook). Skipped frames stay out:
+    //-- only accepted readings are priced.
+    if (readingHook != NULL)
+    {
+      loggerTelegramReading reading;
+      extractReading(result, stagingRecord->meta.sequence, &reading);
+      readingHook(&reading);
+    }
 
     if (doForward && (self->forwardWake != NULL))
     {
@@ -1649,30 +1955,85 @@ static void forwardTaskLoop(void* argument)
 
       esp_err_t resumed = startLiveAdapter(self, &resume);
 
-      //-- A failed restart is retried a bounded number of times: a transient
-      //-- allocation failure must not park reception in the error state
-      //-- until the next reboot (the dsmrUartStart failure paths leave the
-      //-- UART driver deleted, so every attempt starts from a clean slate).
-      for (uint32_t attempt = 1u; (resumed != ESP_OK) && (attempt < LOGGER_RESUME_ATTEMPTS);
-           attempt++)
+      //-- A failed restart is retried until it succeeds: telegram processing
+      //-- must never stop for good over one failed allocation. The
+      //-- dsmrUartStart failure paths leave the UART driver deleted, so
+      //-- every attempt starts from a clean slate. While waiting the
+      //-- control mutex is released so a settings save can restart the
+      //-- receiver with its new configuration first; the retry then stands
+      //-- down as soon as the receiver runs again.
+      uint32_t attempt = 0u;
+      uint32_t delayMs = LOGGER_RESUME_RETRY_DELAY_MS;
+
+      while (resumed != ESP_OK)
       {
-        LOGGER_LOGW(tag,
-                    "adapter restart after forwarding failed (%s, attempt %u of %u, free heap %u), "
-                    "retrying in %u ms",
-                    esp_err_to_name(resumed), (unsigned)attempt, (unsigned)LOGGER_RESUME_ATTEMPTS,
-                    (unsigned)esp_get_free_heap_size(), (unsigned)LOGGER_RESUME_RETRY_DELAY_MS);
-        vTaskDelay(pdMS_TO_TICKS(LOGGER_RESUME_RETRY_DELAY_MS));
-        resumed = startLiveAdapter(self, &resume);
+        attempt++;
+
+        xSemaphoreTake(self->mutex, portMAX_DELAY);
+        self->receiverRunning = false;
+        snprintf(self->lastError, sizeof self->lastError,
+                 "receiver could not resume after forwarding: %s (retry %u, free heap %u)",
+                 esp_err_to_name(resumed), (unsigned)attempt, (unsigned)esp_get_free_heap_size());
+
+        //-- The burst flag drops before the control mutex is released: a
+        //-- receiver restarted by a settings save in the meantime must have
+        //-- its frames processed, not discarded as burst leftovers.
+        self->forwarding = false;
+        xSemaphoreGive(self->mutex);
+
+        char errorText[sizeof self->lastError];
+        copyBounded(errorText, sizeof errorText, self->lastError);
+
+        if ((attempt <= LOGGER_RESUME_LOG_ATTEMPTS) ||
+            ((attempt % LOGGER_RESUME_LOG_EVERY_N) == 0u))
+        {
+          LOGGER_LOGW(tag, "%s, retrying in %u ms", errorText, (unsigned)delayMs);
+        }
+
+        xSemaphoreGive(self->controlMutex);
+        vTaskDelay(pdMS_TO_TICKS(delayMs));
+
+        if (delayMs < LOGGER_RESUME_MAX_DELAY_MS)
+        {
+          delayMs *= 2u;
+        }
+
+        xSemaphoreTake(self->controlMutex, portMAX_DELAY);
+
+        //-- A settings save may have restarted the receiver while we waited:
+        //-- then its configuration is active and the retry stands down.
+        //-- Otherwise the retry follows the configuration as it stands now.
+        loggerSettingsConfig currentConfig = resume;
+
+        xSemaphoreTake(self->mutex, portMAX_DELAY);
+        bool restarted = self->receiverRunning;
+
+        if (!restarted)
+        {
+          currentConfig = self->activeConfig;
+        }
+
+        xSemaphoreGive(self->mutex);
+
+        if (restarted)
+        {
+          break;
+        }
+
+        resumed = startLiveAdapter(self, &currentConfig);
       }
 
-      if (resumed != ESP_OK)
+      if (resumed == ESP_OK)
       {
         xSemaphoreTake(self->mutex, portMAX_DELAY);
-        snprintf(self->lastError, sizeof self->lastError,
-                 "receiver could not resume after forwarding: %s", esp_err_to_name(resumed));
-        self->receiverRunning = false;
+        self->lastError[0] = '\0';
         xSemaphoreGive(self->mutex);
-        LOGGER_LOGE(tag, "%s", self->lastError);
+
+        if (attempt > 0u)
+        {
+          LOGGER_LOGI(tag, "receiver resumed after %u restart %s, free heap %u", (unsigned)attempt,
+                      (attempt == 1u) ? "attempt" : "attempts", (unsigned)esp_get_free_heap_size());
+        }
       }
     }
 

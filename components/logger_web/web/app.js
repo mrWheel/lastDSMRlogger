@@ -179,7 +179,16 @@ function bindElements()
                "viewDaysGraph", "viewMonthsGraph", "viewActualGraph", "viewTariffs", "viewApi",
                "apiState", "apiList",
                "takeoverModal", "takeoverMessage", "takeoverTakeBack",
-               "restartModal", "restartMessage", "restartConfirm", "restartCancel"];
+               "restartModal", "restartMessage", "restartConfirm", "restartCancel",
+               "contractInstalled", "contractActiveRevision", "contractRevisionList",
+               "contractCurrency", "contractEffectiveFrom",
+               "contractImportMode", "contractImportRate1", "contractImportRate2",
+               "contractImportRate1Row", "contractImportRate2Row",
+               "contractExportMode", "contractExportRate1", "contractExportRate2",
+               "contractExportRate1Row", "contractExportRate2Row",
+               "contractGasMode", "contractGasRate", "contractGasRateRow",
+               "contractBuild", "contractIni", "contractValidate", "contractSave",
+               "contractDownload", "contractSeed", "contractMessage"];
 
   ids.forEach((id) =>
   {
@@ -764,6 +773,497 @@ function showSettingsGroup(group)
   {
     section.hidden = (section.dataset.group !== group);
   });
+}
+
+//-- --------------------------------------------------------------------------
+//-- Energy contract panel (System → Settings → Contract)
+//-- --------------------------------------------------------------------------
+
+// The contract panel's own state, kept beside the settings state: the
+// generation token the device handed out with the loaded document (every
+// save bumps it; a save with a stale token is refused as a concurrent
+// edit), the last loaded frame and the in-flight guard.
+const contract =
+{
+  generation: 0,
+  loaded: false,
+  loading: false,
+  busy: false
+};
+
+//-- Fills the message line of the panel (the settings message stays free
+//-- for the main Save flow).
+function contractMessage(text)
+{
+  el.contractMessage.textContent = text || "";
+}
+
+//-- Shows or hides the rate fields that belong to the chosen plan modes:
+//-- the dual-rate fields appear with the fixed dual modes, the gas field
+//-- with the fixed gas mode.
+function contractUpdateBasicVisibility()
+{
+  el.contractImportRate1Row.hidden = (el.contractImportMode.value !== "fixed1");
+  el.contractImportRate2Row.hidden = (el.contractImportMode.value !== "fixed2");
+  el.contractExportRate1Row.hidden = (el.contractExportMode.value === "none" ||
+                                          el.contractExportMode.value === "dynamic");
+  el.contractExportRate2Row.hidden = (el.contractExportMode.value !== "fixed2");
+  el.contractGasRateRow.hidden = (el.contractGasMode.value !== "fixed1");
+}
+
+//-- Renders the installed state, the active revision and the revision
+//-- summary of one /api/v3/contract frame.
+function contractRender(data)
+{
+  contract.generation = data.generation || 0;
+
+  el.contractInstalled.textContent = data.installed ? "yes (pricing runs on it)" : "no";
+
+  const active = (data.revisions || []).find((revision) => revision.active);
+  el.contractActiveRevision.textContent = active ? active.id : (data.state.activeRevision || "—");
+
+  const list = (data.revisions || []).map((revision) =>
+  {
+    let tag = "";
+
+    if (revision.active)
+    {
+      tag = " (active)";
+    }
+    else if (revision.scheduled)
+    {
+      tag = " (scheduled)";
+    }
+    else if (revision.past)
+    {
+      tag = " (superseded)";
+    }
+
+    return revision.id + " from " + (revision.effectiveFrom || "?") + tag;
+  });
+
+  el.contractRevisionList.textContent = (list.length > 0) ? list.join(" · ") : "none";
+
+  //-- The document box carries the stored text; an unsaved edit survives a
+  //-- reload only while the text still matches what was loaded (the busy
+  //-- guard keeps a save from racing this).
+  if (!contract.busy)
+  {
+    el.contractIni.value = data.ini || "";
+  }
+
+  contract.loaded = true;
+}
+
+//-- Loads the contract frame and renders it. Called when the panel opens.
+function loadContract()
+{
+  if (contract.loading)
+  {
+    return;
+  }
+
+  contract.loading = true;
+  contractMessage("Loading the contract...");
+
+  fetch("/api/v3/contract", {cache: "no-store"})
+    .then((response) =>
+    {
+      return response.json().then((data) =>
+      {
+        if (!response.ok)
+        {
+          throw new Error(data.error || ("HTTP " + response.status));
+        }
+
+        return data;
+      });
+    })
+    .then((data) =>
+    {
+      contract.loading = false;
+      contractRender(data);
+
+      if (data.parse && !data.parse.ok)
+      {
+        contractMessage("The document on the device does not parse: " + data.parse.problem +
+                        " (line " + data.parse.line + "). The pricing keeps running on the " +
+                        "last valid document.");
+      }
+      else
+      {
+        contractMessage("");
+      }
+    })
+    .catch((error) =>
+    {
+      contract.loading = false;
+      contractMessage("The contract could not be loaded: " + error.message);
+    });
+}
+
+//-- The Validate button: parses the document box on the device without
+//-- saving anything and reports the verdict.
+function contractValidate()
+{
+  if (contract.busy)
+  {
+    return;
+  }
+
+  contract.busy = true;
+  contractMessage("Validating...");
+
+  fetch("/api/v3/contract?validateOnly=1", {method: "POST", cache: "no-store",
+                                            body: el.contractIni.value})
+    .then((response) =>
+    {
+      return response.json().then((data) =>
+      {
+        if (!response.ok)
+        {
+          throw new Error(data.error || ("HTTP " + response.status));
+        }
+
+        return data;
+      });
+    })
+    .then((data) =>
+    {
+      contract.busy = false;
+
+      if (data.ok)
+      {
+        contractMessage("The document parses and validates. Press Save to apply it.");
+      }
+      else
+      {
+        contractMessage("Refused: " + (data.problem || "the document does not parse") +
+                        " (line " + (data.line || 0) + ").");
+      }
+    })
+    .catch((error) =>
+    {
+      contract.busy = false;
+      contractMessage("Validation failed: " + error.message);
+    });
+}
+
+//-- The Save button: sends the document box with the generation token; a
+//-- stale token (another page saved in between) is refused by the device.
+function contractSave()
+{
+  if (contract.busy)
+  {
+    return;
+  }
+
+  contract.busy = true;
+  contractMessage("Saving...");
+
+  fetch("/api/v3/contract?generation=" + contract.generation,
+        {method: "POST", cache: "no-store", body: el.contractIni.value})
+    .then((response) =>
+    {
+      return response.json().then((data) =>
+      {
+        if (!response.ok)
+        {
+          throw new Error(data.error || ("HTTP " + response.status));
+        }
+
+        return data;
+      });
+    })
+    .then((data) =>
+    {
+      contract.busy = false;
+      contractMessage("Saved. Reloading...");
+      loadContract();
+    })
+    .catch((error) =>
+    {
+      contract.busy = false;
+      contractMessage("Save refused: " + error.message);
+      loadContract();
+    });
+}
+
+//-- The Download button: saves the document box as energyContract.ini.
+function contractDownload()
+{
+  const blob = new Blob([el.contractIni.value], {type: "text/plain;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "energyContract.ini";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+//-- The Seed button: builds the document from the current Tariffs settings
+//-- on the device and saves it (the legacy pricing keeps running until the
+//-- save installs the contract).
+function contractSeed()
+{
+  if (contract.busy)
+  {
+    return;
+  }
+
+  if (!window.confirm("Build the contract from the current Tariffs settings and save it? " +
+                      "The legacy pricing keeps running until the save installs it."))
+  {
+    return;
+  }
+
+  contract.busy = true;
+  contractMessage("Seeding from the current rates...");
+
+  fetch("/api/v3/contract/seed?generation=" + contract.generation,
+        {method: "POST", cache: "no-store"})
+    .then((response) =>
+    {
+      return response.json().then((data) =>
+      {
+        if (!response.ok)
+        {
+          throw new Error(data.error || ("HTTP " + response.status));
+        }
+
+        return data;
+      });
+    })
+    .then(() =>
+    {
+      contract.busy = false;
+      contractMessage("Seeded. Reloading...");
+      loadContract();
+    })
+    .catch((error) =>
+    {
+      contract.busy = false;
+      contractMessage("Seed refused: " + error.message);
+    });
+}
+
+//-- The Build INI button: assembles a minimal document from the basic
+//-- setup fields. It replaces the document box only after a confirmation
+//-- when the box already holds text, so a hand-edited document is never
+//-- lost silently.
+function contractBuild()
+{
+  const existing = el.contractIni.value.trim();
+
+  if ((existing.length > 0) &&
+      !window.confirm("Building replaces the document box. Continue?"))
+  {
+    return;
+  }
+
+  const currency = (el.contractCurrency.value || "EUR").trim().toUpperCase() || "EUR";
+
+  //-- The effective-from text: the browser's date/time control yields
+  //-- "YYYY-MM-DDTHH:mm"; the contract wants "YYYY-MM-DD HH:mm".
+  let effectiveFrom = "";
+
+  if (el.contractEffectiveFrom.value)
+  {
+    effectiveFrom = el.contractEffectiveFrom.value.replace("T", " ");
+  }
+
+  if (!effectiveFrom)
+  {
+    contractMessage("Set the effective-from date and time first.");
+    return;
+  }
+
+  const importMode = el.contractImportMode.value;
+  const exportMode = el.contractExportMode.value;
+  const gasMode = el.contractGasMode.value;
+
+  const importRate1 = parseFloat(el.contractImportRate1.value);
+  const importRate2 = parseFloat(el.contractImportRate2.value);
+  const exportRate1 = parseFloat(el.contractExportRate1.value);
+  const exportRate2 = parseFloat(el.contractExportRate2.value);
+  const gasRate = parseFloat(el.contractGasRate.value);
+
+  if (!Number.isFinite(importRate1) && (importMode !== "dynamic"))
+  {
+    contractMessage("Enter the import rate 1 first.");
+    return;
+  }
+
+  if ((importMode === "fixed2") && !Number.isFinite(importRate2))
+  {
+    contractMessage("Enter the import rate 2 first.");
+    return;
+  }
+
+  if ((exportMode === "fixed1") && !Number.isFinite(exportRate1))
+  {
+    contractMessage("Enter the export rate 1 first.");
+    return;
+  }
+
+  if ((exportMode === "fixed2") && !Number.isFinite(exportRate2))
+  {
+    contractMessage("Enter the export rate 2 first.");
+    return;
+  }
+
+  if ((gasMode === "fixed1") && !Number.isFinite(gasRate))
+  {
+    contractMessage("Enter the gas rate first.");
+    return;
+  }
+
+  //-- The plan ids the revision points at; "none" leaves the channel
+  //-- without a plan (its amount stays unknown).
+  const importPlanId = (importMode === "dynamic") ? "ImportDynamic"
+                       : (importMode === "fixed2") ? "ImportDual" : "ImportFixed";
+  const exportPlanId = (exportMode === "none") ? ""
+                       : (exportMode === "dynamic") ? "ExportDynamic"
+                       : (exportMode === "fixed2") ? "ExportDual" : "ExportFixed";
+  const gasPlanId = (gasMode === "fixed1") ? "GasFixed" : "";
+
+  const lines = [];
+
+  lines.push("[Contract]");
+  lines.push("schemaVersion = 1");
+  lines.push("contractCurrency = " + currency);
+  lines.push("");
+  lines.push("[Revision.R1]");
+  lines.push("effectiveFrom = " + effectiveFrom);
+  lines.push("importPlan = " + importPlanId);
+
+  if (exportPlanId.length > 0)
+  {
+    lines.push("exportPlan = " + exportPlanId);
+  }
+
+  if (gasPlanId.length > 0)
+  {
+    lines.push("gasPlan = " + gasPlanId);
+  }
+
+  //-- The import plan and its rates.
+  lines.push("");
+
+  if (importMode === "dynamic")
+  {
+    lines.push("[Plan.ImportDynamic]");
+    lines.push("channel = import");
+    lines.push("pricingMode = dynamic");
+  }
+  else if (importMode === "fixed2")
+  {
+    lines.push("[Register.ImportT1]");
+    lines.push("registerId = 1-0:1.8.1");
+    lines.push("rateId = ImportRate1");
+    lines.push("");
+    lines.push("[Register.ImportT2]");
+    lines.push("registerId = 1-0:1.8.2");
+    lines.push("rateId = ImportRate2");
+    lines.push("");
+    lines.push("[Plan.ImportDual]");
+    lines.push("channel = import");
+    lines.push("pricingMode = register");
+    lines.push("registerIds = ImportT1,ImportT2");
+    lines.push("");
+    lines.push("[Rate.ImportRate1]");
+    lines.push("unitRate = " + importRate1);
+    lines.push("rateUnit = kwh");
+    lines.push("priceBasis = finalGross");
+    lines.push("");
+    lines.push("[Rate.ImportRate2]");
+    lines.push("unitRate = " + importRate2);
+    lines.push("rateUnit = kwh");
+    lines.push("priceBasis = finalGross");
+  }
+  else
+  {
+    lines.push("[Plan.ImportFixed]");
+    lines.push("channel = import");
+    lines.push("pricingMode = fixed");
+    lines.push("rateId = ImportRate");
+    lines.push("");
+    lines.push("[Rate.ImportRate]");
+    lines.push("unitRate = " + importRate1);
+    lines.push("rateUnit = kwh");
+    lines.push("priceBasis = finalGross");
+  }
+
+  //-- The export plan and its rates.
+  if (exportMode !== "none")
+  {
+    lines.push("");
+
+    if (exportMode === "dynamic")
+    {
+      lines.push("[Plan.ExportDynamic]");
+      lines.push("channel = export");
+      lines.push("pricingMode = dynamic");
+    }
+    else if (exportMode === "fixed2")
+    {
+      lines.push("[Register.ExportT1]");
+      lines.push("registerId = 1-0:2.8.1");
+      lines.push("rateId = ExportRate1");
+      lines.push("");
+      lines.push("[Register.ExportT2]");
+      lines.push("registerId = 1-0:2.8.2");
+      lines.push("rateId = ExportRate2");
+      lines.push("");
+      lines.push("[Plan.ExportDual]");
+      lines.push("channel = export");
+      lines.push("pricingMode = register");
+      lines.push("registerIds = ExportT1,ExportT2");
+      lines.push("");
+      lines.push("[Rate.ExportRate1]");
+      lines.push("unitRate = " + exportRate1);
+      lines.push("rateUnit = kwh");
+      lines.push("priceBasis = finalGross");
+      lines.push("");
+      lines.push("[Rate.ExportRate2]");
+      lines.push("unitRate = " + exportRate2);
+      lines.push("rateUnit = kwh");
+      lines.push("priceBasis = finalGross");
+    }
+    else
+    {
+      lines.push("[Plan.ExportFixed]");
+      lines.push("channel = export");
+      lines.push("pricingMode = fixed");
+      lines.push("rateId = ExportRate");
+      lines.push("");
+      lines.push("[Rate.ExportRate]");
+      lines.push("unitRate = " + exportRate1);
+      lines.push("rateUnit = kwh");
+      lines.push("priceBasis = finalGross");
+    }
+  }
+
+  //-- The gas plan and its rate.
+  if (gasMode === "fixed1")
+  {
+    lines.push("");
+    lines.push("[Plan.GasFixed]");
+    lines.push("channel = gas");
+    lines.push("pricingMode = fixed");
+    lines.push("rateId = GasRate");
+    lines.push("gasBillingUnit = m3");
+    lines.push("");
+    lines.push("[Rate.GasRate]");
+    lines.push("unitRate = " + gasRate);
+    lines.push("rateUnit = m3");
+    lines.push("priceBasis = finalGross");
+  }
+
+  el.contractIni.value = lines.join("\r\n") + "\r\n";
+  contractMessage("Document built. Press Validate to check it, then Save to apply it.");
 }
 
 // The bounds of the rfs sync interval, taken from the published choices
@@ -4421,10 +4921,14 @@ function monthsNetworkCostsEuro(record)
 // gas, each valued minute by minute against the tariff active at that
 // instant), so the columns print the stored figures as they are —
 // electra (ti), exported (te, a positive credit), gas (tG) and the
-// period's prorated network share (netw). The total nets the export
-// credit from the costs, exactly the rule dynamicPricing.md documents for
-// the Costs presentations: import minus export plus gas plus network. All
-// five fields are null when the record carries none of the figures.
+// period's prorated network share (netw). The Total column prints the
+// device-derived all-in figure when the graph record carries one (allin:
+// import − export + gas + the grid/fixed line — the recurring charge
+// accrual under an energy contract, the legacy network amount without
+// one); without it the total falls back to the local rule dynamicPricing.md
+// documents for the Costs presentations: import minus export plus gas
+// plus network. All fields are null when the record carries none of the
+// figures.
 function periodCostsOf(record)
 {
   const electra = monthsElectraEuro(record);
@@ -4437,12 +4941,16 @@ function periodCostsOf(record)
     return {electra: null, exported: null, gas: null, netw: null, total: null};
   }
 
+  const allin = monthsStoredEuro(record.allin);
+
   return {
     electra: electra,
     exported: exported,
     gas: gas,
     netw: netw,
-    total: (electra || 0) - (exported || 0) + (gas || 0) + (netw || 0)
+    total: ((allin !== null)
+            ? allin
+            : ((electra || 0) - (exported || 0) + (gas || 0) + (netw || 0)))
   };
 }
 
@@ -4859,7 +5367,14 @@ function updatePeriodGraphTooltip(viewId)
 
   if (graph.hoverY >= layout.panelSplitY)
   {
-    tips.gas.textContent = (record.gas || 0).toFixed(3) + " m³";
+    // The chip carries the period's effective gas price when the record
+    // has one (the graph API derives it: the gas amount ÷ m³, null at
+    // zero use).
+    const gasEff = ((typeof record.gaseff === "number") && Number.isFinite(record.gaseff))
+                   ? (" · " + record.gaseff.toFixed(4) + " €/m³")
+                   : "";
+
+    tips.gas.textContent = (record.gas || 0).toFixed(3) + " m³" + gasEff;
     place(tips.gas, layout.panelGas.y + 2, centre);
     return;
   }
@@ -6711,14 +7226,34 @@ function boot()
 
   // The settings section picker: one radio button per group shows only the
   // fields of that group; the Save button below the groups stays visible on
-  // every section.
+  // every section. The contract panel loads its document when it opens.
   document.querySelectorAll('input[name="settingsSection"]').forEach((radio) =>
   {
     radio.addEventListener("change", () =>
     {
       showSettingsGroup(radio.value);
+
+      if (radio.value === "contract")
+      {
+        contractUpdateBasicVisibility();
+        loadContract();
+      }
     });
   });
+
+  // The basic setup shows the rate fields that belong to the chosen plan
+  // modes only.
+  el.contractImportMode.addEventListener("change", contractUpdateBasicVisibility);
+  el.contractExportMode.addEventListener("change", contractUpdateBasicVisibility);
+  el.contractGasMode.addEventListener("change", contractUpdateBasicVisibility);
+
+  // The contract panel's own buttons (all type="button": the settings Save
+  // below never fires for them).
+  el.contractBuild.addEventListener("click", contractBuild);
+  el.contractValidate.addEventListener("click", contractValidate);
+  el.contractSave.addEventListener("click", contractSave);
+  el.contractDownload.addEventListener("click", contractDownload);
+  el.contractSeed.addEventListener("click", contractSeed);
 
   // Show starts the live follow of every newly accepted telegram (the
   // button becomes Pause); Pause freezes the shown telegram again.

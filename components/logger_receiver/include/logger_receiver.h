@@ -145,6 +145,63 @@ bool loggerReceiverInspectRecord(uint32_t sequence,
                                  void* userData);
 
 //-- --------------------------------------------------------------------------
+//-- Accepted reading feed (pricing)
+//-- --------------------------------------------------------------------------
+
+//-- One accepted telegram as a coherent set of integer readings for the
+//-- pricing path: the four electricity counters in whole watt hours, the
+//-- gas counter in whole millim³ (0.001 m³) and the timestamps the pricing
+//-- engine resolves prices and period boundaries by. The counters keep the
+//-- meter's cumulative convention; a counter the telegram does not publish
+//-- leaves its has* flag false and the engine keeps its previous baseline
+//-- for that channel. The measurement time is the meter's own timestamp
+//-- (OBIS 0-0:1.0.0, resolved to UTC seconds) and falls back to the device
+//-- clock at reception; hasTime is false only while neither source is
+//-- usable, and the engine then moves its baselines without pricing.
+typedef struct
+{
+  //-- Receiver sequence number: the stable identity of this reading.
+  uint32_t sequence;
+
+  //-- Measurement time in UTC seconds since the epoch (false while neither
+  //-- the meter timestamp nor the device clock is usable).
+  bool hasTime;
+  uint64_t timeUnix;
+
+  //-- Cumulative electricity counters in whole watt hours.
+  int64_t edT1Wh;
+  int64_t edT2Wh;
+  int64_t erT1Wh;
+  int64_t erT2Wh;
+  bool hasEdT1;
+  bool hasEdT2;
+  bool hasErT1;
+  bool hasErT2;
+
+  //-- Cumulative gas counter in whole millim³, with the gas reading's own
+  //-- source timestamp in UTC seconds when the telegram carries one (the
+  //-- M-Bus field timestamp); hasGasTime false means the reception time
+  //-- above is the gas reading's time.
+  bool hasGas;
+  int64_t gasMilliM3;
+  bool hasGasTime;
+  uint64_t gasTimeUnix;
+
+  //-- The frame's active tariff indicator (OBIS 0-0:96.14.0, 0 when the
+  //-- meter names none): it only labels the live rate, the pricing follows
+  //-- the measured change in each register.
+  uint8_t tariffIndicator;
+} loggerTelegramReading;
+
+//-- Registers the hook the receiver calls with every accepted telegram's
+//-- reading. The hook runs in the receive task context after the record is
+//-- retained and the receiver mutex is released: it must be fast, must
+//-- never block on the network or the storage and copies whatever it needs
+//-- out of the reading. NULL removes the hook. Set once at boot before the
+//-- receiver starts.
+void loggerReceiverSetReadingHook(void (*hook)(const loggerTelegramReading* reading));
+
+//-- --------------------------------------------------------------------------
 //-- Reception status and diagnostics
 //-- --------------------------------------------------------------------------
 

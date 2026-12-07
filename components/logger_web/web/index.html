@@ -47,6 +47,7 @@
           <label><input type="radio" name="settingsSection" value="network"> Network</label>
           <label><input type="radio" name="settingsSection" value="store"> Store</label>
           <label><input type="radio" name="settingsSection" value="tariffs"> Tariffs</label>
+          <label><input type="radio" name="settingsSection" value="contract"> Contract</label>
         </div>
 
         <!-- P1 port: the receive path — data source, the two polarities,
@@ -292,6 +293,142 @@
               <input id="inpNetworkCosts" type="number" step="0.01" min="0" max="1000" value="0"
                      inputmode="decimal" placeholder="EUR per month">
             </div>
+          </fieldset>
+        </div>
+
+        <!-- Energy contract: the billing document the pricing engine runs
+             on. The panel shows the installed state and the revision
+             summary, a basic setup that builds a fixed single, fixed dual
+             or dynamic document without advanced fields, and the raw INI
+             document with validation preview, save, download and the seed
+             action. The document is the source of truth: the basic setup
+             only fills the textarea, everything else is edited there. -->
+        <div class="settingsGroup" data-group="contract" hidden>
+          <fieldset class="iosGroup">
+            <legend>Energy contract</legend>
+            <div class="iosRow">
+              <label>Installed</label>
+              <span id="contractInstalled" class="contractValue">—</span>
+            </div>
+            <div class="iosRow">
+              <label>Active revision</label>
+              <span id="contractActiveRevision" class="contractValue">—</span>
+            </div>
+            <div class="iosRow">
+              <label>Revisions</label>
+              <span id="contractRevisionList" class="contractValue">—</span>
+            </div>
+          </fieldset>
+
+          <fieldset class="iosGroup">
+            <legend>Basic setup</legend>
+            <div class="iosRow">
+              <label for="contractCurrency"
+                     title="Selects the currency the contract amounts are written in.">
+                Contract currency</label>
+              <input id="contractCurrency" type="text" maxlength="3" value="EUR"
+                     aria-label="Contract currency (ISO code)">
+            </div>
+            <div class="iosRow">
+              <label for="contractEffectiveFrom"
+                     title="Starts this revision at the selected local date and time in the billing timezone. Later consumption uses the new tariff.">
+                Effective from</label>
+              <input id="contractEffectiveFrom" type="datetime-local"
+                     aria-label="Effective from (local date and time)">
+            </div>
+            <div class="iosRow">
+              <label for="contractImportMode"
+                     title="Selects the rate rules used to calculate charges for imported electricity.">
+                Electricity import plan</label>
+              <select id="contractImportMode" aria-label="Electricity import plan">
+                <option value="fixed1">Fixed single rate</option>
+                <option value="fixed2">Fixed dual rate (T1 + T2)</option>
+                <option value="dynamic">Dynamic tariff feed</option>
+              </select>
+            </div>
+            <div class="iosRow" id="contractImportRate1Row">
+              <label for="contractImportRate1"
+                     title="The price per kilowatt-hour for imported electricity, all-in (VAT and levies included).">
+                Import rate 1 (EUR/kWh)</label>
+              <input id="contractImportRate1" type="number" step="0.00001" min="-5" max="5"
+                     inputmode="decimal" placeholder="EUR per kWh used">
+            </div>
+            <div class="iosRow" id="contractImportRate2Row" hidden>
+              <label for="contractImportRate2"
+                     title="The price per kilowatt-hour for the second import register (tariff 2).">
+                Import rate 2 (EUR/kWh)</label>
+              <input id="contractImportRate2" type="number" step="0.00001" min="-5" max="5"
+                     inputmode="decimal" placeholder="EUR per kWh used">
+            </div>
+            <div class="iosRow">
+              <label for="contractExportMode"
+                     title="Selects the rates used to calculate credit or charges for exported electricity.">
+                Electricity export plan</label>
+              <select id="contractExportMode" aria-label="Electricity export plan">
+                <option value="none">No export</option>
+                <option value="fixed1">Fixed single rate</option>
+                <option value="fixed2">Fixed dual rate (T1 + T2)</option>
+                <option value="dynamic">Dynamic tariff feed</option>
+              </select>
+            </div>
+            <div class="iosRow" id="contractExportRate1Row" hidden>
+              <label for="contractExportRate1"
+                     title="The credit per kilowatt-hour for exported electricity, all-in.">
+                Export rate 1 (EUR/kWh)</label>
+              <input id="contractExportRate1" type="number" step="0.00001" min="-5" max="5"
+                     inputmode="decimal" placeholder="EUR per kWh returned">
+            </div>
+            <div class="iosRow" id="contractExportRate2Row" hidden>
+              <label for="contractExportRate2"
+                     title="The credit per kilowatt-hour for the second export register (tariff 2).">
+                Export rate 2 (EUR/kWh)</label>
+              <input id="contractExportRate2" type="number" step="0.00001" min="-5" max="5"
+                     inputmode="decimal" placeholder="EUR per kWh returned">
+            </div>
+            <div class="iosRow">
+              <label for="contractGasMode"
+                     title="Selects the rates used to calculate costs for billable gas quantities.">
+                Gas plan</label>
+              <select id="contractGasMode" aria-label="Gas plan">
+                <option value="none">No gas</option>
+                <option value="fixed1">Fixed single rate (per m³)</option>
+              </select>
+            </div>
+            <div class="iosRow" id="contractGasRateRow" hidden>
+              <label for="contractGasRate"
+                     title="The price per cubic metre of gas, all-in.">
+                Gas rate (EUR/m³)</label>
+              <input id="contractGasRate" type="number" step="0.00001" min="-5" max="5"
+                     inputmode="decimal" placeholder="EUR per m3">
+            </div>
+            <div class="iosRow">
+              <label></label>
+              <button id="contractBuild" type="button"
+                      title="Writes a minimal contract document for the chosen plans into the document box below.">
+                Build INI</button>
+            </div>
+          </fieldset>
+
+          <fieldset class="iosGroup">
+            <legend>Document</legend>
+            <textarea id="contractIni" class="contractTextarea" spellcheck="false" rows="16"
+                      aria-label="Contract INI document"
+                      placeholder="[Contract]&#10;schemaVersion = 1&#10;contractCurrency = EUR"></textarea>
+            <div class="contractButtonRow">
+              <button id="contractValidate" type="button"
+                      title="Parses the document above and reports the first problem without saving anything.">
+                Validate</button>
+              <button id="contractSave" type="button"
+                      title="Saves the document above to the device; the pricing engine uses it from the next reading on.">
+                Save</button>
+              <button id="contractDownload" type="button"
+                      title="Downloads the document above as energyContract.ini.">
+                Download .ini</button>
+              <button id="contractSeed" type="button"
+                      title="Builds the contract from the current Tariffs settings and saves it; the legacy pricing keeps running until then.">
+                Seed from current rates</button>
+            </div>
+            <div id="contractMessage" class="message"></div>
           </fieldset>
         </div>
 

@@ -179,32 +179,6 @@ esp_err_t loggerTariffsAggregate(time_t from, time_t to, loggerTariffResolution_
                                  loggerTariffBucketVisitor visitor, void* userData);
 
 //-- --------------------------------------------------------------------------
-//-- Meter store tariff calculator
-//-- --------------------------------------------------------------------------
-
-//-- Tariff calculator for the meter store (register it with
-//-- loggerStoreSetTariffCalculator). For one ring snapshot it values the
-//-- energy that grew inside that ring's period per direction: the used
-//-- energy against the import price (the tariff amount is a cost), the
-//-- delivered-back energy against the export price (the tariff amount is a
-//-- credit) and the gas against the gas price. While the dynamic tariffs
-//-- switch is on, the prices the table holds for that instant rule;
-//-- otherwise, or where the table covers nothing, the manual prices do (a
-//-- dynamic tariff is one price that always applies, there is no
-//-- normal/off-peak distinction). The meter's tariff indicator (OBIS
-//-- 0-0:96.14.0, passed in by the store with the snapshot's counters) picks
-//-- which of the two manual prices of a direction applies; a meter that
-//-- names no active tariff (0) prices like tariff 1. The amounts accumulate
-//-- inside the current period: a new period starts from nothing, and a
-//-- reboot inside an open period continues the amounts the ring already
-//-- holds for the period (the store hands that row in as periodRecord on
-//-- the period's first snapshot since boot; NULL means the ring holds
-//-- nothing and the amounts start from zero).
-void loggerTariffsMeterAmountCalculator(loggerMeterRing_t ring, uint64_t ringKey,
-                                        uint8_t tariffIndicator, loggerMeterRecord* record,
-                                        const loggerMeterRecord* periodRecord);
-
-//-- --------------------------------------------------------------------------
 //-- MQTT topic and timestamp helpers
 //-- --------------------------------------------------------------------------
 

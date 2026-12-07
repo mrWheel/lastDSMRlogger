@@ -600,6 +600,79 @@ fieldset.iosGroup legend
   -moz-appearance: textfield;
 }
 
+/* The contract panel: the plan dropdowns sit in the same iOS rows as the
+   text fields (the global select style owns the look, the row owns the
+   space), the status spans read as plain values, the document box is a
+   full-width monospace textarea and the action buttons share one pill. */
+.iosRow > select
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
+
+.contractValue
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.92rem;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+.contractTextarea
+{
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 260px;
+  margin: 4px 0 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--fg);
+  background-color: var(--controlFill);
+  border: 1px solid var(--separator);
+  border-radius: 9px;
+  padding: 10px 12px;
+  resize: vertical;
+  caret-color: var(--accent);
+}
+
+.contractTextarea:focus-visible
+{
+  outline: none;
+  border-color: var(--hairline);
+}
+
+.contractButtonRow
+{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.contractButtonRow > button,
+.iosRow > button
+{
+  font-family: inherit;
+  font-size: 0.9rem;
+  color: var(--fg);
+  background-color: var(--controlFill);
+  border: 1px solid var(--separator);
+  border-radius: 9px;
+  padding: 8px 14px;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.contractButtonRow > button:hover,
+.iosRow > button:hover
+{
+  border-color: var(--hairline);
+}
+
 #saveSettings
 {
   grid-column: 2;

@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v0.7.8";
+static const char* PROG_VERSION = "v0.7.9";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -54,6 +54,7 @@ static const char* PROG_VERSION = "v0.7.8";
 #include "logger_board.h"
 #include "logger_control.h"
 #include "logger_mqtt.h"
+#include "logger_pricing.h"
 #include "logger_receiver.h"
 #include "logger_settings.h"
 #include "logger_store.h"
@@ -1372,9 +1373,27 @@ void app_main(void)
   }
   else
   {
-    //-- The meter store values its ring records through the tariff
-    //-- calculator: dynamic tariff prices with the manual fallback.
-    loggerStoreSetTariffCalculator(loggerTariffsMeterAmountCalculator);
+    //-- The single pricing path for the meter rings: the receiver feeds
+    //-- every accepted telegram into the engine and the store takes the
+    //-- amounts from its open and closed buckets (dynamic tariff prices
+    //-- with the manual fallback inside the engine).
+    esp_err_t pricingStarted = loggerTariffsPricingInit();
+
+    if (pricingStarted != ESP_OK)
+    {
+      LOGGER_LOGE(tag, "pricing could not start: %s", esp_err_to_name(pricingStarted));
+    }
+    else
+    {
+      static const loggerStorePricingHooks pricingHooks = {
+          .seedPeriod = loggerTariffsPricingSeedBucket,
+          .takeClosedPeriod = loggerTariffsPricingTakeClosedBucket,
+          .getOpenPeriod = loggerTariffsPricingGetOpenBucket,
+      };
+
+      loggerReceiverSetReadingHook(loggerTariffsPricingFeedReading);
+      loggerStoreSetPricingHooks(&pricingHooks);
+    }
   }
 
   BaseType_t created =

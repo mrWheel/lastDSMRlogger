@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_store.c - hour, day and month smart meter ring file store
-//-- Date: 2026-11-25 · Build: 22
+//-- Date: 2026-11-25 · Build: 23
 //--
 //-- The store task owns all ring_file_store work: it mounts the LittleFS
 //-- storage partition, removes the ring file of the retired minute store,
@@ -12,13 +12,15 @@
 //-- recently accepted telegram (a reading no telegram published stays 0.0)
 //-- and upserts the snapshot into the current hour, day and month record.
 //-- Each record also stores the Settings network and transport month
-//-- amount prorated to the ring's period (the months ring the full
-//-- amount, the days ring a thirtieth, the hours ring a thirtieth of a
-//-- day). The three tariff amounts of each ring record are filled by the
-//-- registered tariff calculator (the tariff component's calculator values
-//-- the energy consumed inside the ring's period with the dynamic tariff
-//-- table and the manual prices); without a calculator the task adds the
-//-- fictional random-cent demo amounts. An upsert of the same period
+//-- amount prorated by real time to the ring's period (mktime resolves
+//-- leap years and the 23/25 hour daylight-saving days; the months ring
+//-- stores the full amount). The three tariff amounts of each ring record
+//-- come from the pricing engine's open bucket for the ring's period (the
+//-- tariffs component prices every accepted telegram once and fans the
+//-- priced slices out to the hour, day and month buckets); a record with
+//-- no bucket behind it stores zeros. When the period advances the closed
+//-- bucket finalizes the previous row through ringFileUpdateByKey. An
+//-- upsert of the same period
 //-- updates the active record instead of failing, which keeps reboots and
 //-- clock nudges harmless. The task synchronizes all three files at least
 //-- once per configured rfs synchronisation interval so the staged records
@@ -67,9 +69,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_littlefs.h"
-#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -80,6 +82,24 @@
 #include "ring_file_store.h"
 
 static const char* tag = "meterStore";
+
+//-- The editor snapshots and saves carve a handful of record-sized arrays
+//-- at once. They are only touched by task code, so they live in PSRAM
+//-- whenever it can carry them and fall back to the internal heap when it
+//-- cannot (the pattern the receiver and the web component already use):
+//-- the internal heap keeps carrying the network stacks and the UART
+//-- restart after a forwarding burst.
+static void* storeAllocateZeroed(size_t count, size_t itemSize)
+{
+  void* buffer = heap_caps_calloc(count, itemSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
+  if (buffer == NULL)
+  {
+    buffer = calloc(count, itemSize);
+  }
+
+  return buffer;
+}
 
 //-- Ring files on the LittleFS volume of the storage partition. The block
 //-- size is the one the storage partition image is built with (see the
@@ -124,10 +144,9 @@ static const char* tag = "meterStore";
 //-- the clock still sits at the 1970 epoch and cannot name a period.
 #define STORE_CLOCK_SYNCED_EPOCH 1700000000
 
-//-- The fictional tariff amounts are a random few cents: 0.01 .. 0.09 EUR.
-//-- Only used while no tariff calculator is registered.
-#define STORE_TARIFF_CENT_MIN 1u
-#define STORE_TARIFF_CENT_SPAN 9u
+//-- The tariff amounts of a record with no pricing engine behind them stay
+//-- zero: the engine (the tariffs component) is registered at boot, and a
+//-- store that never met one stores honest zeros instead of demo figures.
 
 //-- One snapshot coalesces into a single staged record per ring, so one
 //-- synchronisation commits at most one slot image per ring plus the
@@ -139,16 +158,18 @@ static const char* tag = "meterStore";
 #define STORE_SYNC_METADATA_BLOCKS_PER_RING 2u
 #define STORE_FLASH_WRITE_CYCLES 100000u
 
-//-- Calculator filling the tariff amounts of every snapshot record; set
-//-- once at boot (see loggerStoreSetTariffCalculator).
-static loggerStoreTariffCalculator tariffCalculator = NULL;
+//-- Pricing hooks filling the tariff amounts of every snapshot record; set
+//-- once at boot (see loggerStoreSetPricingHooks). The engine itself lives
+//-- in the tariffs component (it owns the tariff table and the manual
+//-- fallback prices); the store reaches it through these pointers.
+static loggerStorePricingHooks pricingHooks;
 
-//-- Period key the store task last handed to the calculator per ring (0 is
-//-- no key): on the first snapshot of a key the store looks the key up in
-//-- the ring and hands the row it finds (if any) to the calculator as the
-//-- period's seed, so a reboot inside an open period continues the amounts
-//-- the ring holds instead of restarting them from zero.
-static uint64_t calculatorPeriodKey[LOGGER_RING_COUNT];
+//-- Period key the store task last seeded per ring (0 is no key): on the
+//-- first snapshot of a key the store looks the key up in the ring and
+//-- hands the row it finds (if any) to the engine as the period's seed, so
+//-- a reboot inside an open period continues the amounts the ring holds
+//-- instead of restarting them from zero.
+static uint64_t pricingPeriodKey[LOGGER_RING_COUNT];
 
 //-- Manual synchronisation request (the console's sync command): the flag
 //-- forces the next snapshot to commit all rings regardless of the interval,
@@ -179,9 +200,15 @@ static SemaphoreHandle_t storeWriterMutex;
 //-- task runs the whole transaction between two snapshots).
 static QueueHandle_t editorQueue;
 
-void loggerStoreSetTariffCalculator(loggerStoreTariffCalculator calculator)
+void loggerStoreSetPricingHooks(const loggerStorePricingHooks* hooks)
 {
-  tariffCalculator = calculator;
+  if (hooks == NULL)
+  {
+    memset(&pricingHooks, 0, sizeof pricingHooks);
+    return;
+  }
+
+  pricingHooks = *hooks;
 }
 
 //-- --------------------------------------------------------------------------
@@ -466,12 +493,108 @@ static bool meterRingKey(const MeterRing* ring, uint64_t timeStamp, uint64_t* ou
 //-- Network and transport costs
 //-- --------------------------------------------------------------------------
 
-//-- The Settings network and transport amount stored with one record of one
-//-- ring: the configured month amount prorated to the ring's period (the
-//-- days ring stores a thirtieth of the month, the hours ring a thirtieth
-//-- of a day, the months ring the full month amount).
-static float networkCostsForRing(loggerMeterRing_t ring, float monthlyEuro)
+//-- The local-time second boundaries of the period one ring's timestamp
+//-- names, and of the month that period lies in: mktime resolves leap
+//-- years and the 23/25 hour daylight-saving days, so the network amount
+//-- prorates by real time instead of a fixed thirtieth. False when the
+//-- digits or the calendar refuse the conversion.
+static bool ringPeriodSeconds(loggerMeterRing_t ring, uint64_t timeStamp, uint64_t* outPeriodSec,
+                              uint64_t* outMonthSec)
 {
+  uint64_t century = timeStamp / 10000000000000ULL;
+  uint64_t year2 = (timeStamp / 100000000000ULL) % 100ULL;
+  uint64_t month = (timeStamp / 1000000000ULL) % 100ULL;
+  uint64_t day = (timeStamp / 10000000ULL) % 100ULL;
+  uint64_t hour = (timeStamp / 100000ULL) % 100ULL;
+
+  if ((century != 20ULL) || (month < 1ULL) || (month > 12ULL) || (day < 1ULL) || (day > 31ULL) ||
+      (hour > 23ULL))
+  {
+    return false;
+  }
+
+  struct tm start;
+  memset(&start, 0, sizeof start);
+  start.tm_year = (int)(100ULL + year2);
+  start.tm_mon = (int)(month - 1ULL);
+  start.tm_mday = (int)day;
+  start.tm_hour = (int)hour;
+  start.tm_isdst = -1;
+
+  time_t startT = mktime(&start);
+
+  if (startT == (time_t)-1)
+  {
+    return false;
+  }
+
+  struct tm periodEnd = start;
+
+  switch (ring)
+  {
+  case LOGGER_RING_HOURS:
+    periodEnd.tm_hour += 1; //-- mktime normalises the overflow into the next day
+    break;
+  case LOGGER_RING_DAYS:
+    periodEnd.tm_mday += 1;
+    break;
+  default:
+    periodEnd.tm_mon += 1;
+    break;
+  }
+
+  time_t periodEndT = mktime(&periodEnd);
+
+  if (periodEndT == (time_t)-1)
+  {
+    return false;
+  }
+
+  struct tm monthStart;
+  memset(&monthStart, 0, sizeof monthStart);
+  monthStart.tm_year = start.tm_year;
+  monthStart.tm_mon = start.tm_mon;
+  monthStart.tm_mday = 1;
+  monthStart.tm_isdst = -1;
+
+  time_t monthStartT = mktime(&monthStart);
+
+  if (monthStartT == (time_t)-1)
+  {
+    return false;
+  }
+
+  struct tm monthEnd = monthStart;
+  monthEnd.tm_mon += 1;
+
+  time_t monthEndT = mktime(&monthEnd);
+
+  if (monthEndT == (time_t)-1)
+  {
+    return false;
+  }
+
+  *outPeriodSec = (uint64_t)(periodEndT - startT);
+  *outMonthSec = (uint64_t)(monthEndT - monthStartT);
+  return true;
+}
+
+//-- The Settings network and transport amount stored with one record of one
+//-- ring: the configured month amount prorated by real time to the ring's
+//-- period (mktime resolves leap years and the 23/25 hour daylight-saving
+//-- days; the months ring stores the full month amount). A period or month
+//-- the calendar refuses falls back to the fixed thirtieth figures the old
+//-- proration used.
+static float networkCostsForRing(loggerMeterRing_t ring, float monthlyEuro, uint64_t timeStamp)
+{
+  uint64_t periodSec = 0u;
+  uint64_t monthSec = 0u;
+
+  if (ringPeriodSeconds(ring, timeStamp, &periodSec, &monthSec) && (monthSec > 0u))
+  {
+    return monthlyEuro * ((float)periodSec / (float)monthSec);
+  }
+
   switch (ring)
   {
   case LOGGER_RING_DAYS:
@@ -873,8 +996,10 @@ esp_err_t loggerStoreListRecords(loggerMeterRing_t ring, loggerStoreRecordVisito
 //-- complete old ring or the complete new one. The newest record — the open
 //-- period the logger rewrites with every snapshot — is locked: the editor
 //-- shows it and refuses to edit it, so a Save never fights the snapshot
-//-- and saved corrections to closed periods stay (the tariff calculator
-//-- only ever values the live period, never a closed record).
+//-- and saved corrections to closed periods stay (the pricing engine only
+//-- ever values the live period; a closed bucket finalizes just the row
+//-- the engine itself closed, and the row's checksum then flags a stale
+//-- editor Save).
 //-- ==========================================================================
 
 //-- Volume companions of one ring file during a Save.
@@ -1351,9 +1476,9 @@ esp_err_t loggerStoreEditorSnapshot(loggerMeterRing_t ring, loggerStoreEditorMet
     return ESP_ERR_INVALID_STATE;
   }
 
-  MeterRingEntry* entries = calloc(EDITOR_MAX_ENTRIES, sizeof *entries);
-  bool* stagedFlags = calloc(EDITOR_MAX_ENTRIES, sizeof *stagedFlags);
-  uint64_t* expectedKeys = calloc(EDITOR_MAX_ENTRIES, sizeof *expectedKeys);
+  MeterRingEntry* entries = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof *entries);
+  bool* stagedFlags = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof *stagedFlags);
+  uint64_t* expectedKeys = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof *expectedKeys);
   esp_err_t outcome = ESP_ERR_NO_MEM;
 
   if ((entries != NULL) && (stagedFlags != NULL) && (expectedKeys != NULL))
@@ -1605,12 +1730,12 @@ static void runEditorJob(EditorJob* job)
     return;
   }
 
-  MeterRingEntry* entries = calloc(EDITOR_MAX_ENTRIES, sizeof *entries);
-  EditorRowEdits* rowEdits = calloc(EDITOR_MAX_ENTRIES, sizeof *rowEdits);
-  loggerMeterRecord* draft = calloc(EDITOR_MAX_ENTRIES, sizeof draft[0]);
-  uint64_t* expectedKeys = calloc(EDITOR_MAX_ENTRIES, sizeof *expectedKeys);
-  uint64_t* finalKeys = calloc(EDITOR_MAX_ENTRIES, sizeof *finalKeys);
-  uint64_t* finalKeysTs = calloc(EDITOR_MAX_ENTRIES, sizeof finalKeysTs[0]);
+  MeterRingEntry* entries = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof *entries);
+  EditorRowEdits* rowEdits = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof *rowEdits);
+  loggerMeterRecord* draft = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof draft[0]);
+  uint64_t* expectedKeys = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof *expectedKeys);
+  uint64_t* finalKeys = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof *finalKeys);
+  uint64_t* finalKeysTs = storeAllocateZeroed(EDITOR_MAX_ENTRIES, sizeof finalKeysTs[0]);
 
   if ((entries == NULL) || (rowEdits == NULL) || (draft == NULL) || (expectedKeys == NULL) ||
       (finalKeys == NULL) || (finalKeysTs == NULL))
@@ -2668,13 +2793,19 @@ typedef struct
 
 //-- Values the blank period amounts of a freshly parsed line from its
 //-- neighbour in the file: when the two name directly consecutive periods,
-//-- the newer row's usage per direction is the counter difference of the
-//-- pair and a blank amount costs that usage times the manual tariff 1
-//-- price (an imported line names no tariff indicator, so it prices like
-//-- tariff 1; minutes of the past are not repriced against the dynamic
-//-- table here — every minute the logger saw live was already valued by
-//-- the calculator the instant it arrived). A blank the pair cannot
-//-- explain keeps no figure at all: the history simply does not carry one.
+//-- the pair's per-register counter differences are the period's usage. In
+//-- the fixed mode each blank amounts to every register delta times its
+//-- own configured rate (an imported line names no tariff indicator, so
+//-- each register prices with its own rate — a dual-register meter's T2
+//-- energy never rides the T1 rate). In the dynamic mode the blanks stay
+//-- unknown: rebuilding an interval price needs the interval readings and
+//-- the historical tariff table, and a period counter pair cannot tell how
+//-- the energy spread over the priced intervals — the current manual rates
+//-- never stand in for them (minutes of the past are not repriced here:
+//-- every minute the logger saw live was already valued by the pricing
+//-- engine the instant it arrived, and its amounts travel with the CSV).
+//-- A blank that stays unknown keeps no figure: the history simply does
+//-- not carry one.
 static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending,
                                bool* currentMissingImport, bool* currentMissingExport,
                                bool* currentMissingGas, loggerMeterRecord* current,
@@ -2700,22 +2831,40 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
   const loggerMeterRecord* newer = pendingIsNewer ? &pending->record : current;
   const loggerMeterRecord* older = pendingIsNewer ? current : &pending->record;
 
-  float usedKwh = (newer->energyDeliveredTariff1Kwh + newer->energyDeliveredTariff2Kwh) -
-                  (older->energyDeliveredTariff1Kwh + older->energyDeliveredTariff2Kwh);
-  float returnedKwh = (newer->energyReturnedTariff1Kwh + newer->energyReturnedTariff2Kwh) -
-                      (older->energyReturnedTariff1Kwh + older->energyReturnedTariff2Kwh);
-  float gasM3 = newer->gasDeliveredM3 - older->gasDeliveredM3;
-
-  //-- Counters never fall: a negative difference is not use (the graph
-  //-- walk drops such pairs too), so it values as nothing.
-  if (usedKwh < 0.0f)
+  //-- The dynamic mode leaves the blanks unknown (see above): the pair
+  //-- cannot rebuild an interval price without interval readings.
+  if (settings->dynamicTariffsEnabled)
   {
-    usedKwh = 0.0f;
+    return;
   }
 
-  if (returnedKwh < 0.0f)
+  //-- The per-register counter differences of the pair, each clamped at
+  //-- zero: counters never fall, so a negative difference is not use (a
+  //-- replaced meter resets one register while the other keeps running).
+  float usedT1 = newer->energyDeliveredTariff1Kwh - older->energyDeliveredTariff1Kwh;
+  float usedT2 = newer->energyDeliveredTariff2Kwh - older->energyDeliveredTariff2Kwh;
+  float returnedT1 = newer->energyReturnedTariff1Kwh - older->energyReturnedTariff1Kwh;
+  float returnedT2 = newer->energyReturnedTariff2Kwh - older->energyReturnedTariff2Kwh;
+  float gasM3 = newer->gasDeliveredM3 - older->gasDeliveredM3;
+
+  if (usedT1 < 0.0f)
   {
-    returnedKwh = 0.0f;
+    usedT1 = 0.0f;
+  }
+
+  if (usedT2 < 0.0f)
+  {
+    usedT2 = 0.0f;
+  }
+
+  if (returnedT1 < 0.0f)
+  {
+    returnedT1 = 0.0f;
+  }
+
+  if (returnedT2 < 0.0f)
+  {
+    returnedT2 = 0.0f;
   }
 
   if (gasM3 < 0.0f)
@@ -2723,23 +2872,30 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
     gasM3 = 0.0f;
   }
 
+  //-- The fixed-mode amounts: every register delta times its own rate.
+  float importEuro =
+      (usedT1 * settings->tariff1ImportPricePerKwh) + (usedT2 * settings->tariff2ImportPricePerKwh);
+  float exportEuro = (returnedT1 * settings->tariff1ExportPricePerKwh) +
+                     (returnedT2 * settings->tariff2ExportPricePerKwh);
+  float gasEuro = gasM3 * settings->tariffGasPricePerM3;
+
   if (pendingIsNewer)
   {
     if (pending->missingImport)
     {
-      pending->record.tariffAmountImportEuro = usedKwh * settings->tariff1ImportPricePerKwh;
+      pending->record.tariffAmountImportEuro = importEuro;
       pending->missingImport = false;
     }
 
     if (pending->missingExport)
     {
-      pending->record.tariffAmountExportEuro = returnedKwh * settings->tariff1ExportPricePerKwh;
+      pending->record.tariffAmountExportEuro = exportEuro;
       pending->missingExport = false;
     }
 
     if (pending->missingGas)
     {
-      pending->record.tariffAmountGasEuro = gasM3 * settings->tariffGasPricePerM3;
+      pending->record.tariffAmountGasEuro = gasEuro;
       pending->missingGas = false;
     }
   }
@@ -2747,19 +2903,19 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
   {
     if (*currentMissingImport)
     {
-      current->tariffAmountImportEuro = usedKwh * settings->tariff1ImportPricePerKwh;
+      current->tariffAmountImportEuro = importEuro;
       *currentMissingImport = false;
     }
 
     if (*currentMissingExport)
     {
-      current->tariffAmountExportEuro = returnedKwh * settings->tariff1ExportPricePerKwh;
+      current->tariffAmountExportEuro = exportEuro;
       *currentMissingExport = false;
     }
 
     if (*currentMissingGas)
     {
-      current->tariffAmountGasEuro = gasM3 * settings->tariffGasPricePerM3;
+      current->tariffAmountGasEuro = gasEuro;
       *currentMissingGas = false;
     }
   }
@@ -3102,7 +3258,8 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     //-- keep waiting for the pair valuation below.
     if (!hasNetworkAmount)
     {
-      record.networkCostsEuro = networkCostsForRing(ring, settings.networkCostsPerMonthEuro);
+      record.networkCostsEuro =
+          networkCostsForRing(ring, settings.networkCostsPerMonthEuro, timeStamp);
     }
 
     //-- Read one line ahead: pair the waiting line with this one (either
@@ -3762,6 +3919,48 @@ esp_err_t loggerStoreRingToCsvText(loggerMeterRing_t ring, char** outText, uint3
 //-- current record of all three rings. In buffered mode the records stay in
 //-- the one-record staging buffers until a new period opens or the hourly
 //-- synchronization commits them. Reports the wall-clock timestamp it used.
+//-- Finalizes the stored row of a closed period with the closed bucket's
+//-- final amounts: the full stored entry (keys and payload) is read, the
+//-- three tariff amounts replaced and written back through
+//-- ringFileUpdateByKey, which preserves the bucket's position. The row's
+//-- counters and timestamp stay as they are — the closed bucket only
+//-- corrects the amounts. Nothing happens when the ring holds no row for
+//-- the period any more (retention moved on, or the ring was rebuilt).
+static void finalizeStoredRow(const MeterRing* ring, uint64_t key,
+                              const loggerStorePeriodBucket* closed)
+{
+  ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
+
+  if (ringFileGranularityFromSchemaId(ring->schemaId, &granularity) != ESP_OK)
+  {
+    return;
+  }
+
+  //-- The component derives the usedKey from the full 14-digit timestamp;
+  //-- the closed bucket carries the century-stripped period key, so the
+  //-- century digits go back on (the store's timestamps fix the century to
+  //-- 20, the same figure currentTimeStamp builds with).
+  uint64_t usedKey = (20ULL * ring->centuryModulus) + key;
+  MeterRingEntry entry;
+
+  if (ringFileReadByKey(ring->handle, usedKey, &entry) != ESP_OK)
+  {
+    return;
+  }
+
+  entry.meter.tariffAmountImportEuro = (float)closed->amounts.importEuro;
+  entry.meter.tariffAmountExportEuro = (float)closed->amounts.exportEuro;
+  entry.meter.tariffAmountGasEuro = (float)closed->amounts.gasEuro;
+
+  esp_err_t result = ringFileUpdateByKey(ring->handle, usedKey, entry.keys.timeStamp, &entry.meter);
+
+  if (result != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "%s row %" PRIu64 " could not be finalized: %s", ring->name, key,
+                esp_err_to_name(result));
+  }
+}
+
 static bool storeSnapshot(uint64_t* outTimeStamp)
 {
   uint64_t timeStamp = 0u;
@@ -3804,55 +4003,78 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
     //-- The tariff amounts belong to the ring's own period: every ring gets
-    //-- its own copy of the snapshot for the calculator (or the demo
-    //-- amounts while no calculator is registered).
+    //-- its own copy of the snapshot, its amounts from the pricing engine's
+    //-- open bucket for this ring's period.
     loggerMeterRecord ringRecord = record;
     uint64_t ringKey = 0u;
     (void)meterRingKey(&rings[ring], timeStamp, &ringKey);
 
-    //-- The row the ring already holds for this period, handed to the
-    //-- calculator on the period's first snapshot since boot only (a reboot
-    //-- inside an open period then continues the stored amounts instead of
-    //-- restarting them from zero).
-    const loggerMeterRecord* periodRecord = NULL;
-    MeterRingEntry periodRow;
-
-    if ((tariffCalculator != NULL) && (calculatorPeriodKey[ring] != ringKey))
+    //-- The period's first snapshot since boot: hand the row the ring
+    //-- already holds for this period (if any) to the pricing engine as the
+    //-- bucket's seed, so a reboot inside an open period continues the
+    //-- amounts the ring stores instead of restarting them from zero. The
+    //-- lookup key is the usedKey the component derives from the timestamp
+    //-- (the century digits kept); the engine's own key is that key with
+    //-- the century stripped, so it cannot be used for the lookup here.
+    if ((pricingHooks.seedPeriod != NULL) && (pricingPeriodKey[ring] != ringKey))
     {
-      //-- The lookup key is the usedKey the component derives from the
-      //-- timestamp (the century digits kept); the calculator's own ringKey
-      //-- is that key with the century stripped, so it cannot be used here.
       ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
       uint64_t usedKey = 0u;
+      MeterRingEntry periodRow;
 
-      calculatorPeriodKey[ring] = ringKey;
+      pricingPeriodKey[ring] = ringKey;
 
       if ((ringFileGranularityFromSchemaId(rings[ring].schemaId, &granularity) == ESP_OK) &&
           (ringFileTimeStampToUsedKey(timeStamp, granularity, &usedKey) == ESP_OK) &&
           (ringFileReadByKey(rings[ring].handle, usedKey, &periodRow) == ESP_OK))
       {
-        periodRecord = &periodRow.meter;
+        loggerStorePeriodAmounts stored;
+        stored.importEuro = periodRow.meter.tariffAmountImportEuro;
+        stored.exportEuro = periodRow.meter.tariffAmountExportEuro;
+        stored.gasEuro = periodRow.meter.tariffAmountGasEuro;
+        pricingHooks.seedPeriod(ring, ringKey, &stored);
+      }
+      else
+      {
+        pricingHooks.seedPeriod(ring, ringKey, NULL);
       }
     }
 
-    //-- The network amount belongs to the ring's own period: every ring
-    //-- stores the month amount prorated to its granularity.
-    ringRecord.networkCostsEuro =
-        networkCostsForRing(ring, snapshotSettings.networkCostsPerMonthEuro);
+    //-- The period that just ended: when the engine holds its closed bucket
+    //-- (the open one it replaced when the period advanced), finalize the
+    //-- ring's previous row with the bucket's final amounts.
+    if (pricingHooks.takeClosedPeriod != NULL)
+    {
+      loggerStorePeriodBucket closed;
 
-    if (tariffCalculator != NULL)
-    {
-      tariffCalculator(ring, ringKey, tariffIndicator, &ringRecord, periodRecord);
+      if (pricingHooks.takeClosedPeriod(ring, &closed))
+      {
+        finalizeStoredRow(&rings[ring], closed.key, &closed);
+      }
     }
-    else
+
+    //-- The network amount belongs to the ring's own period: the month
+    //-- amount prorated by real time to the period's actual length.
+    ringRecord.networkCostsEuro =
+        networkCostsForRing(ring, snapshotSettings.networkCostsPerMonthEuro, timeStamp);
+
+    //-- The three tariff amounts: the open bucket of this ring's period. A
+    //-- record with no bucket behind it (no engine, or the period opened
+    //-- without a single reading yet) stores honest zeros.
+    ringRecord.tariffAmountImportEuro = 0.0f;
+    ringRecord.tariffAmountExportEuro = 0.0f;
+    ringRecord.tariffAmountGasEuro = 0.0f;
+
+    if (pricingHooks.getOpenPeriod != NULL)
     {
-      //-- The fictional tariff amounts: a random few cents per amount.
-      ringRecord.tariffAmountImportEuro =
-          (float)(STORE_TARIFF_CENT_MIN + (esp_random() % STORE_TARIFF_CENT_SPAN)) / 100.0f;
-      ringRecord.tariffAmountExportEuro =
-          (float)(STORE_TARIFF_CENT_MIN + (esp_random() % STORE_TARIFF_CENT_SPAN)) / 100.0f;
-      ringRecord.tariffAmountGasEuro =
-          (float)(STORE_TARIFF_CENT_MIN + (esp_random() % STORE_TARIFF_CENT_SPAN)) / 100.0f;
+      loggerStorePeriodBucket open;
+
+      if (pricingHooks.getOpenPeriod(ring, ringKey, &open))
+      {
+        ringRecord.tariffAmountImportEuro = (float)open.amounts.importEuro;
+        ringRecord.tariffAmountExportEuro = (float)open.amounts.exportEuro;
+        ringRecord.tariffAmountGasEuro = (float)open.amounts.gasEuro;
+      }
     }
 
     esp_err_t result = ringFileUpsert(rings[ring].handle, timeStamp, &ringRecord);

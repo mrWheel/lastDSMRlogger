@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_web.c - SPA, WebSocket transport and JSON API over esp_http_server
-//-- Date: 2026-11-25 · Build: 35
+//-- Date: 2026-12-07 · Build: 37
 //--
 //-- The SPA transfers all dynamic data over one WebSocket at /ws: the device
 //-- pushes status, telegram-list and realtime-power JSON and answers
@@ -48,6 +48,8 @@
 #include "freertos/task.h"
 #include "logger_board.h"
 #include "logger_control.h"
+#include "logger_contract.h"
+#include "logger_pricing.h"
 #include "logger_receiver.h"
 #include "logger_settings.h"
 #include "logger_store.h"
@@ -109,10 +111,16 @@ extern const char styleCssEnd[] asm("_binary_style_css_end");
 //-- Result codes from the ring library up from this value (its documented
 //-- error base) are storage trouble: the editor answers those as 500.
 #define WEB_RINGEDIT_IO_BASE 0x5600
-//-- The hours graph JSON lists one hourly usage line per retained hour
-//-- (forty-nine at most: key plus three deltas), well within the same
-//-- headroom.
-#define WEB_HOURSGRAPH_JSON_BYTES 8192
+//-- The period graph JSON lists one line per retained period (forty-nine
+//-- hours, thirty-two days, twenty-five months at most): the key, the three
+//-- deltas, the money totals and — since the auxiliary billing layer — the
+//-- all-in total, the effective and all-in rates, the coverage and the
+//-- currency metadata each. One record costs up to about 220 bytes, so the
+//-- widest frame (the hours ring at forty-nine rows) needs past the
+//-- original 8 kB: a truncated frame reaches the SPA as malformed JSON and
+//-- leaves the graph blank (the same trap the Actual Graph frame documents
+//-- below). The buffer lives in PSRAM whenever it can carry it.
+#define WEB_HOURSGRAPH_JSON_BYTES 12288
 
 //-- The Actual Graph frame carries up to the full receiver power history
 //-- (a hundred samples, twice that when the heap carried the wider table at
@@ -130,6 +138,15 @@ extern const char styleCssEnd[] asm("_binary_style_css_end");
 //-- so both are sized with headroom above the fullest answer.
 #define WEB_DEVICE_JSON_BYTES 2048
 #define WEB_STORE_JSON_BYTES 8192
+
+//-- The energy contract GET answers the whole stored document (up to the
+//-- parser's 16 KiB file limit) JSON-escaped beside the parse verdict, the
+//-- activation state and the revision summary, so the frame needs room for
+//-- roughly double the document plus the summary. The POST body carries one
+//-- candidate document, raw (not form-encoded): the file limit plus headroom
+//-- for the trailing NUL.
+#define WEB_CONTRACT_JSON_BYTES (36u * 1024u)
+#define WEB_CONTRACT_BODY_MAX (LOGGER_CONTRACT_FILE_MAX_BYTES + 64u)
 
 //-- --------------------------------------------------------------------------
 //-- WebSocket transport
@@ -487,7 +504,22 @@ static esp_err_t sendError(httpd_req_t* req, httpd_err_code_t code, const char* 
 {
   char buffer[160];
   snprintf(buffer, sizeof buffer, "{\"ok\":false,\"error\":\"%s\"}", message);
-  httpd_resp_set_status(req, (code >= 500) ? "500 Internal Server Error" : "400 Bad Request");
+
+  //-- The conflict code names the concurrent-edit refusal of the contract
+  //-- endpoints; everything below 500 stays the plain bad-request answer.
+  if (code >= 500)
+  {
+    httpd_resp_set_status(req, "500 Internal Server Error");
+  }
+  else if (code == 409)
+  {
+    httpd_resp_set_status(req, "409 Conflict");
+  }
+  else
+  {
+    httpd_resp_set_status(req, "400 Bad Request");
+  }
+
   return sendJson(req, buffer);
 }
 
@@ -1820,6 +1852,15 @@ static uint64_t nextPeriodKey(loggerMeterRing_t ring, uint64_t key)
 //-- tables can back-calculate the tariff the period was valued with
 //-- (amount ÷ kWh) on four decimals from full stored precision, and nc on
 //-- the four decimals its Netw. column reads.
+//--
+//-- Backwards-compatible additions per period: the all-in amount (allin:
+//-- Import − Export + Gas + the grid/fixed line — the auxiliary charge
+//-- accrual under a contract, the legacy nc without one), the derived
+//-- rates (ei: the effective import rate, airate: the all-in electricity
+//-- rate, gaseff: the effective gas price — each null where its quantity
+//-- is zero), and the quality metadata from the auxiliary layer (cov: the
+//-- coverage seconds of the period, est: the estimated flag, cur: the
+//-- currency). Older clients ignore the new keys.
 static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, const char* typeName)
 {
   PeriodGraphCollect* collect = webAllocateZeroed(1u, sizeof *collect);
@@ -1865,10 +1906,64 @@ static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, co
 
     sbAppendFmt(sb,
                 "%s{\"key\":%" PRIu64 ",\"used\":%.3f,\"returned\":%.3f,\"gas\":%.3f"
-                ",\"ti\":%.5f,\"te\":%.5f,\"tG\":%.2f,\"nc\":%.4f}",
+                ",\"ti\":%.5f,\"te\":%.5f,\"tG\":%.2f,\"nc\":%.4f",
                 (emitted > 0u) ? "," : "", collect->keys[index - 1u], usedKwh, returnedKwh, gasM3,
                 newer->tariffAmountImportEuro, newer->tariffAmountExportEuro,
                 newer->tariffAmountGasEuro, newer->networkCostsEuro);
+
+    //-- The auxiliary record of the period (when the layer holds one): its
+    //-- recurring charge accrual replaces the legacy network amount in the
+    //-- all-in total (the contract's charges already carry the migrated
+    //-- network fee — counting both would double it), and the coverage, the
+    //-- estimated flag and the currency ride along as the backwards-
+    //-- compatible quality metadata.
+    loggerPricingAuxRecord aux;
+    bool haveAux = loggerTariffsPricingGetAux(ring, collect->keys[index - 1u], &aux);
+
+    double allInEuro = (double)newer->tariffAmountImportEuro -
+                       (double)newer->tariffAmountExportEuro + (double)newer->tariffAmountGasEuro +
+                       (haveAux ? (double)aux.chargeAccrualEuro : (double)newer->networkCostsEuro);
+
+    //-- The all-in amount and the derived rates: the effective import rate
+    //-- (Import ÷ gross import kWh) and the all-in electricity rate (the
+    //-- all-in amount ÷ gross import kWh), both null at zero import; the
+    //-- effective gas price (Gas ÷ m³) at positive gas use. The all-in
+    //-- total follows the contract formula: Import − Export + Gas + the
+    //-- grid/fixed/adjustment line (the charge accrual under a contract,
+    //-- the legacy network amount without one).
+    sbAppendFmt(sb, ",\"allin\":%.5f", allInEuro);
+
+    if (usedKwh > 0.0f)
+    {
+      sbAppendFmt(sb, ",\"ei\":%.5f", (double)newer->tariffAmountImportEuro / (double)usedKwh);
+      sbAppendFmt(sb, ",\"airate\":%.5f", allInEuro / (double)usedKwh);
+    }
+    else
+    {
+      sbAppend(sb, ",\"ei\":null,\"airate\":null");
+    }
+
+    if (gasM3 > 0.0f)
+    {
+      sbAppendFmt(sb, ",\"gaseff\":%.5f", (double)newer->tariffAmountGasEuro / (double)gasM3);
+    }
+    else
+    {
+      sbAppend(sb, ",\"gaseff\":null");
+    }
+
+    if (haveAux)
+    {
+      sbAppendFmt(sb, ",\"cov\":%" PRIu32 ",\"est\":%s", aux.coveredSec,
+                  (aux.flags & 1u) ? "true" : "false");
+
+      if (aux.currency[0] != '\0')
+      {
+        sbAppendFmt(sb, ",\"cur\":\"%s\"", aux.currency);
+      }
+    }
+
+    sbAppend(sb, "}");
     emitted++;
   }
 
@@ -3148,6 +3243,12 @@ static const ApiV3Entry apiV3Entries[] = {
      "stored intervals or time-weighted price averages for the UTC range"},
     {"POST", "/api/v3/newTariffs",
      "accept the shared newTariff schedule JSON document (same format as the MQTT topic)"},
+    {"GET", "/api/v3/contract",
+     "the stored energy contract with its parse verdict and activation state"},
+    {"POST", "/api/v3/contract",
+     "validate a candidate document (?validateOnly=1) or save it (?generation=N)"},
+    {"POST", "/api/v3/contract/seed",
+     "build the contract from the legacy tariff settings and save it (?generation=N)"},
 };
 
 static esp_err_t handleApiV3IndexGet(httpd_req_t* req)
@@ -4113,6 +4214,447 @@ static void webCloseFn(httpd_handle_t handle, int sockfd)
 }
 
 //-- --------------------------------------------------------------------------
+//-- Energy contract (the SPA's Settings panel)
+//-- --------------------------------------------------------------------------
+
+//-- The generation token of concurrent edits: every save or seed through
+//-- the API bumps it, the GET hands the current value to every open page,
+//-- and a save carrying a stale token is refused before anything is
+//-- written. The token is boot-local: after a restart every page re-reads
+//-- it with the contract itself.
+static uint32_t contractGeneration;
+
+//-- Reads the complete request body (a candidate contract document, raw and
+//-- not form-encoded) into the buffer. False when the body is larger than
+//-- the buffer, arrives truncated or the socket fails mid-transfer.
+static bool readBodyWhole(httpd_req_t* req, char* buffer, size_t bufferSize)
+{
+  int contentLength = req->content_len;
+
+  if ((contentLength < 0) || ((size_t)contentLength >= bufferSize))
+  {
+    return false;
+  }
+
+  int received = 0;
+
+  while (received < contentLength)
+  {
+    int chunk = httpd_req_recv(req, buffer + received, (size_t)(contentLength - received));
+
+    if (chunk <= 0)
+    {
+      return false;
+    }
+
+    received += chunk;
+  }
+
+  buffer[received] = '\0';
+  return true;
+}
+
+//-- Appends one revision of the summary: its id, the effective-from text as
+//-- written, the three plan ids and whether it is the revision in effect
+//-- (active), still ahead (scheduled) or already superseded (past).
+static void appendContractRevisionJson(stringBuilder* sb, const loggerContractRevision* revision,
+                                       bool active, bool scheduled, bool past)
+{
+  sbAppendFmt(sb, "{\"id\":");
+  sbAppendJsonString(sb, revision->id);
+  sbAppendFmt(sb, ",\"effectiveFrom\":");
+  sbAppendJsonString(sb, revision->hasEffectiveFrom ? revision->effectiveFromText : "");
+  sbAppendFmt(sb, ",\"importPlan\":");
+  sbAppendJsonString(sb, revision->importPlan);
+  sbAppendFmt(sb, ",\"exportPlan\":");
+  sbAppendJsonString(sb, revision->exportPlan);
+  sbAppendFmt(sb, ",\"gasPlan\":");
+  sbAppendJsonString(sb, revision->gasPlan);
+  sbAppendFmt(sb, ",\"active\":%s,\"scheduled\":%s,\"past\":%s}", active ? "true" : "false",
+              scheduled ? "true" : "false", past ? "true" : "false");
+}
+
+//-- The GET: the stored document raw, its parse verdict, the activation
+//-- state and the revision summary. A document edited on the volume behind
+//-- the firmware's back is reported as it stands on the volume (the verdict
+//-- of this very parse), while "installed" names the model the pricing
+//-- runs on.
+static esp_err_t handleApiV3ContractGet(httpd_req_t* req)
+{
+  char* json = webAllocate(WEB_CONTRACT_JSON_BYTES);
+
+  if (json == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  stringBuilder sb;
+  sbInit(&sb, json, WEB_CONTRACT_JSON_BYTES);
+
+  //-- The stored document, raw (empty when none is on the volume).
+  char* ini = webAllocate(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+  size_t iniLength = 0u;
+  bool haveIni = loggerContractReadRaw(ini, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &iniLength);
+
+  if (!haveIni)
+  {
+    ini[0] = '\0';
+    iniLength = 0u;
+  }
+
+  sbAppendFmt(&sb, "{\"type\":\"contract\",\"installed\":%s,\"generation\":%lu,",
+              loggerContractInstalled() ? "true" : "false", (unsigned long)contractGeneration);
+
+  sbAppendFmt(&sb, "\"ini\":");
+  sbAppendJsonString(&sb, ini);
+
+  //-- The parse verdict of the document as it stands on the volume.
+  sbAppendFmt(&sb, ",\"parse\":");
+
+  loggerContract* model = NULL;
+  loggerContractParseResult parse;
+  memset(&parse, 0, sizeof parse);
+  bool haveVerdict = false;
+
+  if (haveIni && (iniLength > 0u))
+  {
+    model = webAllocateZeroed(1u, sizeof(loggerContract));
+
+    if (model != NULL)
+    {
+      esp_err_t parsed = loggerContractParse(ini, iniLength, model, &parse);
+
+      if (parsed == ESP_OK)
+      {
+        haveVerdict = true;
+      }
+      else
+      {
+        free(model);
+        model = NULL;
+      }
+    }
+  }
+
+  if (haveVerdict)
+  {
+    sbAppendFmt(&sb, "{\"ok\":%s,\"line\":%u,", parse.ok ? "true" : "false", (unsigned)parse.line);
+    sbAppendFmt(&sb, "\"problem\":");
+    sbAppendJsonString(&sb, parse.problem);
+    sbAppend(&sb, "}");
+  }
+  else
+  {
+    sbAppend(&sb, "{\"ok\":false,\"line\":0,\"problem\":\"the document could not be read\"}");
+  }
+
+  //-- The activation state beside the file.
+  loggerContractState state;
+  loggerContractLoadState(&state);
+  sbAppendFmt(&sb, ",\"state\":{\"activeRevision\":");
+  sbAppendJsonString(&sb, state.activeRevision);
+  sbAppendFmt(&sb, ",\"watermarkUnix\":%lld}", (long long)state.watermarkUnix);
+
+  //-- The revision summary of the parsed document.
+  sbAppend(&sb, ",\"revisions\":[");
+
+  if (haveVerdict && parse.ok && (model != NULL))
+  {
+    const loggerContractRevision* active =
+        loggerContractActiveRevisionAt(model, (int64_t)time(NULL));
+
+    for (uint8_t index = 0; index < model->revisionCount; index++)
+    {
+      const loggerContractRevision* revision = &model->revisions[index];
+      bool isActive = (revision == active);
+      bool isScheduled =
+          revision->hasEffectiveFrom && (revision->effectiveFromUnix > (int64_t)time(NULL));
+      bool isPast =
+          revision->hasEffectiveFrom && (revision->effectiveFromUnix <= (int64_t)time(NULL));
+
+      if (index > 0)
+      {
+        sbAppend(&sb, ",");
+      }
+
+      appendContractRevisionJson(&sb, revision, isActive, isScheduled, isPast);
+    }
+  }
+
+  sbAppend(&sb, "]}");
+
+  if (sb.overflow)
+  {
+    LOGGER_LOGE(tag, "contract json overflow");
+  }
+
+  free(ini);
+  free(model);
+
+  esp_err_t result = sendJson(req, json);
+  free(json);
+  return result;
+}
+
+//-- The POST: with ?validateOnly=1 the body is parsed and the verdict
+//-- answered without touching anything (the SPA's validation preview, no
+//-- generation needed); without it the generation must match the current
+//-- token, the document must parse whole, and only then is it written
+//-- atomically (last-known-good kept beside it) and installed. The
+//-- activation state follows the save: the revision in effect and the
+//-- watermark the pricing has caught up to.
+static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
+{
+  const char* query = strchr(req->uri, '?');
+  char generationText[16] = {0};
+  char validateText[8] = {0};
+
+  if (query != NULL)
+  {
+    formGet(query + 1, "generation", generationText, sizeof generationText);
+    formGet(query + 1, "validateOnly", validateText, sizeof validateText);
+  }
+
+  bool validateOnly = (validateText[0] == '1');
+
+  if (!validateOnly && (generationText[0] == '\0'))
+  {
+    return sendError(req, 400, "the save needs the generation token");
+  }
+
+  //-- The document buffer (16 KiB + 64) is far larger than the httpd task
+  //-- stack: it lives on the PSRAM-preferred heap like the GET's json and
+  //-- ini buffers. A stack array here overflowed the task on the first write
+  //-- and took the whole device down with it.
+  char* body = webAllocate(WEB_CONTRACT_BODY_MAX);
+
+  if (body == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  if (!readBodyWhole(req, body, WEB_CONTRACT_BODY_MAX))
+  {
+    free(body);
+    return sendError(req, 400, "cannot read the document");
+  }
+
+  loggerContract* model = webAllocateZeroed(1u, sizeof(loggerContract));
+
+  if (model == NULL)
+  {
+    free(body);
+    return sendError(req, 500, "out of memory");
+  }
+
+  loggerContractParseResult parse;
+  esp_err_t parsed = loggerContractParse(body, strlen(body), model, &parse);
+
+  if (parsed != ESP_OK)
+  {
+    free(model);
+    free(body);
+    return sendError(req, 500, esp_err_to_name(parsed));
+  }
+
+  if (!parse.ok)
+  {
+    //-- The validation preview and the save answer the same verdict shape.
+    char* verdict = webAllocate(256);
+
+    if (verdict == NULL)
+    {
+      free(model);
+      return sendError(req, 500, "out of memory");
+    }
+
+    stringBuilder sb;
+    sbInit(&sb, verdict, 256);
+    sbAppendFmt(&sb, "{\"ok\":false,\"line\":%u,", (unsigned)parse.line);
+    sbAppendFmt(&sb, "\"problem\":");
+    sbAppendJsonString(&sb, parse.problem);
+    sbAppend(&sb, "}");
+
+    free(model);
+    free(body);
+    esp_err_t result = sendJson(req, verdict);
+    free(verdict);
+    return result;
+  }
+
+  if (validateOnly)
+  {
+    free(model);
+    free(body);
+    return sendJson(req, "{\"ok\":true}");
+  }
+
+  //-- The concurrent-edit check: a stale token means another page saved
+  //-- since this one loaded, and this document must not overwrite that
+  //-- work silently.
+  char* end = NULL;
+  unsigned long claimed = strtoul(generationText, &end, 10);
+
+  if ((end == generationText) || (*end != '\0') || (claimed > 0xFFFFFFFFu) ||
+      ((uint32_t)claimed != contractGeneration))
+  {
+    free(model);
+    free(body);
+    return sendError(req, 409, "the contract was changed since this page loaded");
+  }
+
+  esp_err_t saved = loggerContractSave(model);
+
+  if (saved != ESP_OK)
+  {
+    LOGGER_LOGE(tag, "contract save failed: %s", esp_err_to_name(saved));
+    free(model);
+    free(body);
+    return sendError(req, 500, "the contract could not be written");
+  }
+
+  //-- The activation state follows the saved document.
+  loggerContractState state;
+  loggerContractLoadState(&state);
+  const loggerContractRevision* active = loggerContractActiveRevisionAt(model, (int64_t)time(NULL));
+
+  if (active != NULL)
+  {
+    strcpy(state.activeRevision, active->id);
+  }
+
+  state.watermarkUnix = (int64_t)time(NULL);
+  loggerContractSaveState(&state);
+
+  //-- The pricing worker swaps in the saved document at its next
+  //-- reading-queue drain: readings queued before this save were priced
+  //-- against the model they arrived under, and readings after it resolve
+  //-- against the new revisions (by measurement time, so a revision that
+  //-- starts now never rewrites earlier history).
+  loggerTariffsPricingRequestReload();
+
+  contractGeneration++;
+
+  LOGGER_LOGI(tag, "contract saved through the web page (generation %lu, revision '%s')",
+              (unsigned long)contractGeneration, state.activeRevision);
+
+  loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
+                            "api: energy contract saved via the web page");
+
+  free(model);
+  free(body);
+
+  char answer[96];
+  snprintf(answer, sizeof answer, "{\"ok\":true,\"generation\":%lu}",
+           (unsigned long)contractGeneration);
+  return sendJson(req, answer);
+}
+
+//-- The seed action: builds the document from the current legacy NVS tariff
+//-- settings (the one initial revision with the configured channels at
+//-- their stored prices, the combined network amount as one recurring
+//-- charge), validates it and saves it like any other document. The legacy
+//-- pricing keeps running until the save installs the new contract.
+static esp_err_t handleApiV3ContractSeedPost(httpd_req_t* req)
+{
+  const char* query = strchr(req->uri, '?');
+  char generationText[16] = {0};
+
+  if (query != NULL)
+  {
+    formGet(query + 1, "generation", generationText, sizeof generationText);
+  }
+
+  if (generationText[0] == '\0')
+  {
+    return sendError(req, 400, "the seed needs the generation token");
+  }
+
+  char* end = NULL;
+  unsigned long claimed = strtoul(generationText, &end, 10);
+
+  if ((end == generationText) || (*end != '\0') || (claimed > 0xFFFFFFFFu) ||
+      ((uint32_t)claimed != contractGeneration))
+  {
+    return sendError(req, 409, "the contract was changed since this page loaded");
+  }
+
+  char* seed = webAllocate(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+
+  if (seed == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  size_t seedLength = 0u;
+
+  if (loggerContractSeedFromLegacy(seed, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &seedLength) !=
+      ESP_OK)
+  {
+    free(seed);
+    return sendError(req, 500, "the seed document could not be built");
+  }
+
+  loggerContract* model = webAllocateZeroed(1u, sizeof(loggerContract));
+
+  if (model == NULL)
+  {
+    free(seed);
+    return sendError(req, 500, "out of memory");
+  }
+
+  loggerContractParseResult parse;
+  esp_err_t parsed = loggerContractParse(seed, seedLength, model, &parse);
+  free(seed);
+
+  if ((parsed != ESP_OK) || !parse.ok)
+  {
+    free(model);
+    return sendError(req, 500, "the seed document did not validate");
+  }
+
+  esp_err_t saved = loggerContractSave(model);
+
+  if (saved != ESP_OK)
+  {
+    LOGGER_LOGE(tag, "contract seed save failed: %s", esp_err_to_name(saved));
+    free(model);
+    return sendError(req, 500, "the seeded contract could not be written");
+  }
+
+  loggerContractState state;
+  loggerContractLoadState(&state);
+  const loggerContractRevision* active = loggerContractActiveRevisionAt(model, (int64_t)time(NULL));
+
+  if (active != NULL)
+  {
+    strcpy(state.activeRevision, active->id);
+  }
+
+  state.watermarkUnix = (int64_t)time(NULL);
+  loggerContractSaveState(&state);
+
+  //-- The pricing worker swaps in the seeded document at its next
+  //-- reading-queue drain, exactly like a save.
+  loggerTariffsPricingRequestReload();
+
+  contractGeneration++;
+
+  LOGGER_LOGI(tag, "contract seeded from the legacy settings (generation %lu)",
+              (unsigned long)contractGeneration);
+
+  loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
+                            "api: energy contract seeded from the legacy settings");
+
+  free(model);
+
+  char answer[96];
+  snprintf(answer, sizeof answer, "{\"ok\":true,\"generation\":%lu}",
+           (unsigned long)contractGeneration);
+  return sendJson(req, answer);
+}
+
+//-- --------------------------------------------------------------------------
 //-- Server lifecycle
 //-- --------------------------------------------------------------------------
 
@@ -4222,6 +4764,14 @@ esp_err_t loggerWebStart(void)
   //-- tariffs).
   registerUri(server, "/api/v3/tariffs", HTTP_GET, false, handleTariffsElectricityGet);
   registerUri(server, "/api/v3/newTariffs", HTTP_POST, false, handleTariffsElectricityPost);
+
+  //-- The energy contract: the GET answers the stored document with its
+  //-- parse verdict and activation state, the POST validates a candidate
+  //-- (?validateOnly=1) or saves it (?generation=N), the seed action builds
+  //-- the document from the legacy tariff settings.
+  registerUri(server, "/api/v3/contract", HTTP_GET, false, handleApiV3ContractGet);
+  registerUri(server, "/api/v3/contract", HTTP_POST, false, handleApiV3ContractPost);
+  registerUri(server, "/api/v3/contract/seed", HTTP_POST, false, handleApiV3ContractSeedPost);
 
   registerUri(server, "/ws", HTTP_GET, true, handleWebSocket);
 

@@ -1,10 +1,12 @@
+fileVersion: [1] - 07-12-2026 - 20:10
+
 # Implement accurate energy costs in lastDSMRlogger
 
 ## Scope and inspected baseline
 
 Implement without overwriting existing changes. This document is the implementation specification.
 
-Each record stores three monetary totals in the contract currency: one for Import, one for Export, and one for Gas. The totals cover the hour in hours.rfs, the day in days.rfs, or the month in months.rfs. Keep the four electricity meter registers and the gas register individually. Retain the existing network-cost column and preserve historical records. The three amount fields describe variable energy costs and credits. Calculate an all-in total separately using fixed charges and applicable invoice adjustments.
+Each record stores three monetary totals in the contract currency: one for Import, one for Export, and one for Gas. The totals cover the hour in `hours.rfs`, the day in `days.rfs`, or the month in `months.rfs`. Keep the four electricity meter registers and the gas register individually. Retain the existing network-cost column and preserve historical records. The three amount fields describe variable energy costs and credits. Calculate an all-in total separately using fixed charges and applicable invoice adjustments.
 
 ## Current implementation
 
@@ -21,8 +23,10 @@ Independent ring accumulators can drop the delta crossing each rollover and prod
 
 ## Contract configuration and tariff resolution
 
-1. In `logger_settings`, retain the existing fields and their effective semantics for installed configurations. Add a versioned billing configuration and dated entries for fixed prices, price basis, tax/VAT, gas correction, fixed charges and export rules. Keep old INI keys readable and writable, migrate legacy NVS/config formats and make the settings API accept omitted new fields during an update. Use the existing manual rates unchanged in legacy pricing mode. Require explicit selection before applying additional tax or VAT to an existing rate.
-2. Price basis must state whether a value is a market price, an ex-tax retail price, or an all-in retail price. Normalize import and gas to gross payable unit rates once. Add energy tax and supplier markup only when absent and apply VAT only to the appropriate base. Give export its own credit/cost and tax treatment per contract. Preserve valid zero and negative prices. Persist effective-from times and keep the rates already used for historical credits and costs.
+The `energyContract.ini` format and activation transaction defined below are authoritative for new contracts. Keep legacy tariff settings available for devices without a contract file.
+
+1. In `logger_settings`, retain the existing fields and their effective semantics for installed configurations. Load a versioned billing configuration from `energyContract.ini` on LittleFS, with scheduled entries for fixed prices, price basis, tax/VAT, gas correction, fixed charges and export rules. Keep old INI keys readable and writable, migrate legacy NVS/config formats and make the settings API accept omitted new fields during an update. Use the existing manual rates unchanged in legacy pricing mode. Require explicit selection before applying additional tax or VAT to an existing rate.
+2. Price basis must state whether a value is a market price, an ex-tax retail price, or an all-in retail price. Normalize import and gas to gross payable unit rates once. Add energy tax and supplier markup only when absent and apply VAT only to the appropriate base. Give export its own credit/cost and tax treatment per contract. Preserve valid zero and negative prices. Persist effective-from times and keep superseded inputs only until outstanding calculations and any applicable settlement adjustments have been resolved. Finalized ring amounts already contain the result of pricing.
 3. In `logger_tariffs`, keep existing API/MQTT v1 input backwards compatible. Add explicit metadata or contract settings for settlement resolution, price basis, gas-day boundary, timezone and missing-price policy. Use half-open UTC intervals. Resolve one import and one export price per electricity settlement interval. Resolve one gas price per contractual gas day, for example 06:00 local time to 06:00 the following day. A feed's resolution can differ from the supplier's settlement resolution. Require supplier-defined mapping when they differ.
 4. Store dated fixed electricity and gas supplier fees, electricity and gas grid fees, electricity-tax reduction and optional export fees. Treat the existing combined network input as the default until separately configured. Normalize each monetary line to its proper invoice basis. Legacy dynamic fallback may remain available as an explicit policy, but label affected costs estimated. Missing tariff, missing meter coverage and a valid zero cost must remain distinguishable.
 
@@ -39,7 +43,7 @@ Independent ring accumulators can drop the delta crossing each rollover and prod
 
 ## Expose totals, keep historical data usable
 
-- In `logger_web.c` and SPA settings, expose validated contract inputs, currencies, price basis and fallback policy. Keep historical JSON/CSV column names usable. Add optional quality and coverage metadata through a backwards-compatible extension. Show Import, Export and Gas as one amount each per period. Derive **effective import rate** as Import divided by gross import kWh for matching coverage. For the **all-in electricity rate**, divide the all-in electricity amount by gross import kWh. At zero import return null for both rates. If gas has positive usage, show effective gas price in €/m³.
+- In `logger_web.c` and SPA settings, expose validated contract inputs, currency, price basis and fallback policy through the existing System → Settings page. Keep historical JSON/CSV column names usable. Add optional quality and coverage metadata through a backwards-compatible extension. Show Import, Export and Gas as one amount each per period. Derive **effective import rate** as Import divided by gross import kWh for matching coverage. For the **all-in electricity rate**, divide the all-in electricity amount by gross import kWh. At zero import return null for both rates. If gas has positive usage, show effective gas price in €/m³.
 - Use `total = Import − Export + Gas + grid + fixed supplier fees − electricity tax reduction + export charges + applicable adjustments`. Add a grid or tax item exactly once. Aggregate the unrounded period amounts before formatting. Keep time-weighted tariff graphs as price graphs.
 - In `main/app_main.c` and `logger_board`, resolve current rates through the shared pricing path. Label power-based estimates separately from actual measured period costs.
 - In `completeImportPair()`, preserve existing supplied amounts. Derive missing fixed-price amounts only from individual register deltas and known historical rates. Dynamic reconstruction requires interval readings and historical tariffs. Mark unavailable amounts as unknown, and keep CSV empty/zero distinct through the metadata/import adapter. Keep Populates, CSV backups and ring editor journal compatible. When editing counters, invalidate affected cost derivations unless the correct historical inputs exist or the user explicitly supplies corrected amounts. Do not infer dynamic values from the current manual rates.
@@ -182,3 +186,121 @@ For incompatible currency or unit changes, close the previous contract and keep 
 - Validate schedules and tiers for gaps or overlaps, reject unsupported units and rule combinations, preserve negative prices, and keep source-rate validation independent of actual measurement coverage. Preserve historical effective configurations, which can differ between import, export and gas on the same day.
 - Maintain auxiliary billing accumulators for invoice cycles and demand windows. RFS keeps one variable amount each for import, export and gas. Persist accrued fees, deferred adjustments, coverage and currency alongside them, and derive all-in totals without repurposing the existing amounts.
 - Test fixed single-rate, Dutch dual-register, scheduled three-rate with holiday overrides, indexed half-hour electricity, different electricity and gas VAT, genuinely zero-rated export, one gas energy-unit conversion, a fixed-plus-indexed hybrid, marginal tax tiers, whole-period export fee bands, and a supported peak-demand contract. Test unresolved rules, tax already included by the supplier, and stale or missing feeds.
+
+## energyContract.ini and Settings integration
+
+### Storage and INI grammar
+
+Store `energyContract.ini` in the root of the logger's existing LittleFS volume. This file is the authoritative source for contract rules. Keep NVS for existing device settings and legacy pricing compatibility. Keep `tariffs.dat` for the dynamic price schedule and preserve the current RFS files and their payload layout. Auxiliary recovery state may use a separate compact, checksummed file on the same volume.
+
+Use Windows-style INI syntax: `[Section]`, `Key=Value`, and whole-line comments beginning with `;`. Write UTF-8 with CRLF and accept CRLF or LF, with or without a UTF-8 BOM. Trim surrounding whitespace, accept ASCII case-insensitive section and key names and preserve value case. Use ASCII stable IDs in named sections, dot decimal separators, ISO currency codes and explicit units. Missing optional properties use documented defaults. An empty value is only legal where the schema defines its meaning, such as inheriting the default tax rate. Reject duplicate keys or sections, unsupported versions, malformed values and ambiguous references with section, property and line number. Keep unknown entries when editing a supported version, but flag inactive extensions. Reject unknown calculation rules requested by an enabled plan.
+
+Use named sections for collections. Reuse the English settings field keys and tooltip catalog above. Section names identify objects; an object ID stays stable after edits. Use bounded parsing and explicit limits that are enforced and shown by both firmware and SPA. Size buffers from those limits; never allocate from an unchecked uploaded length.
+
+| Section pattern | Purpose |
+|---|---|
+| `[Contract]` | Schema version, contract identity, currency, billing timezone and default tax basis. |
+| `[Revision.<id>]` | Complete pricing configuration references with one activation instant. Each revision references one plan per configured channel and zero or more billing rules. |
+| `[Plan.<id>]` | Channel, pricing mode, unit, source and rate references, intervals and fallback behavior. |
+| `[Rate.<id>]` | Unit price or pricing expression parameters and tax treatment. |
+| `[Register.<id>]`, `[Schedule.<id>]` | Meter-register mapping or scheduled time-of-use rules, including holidays when needed. |
+| `[Charge.<id>]`, `[Tier.<id>]` | Dated recurring charges, per-unit adjustments, tiers, levies and credits. |
+| `[Settlement.<id>]`, `[Demand.<id>]` | Optional export fees, netting and measured demand rules. |
+
+Illustrative fixed dual-register contract. The rates below are example gross totals. For this configuration a gross rate is used directly, with no second tax application.
+
+```ini
+[Contract]
+schemaVersion=1
+contractName=Example dual-rate contract
+contractCurrency=EUR
+billingTimeZone=Europe/Amsterdam
+defaultVatPercent=21
+
+[Revision.initial]
+effectiveFrom=2026-12-07 14:00
+importPlan=electricity
+gasPlan=gas
+chargeIds=supply-electricity
+
+[Plan.electricity]
+channel=import
+pricingMode=register
+registerIds=import-t1,import-t2
+
+[Register.import-t1]
+registerId=1-0:1.8.1
+rateId=off-peak
+
+[Register.import-t2]
+registerId=1-0:1.8.2
+rateId=peak
+
+[Rate.off-peak]
+unitRate=0.25941
+rateUnit=kWh
+priceBasis=finalGross
+
+[Rate.peak]
+unitRate=0.29554
+rateUnit=kWh
+priceBasis=finalGross
+
+[Plan.gas]
+channel=gas
+pricingMode=fixed
+rateId=gas-gross
+gasBillingUnit=m3
+gasVolumeCorrectionFactor=1
+
+[Rate.gas-gross]
+unitRate=1.42024
+rateUnit=m3
+priceBasis=finalGross
+
+[Charge.supply-electricity]
+chargeCategory=fixedSupply
+channel=import
+chargeBasis=recurring
+chargePeriod=day
+chargeAmount=0.19713
+taxTreatment=gross
+```
+
+The example leaves export unconfigured. If exported energy is measured, expose its amount as unknown until an export plan is provided. A zero export rate must be configured explicitly. Apply the same rule to an absent gas plan with observed gas use.
+
+### Effective date, time and activation
+
+- Label the field **Effective from**. Accept a four-digit year with the display format **YYYY-MM-DD HH:mm**, for example `2026-12-08 06:00`. The time is in the contract's billing timezone. Offer a browser-native date/time picker and keyboard entry. Prefer lightweight native controls and existing SPA styles over an extra calendar bundle. Leave validation and activation in the firmware, so the browser does not need to be open. Measure the build size and heap impact on ESP32-S3.
+- Offer **Apply now** as a separate action. The device stamps this with its synchronized clock at the transaction boundary. Scheduled entries may be edited or canceled before activation. Reject retrospective activation in the ordinary editor. Show the effective date/time and timezone beside any confirmation.
+- Validate local wall time on the device. Reject nonexistent spring-forward times. For an ambiguous autumn time require its explicit UTC offset using **UTC offset at activation**. The Settings UI may offer both valid offsets. Persist the resolved UTC instant alongside the local entry, validate consistency, and process competing events in UTC order. When applying the first contract require a usable clock. At reboot catch up all due activations in order based on the saved pricing watermark.
+- Serialize activation with the measurement and ring-store pipeline. Before switching, value available deltas up to the boundary against the old revision. Journal the old revision, boundary, affected measurement watermarks and absolute target rows before staging changes. Persist active and scheduled rule references and recovery state atomically or through the same replayable transaction. Mark a transaction complete only once its required state is durable.
+- A reading that spans the change is split at the effective instant. Use actual boundary data where available. Otherwise apply the selected missing-measurement policy, label allocated values as estimates or leave them pending. Keep a compact temporary list of superseded rules while delayed or missing readings, pending writes or settlement calculations still depend on them. Bound retention by legitimate data lateness and reconciliation needs. If data arrives after the retained boundary state has expired, flag the gap instead of silently buying all units at the latest rate.
+- Do not recalculate finalized period amounts after a settings edit. Keep the accrued portion of a currently open hour, day and month and add subsequent priced slices. Compute effective unit rates from the accumulated money and matching quantities, with no time-averaging of monetary amounts. Keep long-term historical rate definitions only for an explicitly supported recalculation workflow or when contract reconciliation requires them.
+
+### [System] → [Settings]
+
+Add an **Energy contract** panel on the existing settings page. Load the effective configuration and pending revisions from the file when opening the panel. Allow field editing with the English labels and tooltips in this document, INI import with validation preview, saving back to LittleFS and INI download. Show active and scheduled revisions clearly. Show inputs conditionally by channel and pricing model. Basic setup must fit fixed single, fixed dual and dynamic contracts without entering advanced fields. Include an **Advanced billing** group for tariff schedules, tax tiers, recurring charges, export rules and demand. Preserve valid inactive values when changing mode until the change is saved.
+
+Use the existing logger web settings authorization and transport conventions. Add dedicated authenticated get/validate/save handlers to `components/logger_web/logger_web.c`, the section markup to `web/index.html`, and form/import/schedule logic to `web/app.js`. Implement the bounded INI parser, validator, writer and revision model under `components/logger_settings` or a small companion component owned by settings. Use `logger_tariffs` for price resolution and `logger_store` for transaction ordering, activation and retention. Keep `getPrices.py` and its v1 MQTT payload compatible. The TFT may continue displaying the live effective rate via the shared resolver.
+
+Use a generation token for save/import to detect concurrent edits. Validate the entire candidate before it can affect the active contract. Write a temporary file, synchronize it and use a replace procedure with recoverable last-known-good state. Coordinate saves with activation and ring checkpoints. An invalid or partial file must leave the current active pricing usable. If an installed device has no file, preserve legacy behavior and offer a Settings action to seed the new INI from current rates. Existing combined network fees map to a single recurring entry until separate fees are supplied. Avoid reapplying migrated legacy fees through both paths.
+
+### Additional Settings field copy
+
+| Key | Field label | Tooltip |
+|---|---|---|
+| `schemaVersion` (INI) | Contract file version | Selects the supported structure for this configuration file. |
+| `effectiveFrom` | Effective from | Starts this revision at the selected local date and time in the billing timezone. Later consumption uses the new tariff. |
+| `effectiveOffset` | UTC offset at activation | Selects which occurrence of an ambiguous local time starts the new tariff during the autumn clock change. |
+| `importPlan` | Electricity import plan | Selects the rate rules used to calculate charges for imported electricity. |
+| `exportPlan` | Electricity export plan | Selects the rate rules used to calculate credit or charges for exported electricity. |
+| `gasPlan` | Gas plan | Selects the rates used to calculate costs for billable gas quantities. |
+| `chargeIds` | Additional charge rules | Selects the applicable recurring charges, taxes, fees and credits for this revision. |
+| `registerIds` | Meter register mappings | Selects the meter counters and their rates for this plan. Each measured delta enters the calculation once. |
+
+### Additional acceptance checks
+
+- Import and edit an INI through Settings, save, reboot and verify that the same active and pending plans are displayed and used. Check CRLF, LF, BOM, invalid values, unknown enabled rules, duplicate names, concurrent edits and power loss during replace.
+- Schedule a future change while leaving the browser closed. Verify activation across midnight, an invalid spring time and both occurrences of a repeated autumn time. Verify restart before and after the activation boundary.
+- Change a rate midway through an hour of electricity use and repeat with a delayed gas reading. Verify that only the portion at or after the boundary gets the new rate and that any time allocation is labelled as estimated. Reboot after writing one ring but before the others and verify exactly-once totals.

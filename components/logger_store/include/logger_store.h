@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_store.h - hour, day and month smart meter ring file store
-//-- Date: 2026-11-25 · Build: 16
+//-- Date: 2026-11-25 · Build: 17
 //--
 //-- Three fixed-capacity ring files land on the LittleFS storage partition,
 //-- written through mrwheel's ring_file_store component: the hours ring
@@ -100,47 +100,88 @@ typedef struct
 
   //-- Fixed monthly network and transport amount (Settings, "Network &
   //-- transport costs (month)") as it was configured when this record was
-  //-- written, prorated to the ring's period: the months ring stores the
-  //-- full month amount, the days ring a thirtieth of it and the hours ring
-  //-- a thirtieth of a day. The Months view's Costs table prints this
+  //-- written, prorated by real time to the ring's period (mktime resolves
+  //-- leap years and the 23/25 hour daylight-saving days): the months ring
+  //-- stores the full month amount, the days and hours rings the period's
+  //-- actual share of the month. The Months view's Costs table prints this
   //-- stored figure as its Netw. column; populate fills it from the stored
   //-- settings when the import file carries no nc column (or a blank value).
   float networkCostsEuro;
 } loggerMeterRecord;
 
 //-- --------------------------------------------------------------------------
-//-- Tariff calculator
+//-- Pricing hooks
 //-- --------------------------------------------------------------------------
 
-//-- Fills the three tariff amounts of one ring record (import, export and
-//-- gas). The store task calls it on the store task, once per ring per
-//-- snapshot, with the freshly read counters, the period key of that ring
-//-- and the tariff indicator the meter published with them (OBIS
-//-- 0-0:96.14.0: 1 or 2; 0 when the meter names no active tariff, which
-//-- prices like tariff 1). The calculator values the energy that grew inside
-//-- this ring's period — the used energy against the import price, the
-//-- delivered-back energy against the export price and the gas against the
-//-- gas price — and writes the amounts back into the record; the tariff
-//-- indicator picks which of the two tariff prices of a direction applies.
-//-- The dynamic tariff table and the manual fallback prices are the
-//-- calculator's own concern; the store only asks. Registering the tariff
-//-- component's calculator replaces the fictional demo amounts the store
-//-- would otherwise write.
-//-- periodRecord points to the row the ring already holds for this ringKey
-//-- on the first snapshot the store task meets for that period since boot,
-//-- and is NULL on every other snapshot (and when the ring holds no row for
-//-- the key). A calculator that accumulates amounts across the period seeds
-//-- them from this row, so a reboot inside an open period continues the
-//-- amounts the ring holds instead of restarting them from zero; energy used
-//-- while the logger was down is not priced and is simply lost.
-typedef void (*loggerStoreTariffCalculator)(loggerMeterRing_t ring, uint64_t ringKey,
-                                            uint8_t tariffIndicator, loggerMeterRecord* record,
-                                            const loggerMeterRecord* periodRecord);
+//-- The three period amounts of one ring period in EUR: the used energy
+//-- against the import prices, the delivered-back energy against the export
+//-- prices and the gas against the gas price. Positive amounts: an export
+//-- credit stays a credit (the views subtract it), the grid costs are a
+//-- separate record field and never mix in here.
+typedef struct
+{
+  double importEuro;
+  double exportEuro;
+  double gasEuro;
+} loggerStorePeriodAmounts;
 
-//-- Registers (or with NULL, unregisters) the calculator used for every
+//-- One pricing bucket of one ring: the period it accumulates, its three
+//-- amounts, the quantities that produced them, the measurement coverage
+//-- (the seconds inside the period with a priced reading) and the estimated
+//-- flag (set when a delta was allocated proportionally over a gap longer
+//-- than the estimated threshold instead of being read at a boundary).
+//-- The autumn repeated-hour breakdown (hours ring only) rides along: the
+//-- UTC hour the bucket's first slice fell in and the second occurrence's
+//-- totals. The RFS row merges both occurrences into the one local hour
+//-- bucket; the pricing auxiliary layer persists this breakdown.
+typedef struct
+{
+  uint64_t key; //-- period key the bucket accumulates
+  loggerStorePeriodAmounts amounts;
+  double importWh;              //-- used energy inside the period
+  double exportWh;              //-- delivered-back energy inside the period
+  double gasMilliM3;            //-- gas inside the period
+  uint64_t coveredSec;          //-- seconds inside the period with a reading
+  uint64_t firstUnix;           //-- UTC seconds of the first priced slice
+  uint64_t lastUnix;            //-- UTC seconds of the last priced slice
+  bool estimated;               //-- a proportional allocation was needed
+  uint64_t firstUtcHourUnix;    //-- UTC hour of the first slice (0: unset)
+  uint64_t dupSecondStartUnix;  //-- UTC hour of the second occurrence (0: none)
+  uint64_t dupSecondCoveredSec; //-- coverage of the second occurrence
+  double dupSecondImportEuro;   //-- import amount of the second occurrence
+  double dupSecondExportEuro;   //-- export amount of the second occurrence
+  double dupSecondGasEuro;      //-- gas amount of the second occurrence
+} loggerStorePeriodBucket;
+
+//-- The pricing interface the store task uses. The engine itself lives in
+//-- the tariffs component (it owns the tariff table and the manual
+//-- fallback prices); the store reaches it through these registered
+//-- function pointers so the components keep their dependency direction.
+//-- The pointer is read per snapshot.
+typedef struct
+{
+  //-- Hands the amounts the stored row of one ring's period already holds
+  //-- to the open bucket of that period (NULL stored: the ring holds no row
+  //-- for the period and the amounts start from zero). Seeds a reboot
+  //-- continuation of an open period.
+  void (*seedPeriod)(loggerMeterRing_t ring, uint64_t ringKey,
+                     const loggerStorePeriodAmounts* stored);
+
+  //-- Drains the most recently closed bucket of one ring (false when none
+  //-- waits). The store finalizes the previous row with the closed
+  //-- bucket's final amounts and quantities.
+  bool (*takeClosedPeriod)(loggerMeterRing_t ring, loggerStorePeriodBucket* out);
+
+  //-- Copies the open bucket of one ring's period (false when no bucket is
+  //-- open for that key yet). The store upserts the current row with the
+  //-- bucket's amounts and quantities.
+  bool (*getOpenPeriod)(loggerMeterRing_t ring, uint64_t ringKey, loggerStorePeriodBucket* out);
+} loggerStorePricingHooks;
+
+//-- Registers (or with NULL, unregisters) the pricing hooks used for every
 //-- snapshot from now on. Called once at boot, before or after the store
-//-- task starts; the pointer is read per snapshot.
-void loggerStoreSetTariffCalculator(loggerStoreTariffCalculator calculator);
+//-- task starts.
+void loggerStoreSetPricingHooks(const loggerStorePricingHooks* hooks);
 
 //-- --------------------------------------------------------------------------
 //-- Operations
