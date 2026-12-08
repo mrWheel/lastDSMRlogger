@@ -1345,12 +1345,27 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
     //-- loss and M-Bus type mismatches have their own paths.
     if (diagnosticCountsAsRejection(diagnostic->reason))
     {
-      self->rejectedCount++;
+      //-- A CRC failure only raises the rejected counter when the failed
+      //-- frame was a processing candidate: the read interval has elapsed
+      //-- since the last accepted telegram, so the logger wanted to process
+      //-- it. A failed frame inside the interval would have been skipped
+      //-- anyway and stays out of the counter, like every other
+      //-- interval-skipped telegram. The diagnostic carries no timestamp of
+      //-- its own; the callback runs inside the feed of the frame's last
+      //-- byte, so the current uptime is the frame's arrival time.
+      bool processingCandidate =
+          (!self->hasLastAccepted) || ((uint32_t)(uptimeMs() - self->lastAcceptedUptimeMs) >=
+                                       (self->activeConfig.intervalSeconds * 1000u));
 
-      //-- Every 25th rejected telegram asks the counter task to write the
-      //-- running totals to NVS; the accepted and sent counters trigger the
-      //-- same joint write in their paths, whichever reaches +25 first.
-      counterPersistDue = ((self->rejectedCount % LOGGER_TELEGRAM_COUNTER_PERSIST_EVERY_N) == 0u);
+      if (processingCandidate)
+      {
+        self->rejectedCount++;
+
+        //-- Every 25th rejected telegram asks the counter task to write the
+        //-- running totals to NVS; the accepted and sent counters trigger the
+        //-- same joint write in their paths, whichever reaches +25 first.
+        counterPersistDue = ((self->rejectedCount % LOGGER_TELEGRAM_COUNTER_PERSIST_EVERY_N) == 0u);
+      }
     }
 
     if (diagnostic->reason == DSMR_DIAG_DATA_LOSS)
@@ -2401,13 +2416,14 @@ esp_err_t loggerReceiverInit(void)
                 esp_err_to_name(nvsResult));
   }
 
-  //-- One-time rebase of the persisted rejected total: earlier firmware
-  //-- counted every parser diagnostic as a rejection, then every faulty
-  //-- frame, while this firmware counts only the CRC failures (a mismatch
-  //-- or a missing CRC), so a stored total holds events the current rule
-  //-- does not count. The first boot after such a firmware zeroes the
-  //-- rejected counter once; the marker key keeps every later boot
-  //-- restoring the running total as usual.
+  //-- One-time rebase of the persisted rejected total whenever the counting
+  //-- rule changed: earlier firmware counted every parser diagnostic as a
+  //-- rejection, then every faulty frame, then every CRC failure (a mismatch
+  //-- or a missing CRC) wherever it arrived, while this firmware counts only
+  //-- the CRC failures on a telegram the read interval makes due, so a stored
+  //-- total holds events the current rule does not count. The first boot
+  //-- after such a firmware zeroes the rejected counter once; the marker key
+  //-- keeps every later boot restoring the running total as usual.
   bool rejectedRebaseNeeded = false;
 
   if (nvsResult == ESP_OK)
@@ -2417,7 +2433,7 @@ esp_err_t loggerReceiverInit(void)
       uint32_t rebaseMarker = 0u;
 
       if ((nvs_get_u32(handle, LOGGER_NVS_KEY_REJECTED_REBASE, &rebaseMarker) != ESP_OK) ||
-          (rebaseMarker < 2u))
+          (rebaseMarker < 3u))
       {
         rejectedRebaseNeeded = true;
       }
@@ -2431,13 +2447,14 @@ esp_err_t loggerReceiverInit(void)
     if (nvs_open(LOGGER_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK)
     {
       nvs_set_u32(handle, LOGGER_NVS_KEY_REJECTED_COUNT, 0u);
-      nvs_set_u32(handle, LOGGER_NVS_KEY_REJECTED_REBASE, 2u);
+      nvs_set_u32(handle, LOGGER_NVS_KEY_REJECTED_REBASE, 3u);
       nvs_commit(handle);
       nvs_close(handle);
     }
 
     self->rejectedCount = 0u;
-    LOGGER_LOGI(tag, "rejected counter rebased: earlier totals also counted non-CRC diagnostics");
+    LOGGER_LOGI(tag,
+                "rejected counter rebased: earlier totals also counted frames the interval skips");
   }
 
   //-- The console line, the telegram list and the panel number accepted

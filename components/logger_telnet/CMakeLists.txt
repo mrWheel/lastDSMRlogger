@@ -38,6 +38,8 @@ foreach(telnetComponentEntry IN ITEMS
     "LITTLEFS|joltwallet/littlefs|joltwallet__littlefs"
     "SMB_SERVER|mrwheel/smb_server|mrwheel__smb_server"
     "MQTT|espressif/mqtt|espressif__mqtt"
+    "CJSON|espressif/cjson|espressif__cjson"
+    "MDNS|espressif/mdns|espressif__mdns"
     "OTA_UPLOAD|mrwheel/ota_upload|mrwheel__ota_upload")
   string(REPLACE "|" ";" telnetComponentParts "${telnetComponentEntry}")
   list(GET telnetComponentParts 0 telnetComponentMacro)

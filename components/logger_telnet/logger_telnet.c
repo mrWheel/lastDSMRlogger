@@ -735,9 +735,11 @@ static void printStatus(int fd, char* arguments)
                "\r\n",
                uptimeDays, uptimeHours, uptimeMinutes, uptimeSeconds, uptimeMillis);
   //-- The counters the operator reads: "rejected" counts only the CRC
-  //-- failures (a mismatch or a missing CRC), and "sent" the telegrams
-  //-- whose forwarded frame reached the UART0 TX pin (GPIO 43, the line
-  //-- above). All three totals are kept in NVS across a reboot.
+  //-- failures (a mismatch or a missing CRC) on a telegram the read
+  //-- interval makes due - a failed frame inside the interval would have
+  //-- been skipped and stays out - and "sent" the telegrams whose
+  //-- forwarded frame reached the UART0 TX pin (GPIO 43, the line above).
+  //-- All three totals are kept in NVS across a reboot.
   telnetPrintf(fd,
                "counters     : accepted %" PRIu32 ", rejected %" PRIu32 ", sent %" PRIu32
                ", data loss %" PRIu32 "\r\n",
@@ -1062,6 +1064,8 @@ static const loggerTelnetComponentVersion COMPONENT_VERSIONS[] = {
     {LITTLEFS_COMPONENT_NAME, LITTLEFS_COMPONENT_VERSION},
     {SMB_SERVER_COMPONENT_NAME, SMB_SERVER_COMPONENT_VERSION},
     {MQTT_COMPONENT_NAME, MQTT_COMPONENT_VERSION},
+    {CJSON_COMPONENT_NAME, CJSON_COMPONENT_VERSION},
+    {MDNS_COMPONENT_NAME, MDNS_COMPONENT_VERSION},
     {OTA_UPLOAD_COMPONENT_NAME, OTA_UPLOAD_COMPONENT_VERSION},
 };
 
