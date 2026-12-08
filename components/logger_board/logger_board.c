@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.c - on-device TFT debug lines and user screens
-//-- Date: 2026-12-06 · Build: 31
+//-- Date: 2026-12-08 · Build: 33
 //--
 //-- Everything is drawn through the documented API of the esp32_s3_piggyback
 //-- component: tft_ec11_init once, then filled rectangles and fixed-width
@@ -19,37 +19,38 @@
 //--
 //-- Before the first accepted telegram the panel shows the four debug lines.
 //-- When the power screens become active the screen is fully cleared first.
-//-- Every screen starts with one light blue heading row carrying the screen
+//-- Every screen starts with one dark blue heading row carrying the screen
 //-- name left aligned and the screen function right aligned in the 16 px
 //-- face (the four power screens read IMPORT/EXPORT on the left and PHASE
-//-- 1..3 or TOTAL on the right), and ends with a light blue status row in
-//-- the 16 px face carrying the telegram and error counters; the body of
-//-- every screen
-//-- stays fully white with dark text. All screen text uses the component's
-//-- FreeType pixel-height API (tft_ec11_draw_text_px, requestable heights
-//-- 12..30 px snapping up to the exposed sizes 16..30 px). Nine
-//-- screens exist: PHASE LOAD (one signed watt bar row per phase plus the
-//-- total, the row header — channel label left, absolute current and voltage
-//-- right — in the 16 px face, the watt value under the bar flanked by the
-//-- bar scale labels in the 16 px face and the bar staying a few
-//-- pixels away from both panel edges, its scale following the ladder
+//-- 1..3 or TOTAL on the right), and ends with a dark blue status row in
+//-- the 16 px face carrying the accepted telegram counter only (`Telgrms
+//-- <n>`); the heading and status texts are white and the body of every
+//-- screen stays fully white with dark text. All screen text uses the
+//-- component's FreeType pixel-height API (tft_ec11_draw_text_px,
+//-- requestable heights 12..30 px snapping up to the exposed sizes
+//-- 16..30 px). Nine screens exist: PHASE LOAD (one signed watt bar row
+//-- per phase plus the total: the three phase rows carry the channel label
+//-- left of the bar and the import or export watts under it, the total row
+//-- keeps its header band — row name left, absolute current and voltage
+//-- right — its bar scale labels beside the watt figure and the bars
+//-- starting right of the label column, their scale following the ladder
 //-- 100..18000 W), one PHASE POWER screen per phase plus a TOTAL screen
 //-- (each showing only the active direction of its channel: the word
-//-- Import or Export in the 17 px face left aligned just under the heading
-//-- row, the watts of that direction as the 30 px face value with the unit
-//-- W behind it — the largest exposed face, stepping down only when the
-//-- text would not fit — and the
-//-- running cost of that channel's own flow (its kilowatts times the
-//-- direction's price per kWh) as a plain frameless 16 px line above the
-//-- status row) and three
-//-- SYSTEM INFO screens (the device facts grouped in logical sections,
-//-- every line title case in the 16 px face with the colons of a screen
-//-- aligned on a shared label column; data never wraps — a line too long
-//-- for the panel is clipped with a trailing ellipsis. The Reception
-//-- screen shows the telegram counters plus the P1 country, profile and
-//-- RX and TX polarity, the Meter & net screen the meter date, the meter
-//-- time and the network SSID and IP, the Device screen the uptime and
-//-- the firmware version).
+//-- Import or Export — Total in black on the total screen — in the 20 px
+//-- face left aligned just under the heading row, the watts of that
+//-- direction as 90 px digit bitmaps — three times the largest exposed
+//-- face, blitted from board_big_digits — optically centred in the body,
+//-- with the unit W behind them at the 30 px face on the same baseline,
+//-- and the running cost of that channel's own flow (its kilowatts times
+//-- the direction's price per kWh) as a plain frameless 19 px line above
+//-- the status row) and three SYSTEM INFO screens (the device facts grouped in
+//-- logical sections, every line title case in the 17 px face with the
+//-- colons of a screen aligned on a shared label column; data never wraps
+//-- — a line too long for the panel is clipped with a trailing ellipsis.
+//-- The Reception screen shows the telegram counters plus the P1 country,
+//-- profile and RX and TX polarity, the Meter & net screen the meter date,
+//-- the meter time and the network SSID and IP, the Device screen the
+//-- uptime and the firmware version).
 //-- The rotary encoder is the only means to walk through all screens one by
 //-- one; the AUX button never switches a screen. It wakes a dark panel and,
 //-- like every other physical button action, restarts the idle time-out.
@@ -74,6 +75,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "board_big_digits.h"
 #include "esp32_s3_piggyback.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -121,26 +123,24 @@ static const char* tag = "loggerBoard";
 //-- by the component: 320x240 landscape or 240x320 portrait)
 //-- --------------------------------------------------------------------------
 
-//-- Heading row (light blue, black screen name left aligned and the screen
-//-- function right aligned), then four equal rows and, at the very bottom
-//-- of every screen, a light blue status row carrying the accepted and
-//-- rejected telegram counters; the body stays white.
-//-- Within a row: header band and a centre-zero bar carrying its centre
-//-- zero label; the watt value and the integer scale labels sit together at
-//-- the bottom of the row. The heights
-//-- add up exactly: header band 16 + bar 16 + watt row 16 = 48, the row
-//-- height on the 240 pixel panel (240 - 24 - 24) / 4. Every face on the
-//-- panel is at least 16 px, so the bar is as tall as its zero label and
-//-- the white watt row never clips its bottom.
+//-- Heading row (dark blue, white screen name left aligned and the screen
+//-- function right aligned), then the PHASE LOAD rows and, at the very
+//-- bottom of every screen, a dark blue status row carrying the accepted
+//-- telegram counter only; the body stays white.
+//-- Within a PHASE LOAD row: the channel label left of a centre-zero bar
+//-- carrying its centre zero label and the import or export watt figure
+//-- under the bar; the total row additionally carries its header band
+//-- above the bar and the integer scale labels beside the watt figure.
+//-- The total row stacks header band + bar + watt row exactly
+//-- (17 + 18 + 17 = 52 px); the three phase rows share the remaining body
+//-- height equally and centre their bar and watt row inside their row.
 #define PANEL_NAME_H 24
 #define PANEL_TITLE_H PANEL_NAME_H
-#define PANEL_HEADER_H 16
-#define PANEL_BAR_H 16
-#define PANEL_WATT_H 16
+#define PANEL_BAR_H 18
 #define PANEL_STATUS_H 24
 #define PANEL_ROWS 4
 
-#define PANEL_BAR_Y PANEL_HEADER_H
+#define PANEL_TOTAL_ROW_H (FONT_HEADER_ROW_PX + PANEL_BAR_H + FONT_WATT_PX)
 #define PANEL_EDGE_MARGIN 4
 
 //-- The bar track and its fill keep this many pixels away from both panel
@@ -155,30 +155,33 @@ static const char* tag = "loggerBoard";
 //-- (including the spacing columns) comes from
 //-- tft_ec11_get_font_metrics_px(). No face below 16 px exists any more,
 //-- so every role sits on an exposed size: the heading row (screen name
-//-- and function), the bar row headers (channel label, absolute current,
-//-- voltage), the bar zero label, the scale labels beside the watt value,
-//-- the row watt values, the phase power cost line, the system information
-//-- lines and the status row all use the 16 px face, the phase power
-//-- direction word the 17 px face and the phase power value the 30 px
-//-- face — the largest exposed size, drawn for real instead of scaling a
-//-- smaller strike. The component has no bold face any more (v1.7.2
-//-- removed it); every text draws in Regular.
+//-- and function) and the status row use the 16 px face, the body texts
+//-- (bar row headers, bar zero label, scale labels, watt figures, system
+//-- information lines) the 17 px face, the phase power direction word the
+//-- 20 px face and the phase power unit W the 30 px face — the largest
+//-- exposed size. The watt digits of the phase power value are three
+//-- times that size (90 px) and draw from the embedded digit bitmaps of
+//-- board_big_digits instead, because the text engine stops at 30 px. The
+//-- component has no bold face any more (v1.7.2 removed it); every text
+//-- draws in Regular.
 #define FONT_TITLE_PX 16
 #define FONT_STAMP_PX 16
-#define FONT_VALUE_PX 16
-#define FONT_HEADER_ROW_PX 16
-#define FONT_DIRECTION_PX 17
+#define FONT_VALUE_PX 17
+#define FONT_HEADER_ROW_PX 17
+#define FONT_DIRECTION_PX 20
+#define FONT_UNIT_PX 30
 
-//-- The cost line and the system information screens share the 16 px
-//-- face; the FreeType Regular face spells true lowercase at every
-//-- exposed height, so "Cost kWh. EUR ..." reads exactly as written.
-#define FONT_COST_PX 16
+//-- The cost line of the phase power screens uses the 19 px face; the
+//-- system information screens keep the 17 px face. The FreeType Regular
+//-- face spells true lowercase at every exposed height, so "Cost kWh.
+//-- EUR ..." reads exactly as written.
+#define FONT_COST_PX 19
 
-//-- The body lines of the system information screens use the 16 px face,
+//-- The body lines of the system information screens use the 17 px face,
 //-- so the title-case texts read as written; the heading and status rows
 //-- stay the shared faces used on every screen.
-#define FONT_SYSTEM_PX 16
-#define FONT_WATT_PX 16
+#define FONT_SYSTEM_PX 17
+#define FONT_WATT_PX 17
 
 //-- Bar scale ladder: the smallest step that fits the largest absolute
 //-- watt of the frame. The steps roughly double and stay on round numbers,
@@ -192,9 +195,9 @@ const uint16_t loggerPowerScales[LOGGER_POWER_SCALE_COUNT] = {100u,  200u,  400u
                                                               3000u, 6000u, 12000u, 18000u};
 
 //-- Panel colours (RGB565). The heading and status rows of every screen are
-//-- light blue with black text; the body stays white with dark text.
+//-- a dark real blue with white text; the body stays white with dark text.
 #define PANEL_HEADER_COLOR TFT_EC11_RGB565(43, 60, 94)
-#define PANEL_HEADING_COLOR TFT_EC11_RGB565(150, 200, 225)
+#define PANEL_HEADING_COLOR TFT_EC11_RGB565(24, 80, 160)
 #define PANEL_BAR_BG TFT_EC11_RGB565(232, 232, 236)
 #define PANEL_TICK_COLOR TFT_EC11_RGB565(90, 90, 98)
 #define PANEL_CONSUME_COLOR TFT_EC11_RGB565(255, 59, 48)
@@ -271,7 +274,8 @@ typedef struct
 
 static LoggerBoard board;
 
-//-- Channel labels left of every bar row on the PHASE LOAD screen; the
+//-- Channel labels left of the bar rows on the PHASE LOAD screen; the
+//-- total row has no bar label (its header band names the row) and the
 //-- encoder pages further to the PHASE POWER screens for the full names.
 static const char* const phaseLabels[PANEL_ROWS] = {"L1", "L2", "L3", "Total"};
 
@@ -365,6 +369,21 @@ static int fontAdvancePx(int height_px)
   return (int)metrics.advance_px;
 }
 
+//-- Ascent rows of one pixel-height face: the baseline of the face sits at
+//-- row ascent - 1 inside its cell, which lets a 90 px digit bitmap share
+//-- its baseline with a 30 px unit text. Safe estimate if the query fails.
+static int fontAscentPx(int height_px)
+{
+  tft_ec11_font_metrics_t metrics = {0, 0, 0, 0};
+
+  if (tft_ec11_get_font_metrics_px(height_px, &metrics) != ESP_OK)
+  {
+    return (height_px * 3) / 4;
+  }
+
+  return (int)metrics.ascent_px;
+}
+
 //-- All panel text goes through the component's FreeType pixel-height
 //-- rendering: tft_ec11_draw_text_px() clears exactly the cells the text
 //-- occupies and paints the Regular face, so the advance and the cell
@@ -401,33 +420,31 @@ static void drawRightAlignedText(int y, int panelWidth, const char* text, int ri
   tft_ec11_draw_text_px(x, y, text, height_px, background, foreground);
 }
 
-//-- Every screen starts with one light blue heading row: the screen name
-//-- left aligned and the screen function right aligned, both in black on
-//-- the light blue bar. The heading row is identical on every screen: the
+//-- Every screen starts with one dark blue heading row: the screen name
+//-- left aligned and the screen function right aligned, both in white on
+//-- the dark blue bar. The heading row is identical on every screen: the
 //-- same 16 px face for the name and the function on the power screens and
 //-- on the system information screens alike.
 static void drawScreenTitle(int panelWidth, const char* name, const char* rightText)
 {
   tft_ec11_fill_rect(0, 0, panelWidth, PANEL_NAME_H, PANEL_HEADING_COLOR);
   tft_ec11_draw_text_px(PANEL_EDGE_MARGIN, (PANEL_NAME_H - FONT_TITLE_PX) / 2, name, FONT_TITLE_PX,
-                        PANEL_HEADING_COLOR, TFT_EC11_BLACK);
+                        PANEL_HEADING_COLOR, TFT_EC11_WHITE);
 
   if ((rightText != NULL) && (rightText[0] != '\0'))
   {
     drawRightAlignedText((PANEL_NAME_H - FONT_TITLE_PX) / 2, panelWidth, rightText,
-                         PANEL_EDGE_MARGIN, FONT_TITLE_PX, PANEL_HEADING_COLOR, TFT_EC11_BLACK);
+                         PANEL_EDGE_MARGIN, FONT_TITLE_PX, PANEL_HEADING_COLOR, TFT_EC11_WHITE);
   }
 }
 
-//-- Centre-zero bar of the given height carrying only its centre zero
-//-- label; the integer scale labels of the ladder sit in the watt row below
-//-- the bar (see drawPowerRow). The whole track keeps PANEL_BAR_MARGIN
-//-- pixels away from both panel edges, so even a full-scale bar never
-//-- touches the border.
-static void drawBar(int y, int panelWidth, float watts, uint16_t scale, int barHeight)
+//-- Centre-zero bar of the given height starting at trackX and carrying
+//-- only its centre zero label; the integer scale labels of the ladder sit
+//-- in the watt row below the bar (see drawPowerRow). The whole track
+//-- keeps PANEL_BAR_MARGIN pixels from the panel edges, so even a
+//-- full-scale bar never touches the border.
+static void drawBar(int y, int trackX, int trackWidth, float watts, uint16_t scale, int barHeight)
 {
-  int trackX = PANEL_BAR_MARGIN;
-  int trackWidth = panelWidth - 2 * PANEL_BAR_MARGIN;
   int mid = trackX + trackWidth / 2;
   int halfSpan = trackWidth / 2 - 1;
   int labelY = y + (barHeight - FONT_VALUE_PX) / 2;
@@ -453,74 +470,113 @@ static void drawBar(int y, int panelWidth, float watts, uint16_t scale, int barH
   }
 
   //-- The zero label stays inside the bar at the centre tick.
-  drawCenteredText(labelY, panelWidth, "0", FONT_VALUE_PX, PANEL_BAR_BG, PANEL_TICK_COLOR);
+  int labelWidth = fontAdvancePx(FONT_VALUE_PX);
+  tft_ec11_draw_text_px(mid - labelWidth / 2, labelY, "0", FONT_VALUE_PX, PANEL_BAR_BG,
+                        PANEL_TICK_COLOR);
 
   //-- The centre tick stays on top so the zero label never covers it.
   tft_ec11_fill_rect(mid - 1, y, 2, barHeight, PANEL_TICK_COLOR);
 }
 
-static void drawPowerRow(int index, float watts, float amps, float volts, int y, int panelWidth,
-                         int rowHeight, uint16_t scale)
+//-- One PHASE LOAD row. The three phase rows carry no header band any
+//-- more: the channel label stands left of the bar and the import or
+//-- export watts of the phase under it. The total row keeps its header
+//-- band (row name left, absolute current and voltage right), its bar and
+//-- the row under it carrying the integer scale labels beside the import
+//-- or export watts. Every bar track starts right of the label column so
+//-- all centre ticks line up; the track keeps PANEL_BAR_MARGIN pixels from
+//-- the panel edges.
+static void drawPowerRow(int index, float watts, float amps, float volts, int y, int rowHeight,
+                         int panelWidth, uint16_t scale, bool isTotal)
 {
-  char text[24];
-  int textY = y + (PANEL_HEADER_H - FONT_HEADER_ROW_PX) / 2;
-  int wattY = y + rowHeight - PANEL_WATT_H;
-  int wattTextY = wattY + (PANEL_WATT_H - FONT_WATT_PX) / 2;
-  int scaleTextY = wattY + (PANEL_WATT_H - FONT_VALUE_PX) / 2;
+  char text[32];
+  int trackX = PANEL_EDGE_MARGIN + 2 * fontAdvancePx(FONT_HEADER_ROW_PX) + 8;
+  int trackWidth = panelWidth - PANEL_BAR_MARGIN - trackX;
+  int contentHeight = PANEL_BAR_H + 2 + FONT_WATT_PX;
+  int barY = isTotal ? y + FONT_HEADER_ROW_PX : y + (rowHeight - contentHeight) / 2;
+  int wattY = barY + PANEL_BAR_H + 2;
 
-  //-- The whole row body is white: the header band, the bar margins and the
-  //-- strip under the bar never show the cleared black background.
+  //-- The whole row body is white: the bar margins and the strip under the
+  //-- bar never show the cleared black background.
   tft_ec11_fill_rect(0, y, panelWidth, rowHeight, TFT_EC11_WHITE);
 
-  //-- Header band on the white body: the channel label left (where the
-  //-- current used to stand) and the absolute current right before the
-  //-- voltage, all in the 16 px face in black on white. The amperage always
-  //-- reads as a magnitude, never with a sign.
+  if (isTotal)
+  {
+    //-- Header band of the total row: row name left and the absolute
+    //-- current right before the voltage, in the 17 px face in black on
+    //-- white. The amperage always reads as a magnitude, never with a sign.
+    drawLeftText(y, phaseLabels[index], FONT_HEADER_ROW_PX, TFT_EC11_WHITE, TFT_EC11_BLACK);
 
-  drawLeftText(textY, phaseLabels[index], FONT_HEADER_ROW_PX, TFT_EC11_WHITE, TFT_EC11_BLACK);
+    snprintf(text, sizeof text, "%.1fA  %.1fV", (double)fabsf(amps), (double)volts);
+    drawRightAlignedText(y, panelWidth, text, PANEL_EDGE_MARGIN, FONT_HEADER_ROW_PX, TFT_EC11_WHITE,
+                         TFT_EC11_BLACK);
+  }
+  else
+  {
+    //-- Channel label left of the bar (L1..L3); the total row names
+    //-- itself in its header band instead of a bar label.
+    drawLeftText(barY, phaseLabels[index], FONT_HEADER_ROW_PX, TFT_EC11_WHITE, TFT_EC11_BLACK);
+  }
 
-  snprintf(text, sizeof text, "%.1fA  %.1fV", (double)fabsf(amps), (double)volts);
-  drawRightAlignedText(textY, panelWidth, text, PANEL_EDGE_MARGIN, FONT_HEADER_ROW_PX,
-                       TFT_EC11_WHITE, TFT_EC11_BLACK);
+  drawBar(barY, trackX, trackWidth, watts, scale, PANEL_BAR_H);
 
-  drawBar(y + PANEL_BAR_Y, panelWidth, watts, scale, PANEL_BAR_H);
+  //-- Under every bar the import or export watts of that row: the direction
+  //-- word of the net flow (consumption red, feed-in green, a measured zero
+  //-- black) with the unsigned watt figure, centred under the bar track.
+  if (watts < -0.049f)
+  {
+    snprintf(text, sizeof text, "Import %.1f W", (double)fabsf(watts));
+  }
+  else if (watts > 0.049f)
+  {
+    snprintf(text, sizeof text, "Export %.1f W", (double)fabsf(watts));
+  }
+  else
+  {
+    snprintf(text, sizeof text, "%.1f W", (double)fabsf(watts));
+  }
 
-  //-- Full-width clear behind the watt row so a previous wider label never
-  //-- leaves ghost pixels behind.
-  tft_ec11_fill_rect(0, wattY, panelWidth, PANEL_WATT_H, TFT_EC11_WHITE);
+  int wattTextWidth = (int)strlen(text) * fontAdvancePx(FONT_WATT_PX);
+  int wattTextX = trackX + (trackWidth - wattTextWidth) / 2;
 
-  //-- The integer scale labels of the ladder sit under the bar, on both
-  //-- sides of the watt value and lined up with the bar edges.
-  snprintf(text, sizeof text, "-%" PRIu16, scale);
-  tft_ec11_draw_text_px(PANEL_BAR_MARGIN, scaleTextY, text, FONT_VALUE_PX, TFT_EC11_WHITE,
-                        PANEL_TICK_COLOR);
+  if (wattTextX < 0)
+  {
+    wattTextX = 0;
+  }
 
-  snprintf(text, sizeof text, "%" PRIu16, scale);
-  drawRightAlignedText(scaleTextY, panelWidth, text, PANEL_BAR_MARGIN, FONT_VALUE_PX,
-                       TFT_EC11_WHITE, PANEL_TICK_COLOR);
+  tft_ec11_draw_text_px(wattTextX, wattY, text, FONT_WATT_PX, TFT_EC11_WHITE,
+                        signedValueColor(watts));
 
-  snprintf(text, sizeof text, "%.1f Watt", (double)watts);
-  drawCenteredText(wattTextY, panelWidth, text, FONT_WATT_PX, TFT_EC11_WHITE,
-                   signedValueColor(watts));
+  //-- The integer scale labels of the ladder sit in the total row only,
+  //-- beside the watt figure and lined up with the bar track edges.
+  if (isTotal)
+  {
+    snprintf(text, sizeof text, "-%" PRIu16, scale);
+    tft_ec11_draw_text_px(trackX, wattY, text, FONT_VALUE_PX, TFT_EC11_WHITE, PANEL_TICK_COLOR);
 
-  //-- Thin divider under the row keeps the four white rows apart.
+    snprintf(text, sizeof text, "%" PRIu16, scale);
+    drawRightAlignedText(wattY, panelWidth, text, PANEL_BAR_MARGIN, FONT_VALUE_PX, TFT_EC11_WHITE,
+                         PANEL_TICK_COLOR);
+  }
+
+  //-- Thin divider under the row keeps the rows apart.
   tft_ec11_fill_rect(PANEL_EDGE_MARGIN, y + rowHeight - 1, panelWidth - 2 * PANEL_EDGE_MARGIN, 1,
                      PANEL_BAR_BG);
 }
 
-//-- Light blue status row at the very bottom of every screen: only the
-//-- telegram counters, left aligned — the accepted telegrams and the ones
-//-- received but rejected as erroneous. No date/time and no button hints.
+//-- Dark blue status row at the very bottom of every screen: only the
+//-- accepted telegram count, left aligned in white. The rejected counter
+//-- stays on the SYSTEM INFO (Reception) screen instead. No date/time and
+//-- no button hints.
 static void drawStatusLine(int panelWidth, int panelHeight)
 {
   int y = panelHeight - PANEL_STATUS_H;
   int textY = y + (PANEL_STATUS_H - FONT_STAMP_PX) / 2;
   char status[BOARD_TEXT_MAX + 24];
 
-  //-- The accepted-telegram label stays abbreviated (`Tel.`); the 16 px
-  //-- face keeps both counters whole at realistic digit counts.
-  snprintf(status, sizeof status, "Tel. %" PRIu32 " | Err. %" PRIu32, board.panel.acceptedCount,
-           board.panel.rejectedCount);
+  //-- The accepted-telegram label reads `Telgrms`; the 16 px face keeps the
+  //-- whole count at realistic digit counts.
+  snprintf(status, sizeof status, "Telgrms %" PRIu32, board.panel.acceptedCount);
 
   int maxChars = (panelWidth - 2 * PANEL_EDGE_MARGIN) / fontAdvancePx(FONT_STAMP_PX);
 
@@ -530,7 +586,7 @@ static void drawStatusLine(int panelWidth, int panelHeight)
   }
 
   tft_ec11_fill_rect(0, y, panelWidth, PANEL_STATUS_H, PANEL_HEADING_COLOR);
-  drawLeftText(textY, status, FONT_STAMP_PX, PANEL_HEADING_COLOR, TFT_EC11_BLACK);
+  drawLeftText(textY, status, FONT_STAMP_PX, PANEL_HEADING_COLOR, TFT_EC11_WHITE);
 }
 
 static void drawPanel(void)
@@ -539,7 +595,9 @@ static void drawPanel(void)
   uint16_t scale = loggerBoardPickPowerScale(snapshot);
   int width = (int)tft_ec11_width();
   int height = (int)tft_ec11_height();
-  int rowHeight = (height - PANEL_TITLE_H - PANEL_STATUS_H) / PANEL_ROWS;
+  int bodyTop = PANEL_TITLE_H;
+  int bodyHeight = height - PANEL_TITLE_H - PANEL_STATUS_H;
+  int phaseRowHeight = (bodyHeight - PANEL_TOTAL_ROW_H) / 3;
 
   //-- The heading row prints the screen name left and the screen function
   //-- right; the meter date/time travels on the status row instead.
@@ -547,12 +605,13 @@ static void drawPanel(void)
 
   for (int row = 0; row < PANEL_ROWS; row++)
   {
-    int y = PANEL_TITLE_H + row * rowHeight;
+    int y = bodyTop + row * phaseRowHeight;
+    int rowHeight = (row < 3) ? phaseRowHeight : bodyHeight - 3 * phaseRowHeight;
     float watts = (row < 3) ? snapshot->phaseWatts[row] : snapshot->totalWatts;
     float amps = (row < 3) ? snapshot->phaseAmps[row] : snapshot->totalAmps;
     float volts = (row < 3) ? snapshot->phaseVolts[row] : snapshot->totalVolts;
 
-    drawPowerRow(row, watts, amps, volts, y, width, rowHeight, scale);
+    drawPowerRow(row, watts, amps, volts, y, rowHeight, width, scale, (row == PANEL_ROWS - 1));
   }
 
   drawStatusLine(width, height);
@@ -580,16 +639,61 @@ static int bigValueHeight(const char* text, int availableWidth, int availableHei
   return exposedHeights[0];
 }
 
+//-- Blit one 90 px digit bitmap of the PHASE POWER value: the bits are
+//-- packed one per pixel (rows MSB first), so every horizontal run of lit
+//-- bits becomes one fill-rect through the component primitive.
+static void drawBigDigit(int x, int y, char digit, uint16_t color)
+{
+  int index = digit - '0';
+
+  if ((index < 0) || (index >= BOARD_BIG_DIGIT_COUNT))
+  {
+    return;
+  }
+
+  for (int row = 0; row < BOARD_BIG_DIGIT_CELL_H; row++)
+  {
+    const uint8_t* rowBits = &boardBigDigitBits[index][row * BOARD_BIG_DIGIT_ROW_BYTES];
+    int column = 0;
+
+    while (column < BOARD_BIG_DIGIT_CELL_W)
+    {
+      while ((column < BOARD_BIG_DIGIT_CELL_W) &&
+             !((rowBits[column >> 3] >> (7 - (column & 7))) & 1u))
+      {
+        column++;
+      }
+
+      int runStart = column;
+
+      while ((column < BOARD_BIG_DIGIT_CELL_W) &&
+             ((rowBits[column >> 3] >> (7 - (column & 7))) & 1u))
+      {
+        column++;
+      }
+
+      if (column > runStart)
+      {
+        tft_ec11_fill_rect(x + runStart, y + row, column - runStart, 1, color);
+      }
+    }
+  }
+}
+
 //-- Phase power screen: one per phase plus the total. The channel shows
 //-- only its active direction on the white body: the word Import (net
 //-- delivered, red) or Export (net returned, green) left aligned just under
-//-- the heading row, the watts of that direction as the 30 px face value
-//-- with the unit W behind it (never signed, the direction word carries
-//-- the sign; the height steps down through the exposed sizes only when
-//-- the text would not fit), and the running cost of
+//-- the heading row in the 20 px face — the total screen reads Total in
+//-- black instead — the watts of that direction (never signed, the
+//-- direction word carries the sign) as 90 px digit bitmaps — three times
+//-- the largest exposed face of the text engine — with the unit W behind
+//-- them at the 30 px face on the same baseline, the whole value optically
+//-- centred in the display body (the digit ink block sits exactly on the
+//-- body centre; it steps down to one 30 px face string when the digits
+//-- would not fit), and the running cost of
 //-- exactly that channel's flow — its own kilowatts times the direction's
-//-- price per kWh — as a plain black line above the status row; no frames
-//-- anywhere.
+//-- price per kWh — as a plain black 19 px line above the status row; no
+//-- frames anywhere.
 static void drawPhasePowerView(BoardScreen screen)
 {
   const loggerPowerSnapshot* snapshot = &board.panel;
@@ -607,6 +711,10 @@ static void drawPhasePowerView(BoardScreen screen)
   uint16_t directionColor = (shownWatts <= 0.0f)
                                 ? TFT_EC11_BLACK
                                 : (isImport ? PANEL_CONSUME_COLOR : PANEL_PRODUCE_COLOR);
+  //-- The total screen names its channel instead of a direction: Total in
+  //-- black, the neutral colour every total label on the panel carries.
+  const char* directionLabel = isTotal ? "Total" : (isImport ? "Import" : "Export");
+  uint16_t labelColor = isTotal ? TFT_EC11_BLACK : directionColor;
   //-- The direction word sits a little lower than right under the header.
   int labelY = PANEL_TITLE_H + 12;
   int costY = height - PANEL_STATUS_H - FONT_COST_PX - 4;
@@ -636,26 +744,56 @@ static void drawPhasePowerView(BoardScreen screen)
   tft_ec11_fill_rect(0, PANEL_TITLE_H, width, height - PANEL_TITLE_H - PANEL_STATUS_H,
                      TFT_EC11_WHITE);
 
-  drawLeftText(labelY, isImport ? "Import" : "Export", FONT_DIRECTION_PX, TFT_EC11_WHITE,
-               directionColor);
+  drawLeftText(labelY, directionLabel, FONT_DIRECTION_PX, TFT_EC11_WHITE, labelColor);
 
-  snprintf(text, sizeof text, "%.0f W", (double)shownWatts);
+  //-- The value is optically centred in the display body: the ink block of
+  //-- the 90 px digit bitmaps (the rows the generator measured, not the
+  //-- full cell with its empty rows) sits exactly on the body centre, the
+  //-- unit W at the 30 px face shares the baseline of the digits; the whole
+  //-- value only steps down to one 30 px face string when the digits would
+  //-- not fit.
+  int bodyTop = PANEL_TITLE_H;
+  int bodyHeight = height - PANEL_TITLE_H - PANEL_STATUS_H;
+  char valueText[16];
+  int digitCount = 0;
+  int unitAdvance = fontAdvancePx(FONT_UNIT_PX);
+  int bigValueWidth = 0;
 
-  //-- The value sits between the direction word and the cost line at the
-  //-- largest exposed face that fits (the 30 px face in practice; it only
-  //-- steps down when the text would not fit there).
-  int valueTop = labelY + FONT_DIRECTION_PX + 6;
-  int valueBottom = costY - 6;
-  int valueHeight = bigValueHeight(text, width - 2 * PANEL_EDGE_MARGIN, valueBottom - valueTop);
-  int valueY = valueTop + (valueBottom - valueTop - valueHeight) / 2;
-  int valueX = (width - (int)strlen(text) * fontAdvancePx(valueHeight)) / 2;
+  snprintf(valueText, sizeof valueText, "%.0f", (double)shownWatts);
+  digitCount = (int)strlen(valueText);
+  bigValueWidth = digitCount * BOARD_BIG_DIGIT_CELL_W + 2 * unitAdvance;
 
-  if (valueX < 0)
+  if ((bigValueWidth <= width - 2 * PANEL_EDGE_MARGIN) && (BOARD_BIG_DIGIT_CELL_H <= bodyHeight))
   {
-    valueX = 0;
-  }
+    int valueX = (width - bigValueWidth) / 2;
+    int inkCenter = (BOARD_BIG_DIGIT_INK_TOP + BOARD_BIG_DIGIT_INK_BOTTOM + 1) / 2;
+    int cellY = bodyTop + bodyHeight / 2 - inkCenter;
+    int baselineY = cellY + BOARD_BIG_DIGIT_BASELINE;
 
-  tft_ec11_draw_text_px(valueX, valueY, text, valueHeight, TFT_EC11_WHITE, directionColor);
+    if (valueX < 0)
+    {
+      valueX = 0;
+    }
+
+    for (int index = 0; index < digitCount; index++)
+    {
+      drawBigDigit(valueX + index * BOARD_BIG_DIGIT_CELL_W, cellY, valueText[index],
+                   directionColor);
+    }
+
+    tft_ec11_draw_text_px(valueX + digitCount * BOARD_BIG_DIGIT_CELL_W,
+                          baselineY - fontAscentPx(FONT_UNIT_PX), " W", FONT_UNIT_PX,
+                          TFT_EC11_WHITE, directionColor);
+  }
+  else
+  {
+    snprintf(text, sizeof text, "%.0f W", (double)shownWatts);
+
+    int valueHeight = bigValueHeight(text, width - 2 * PANEL_EDGE_MARGIN, bodyHeight);
+    int valueY = bodyTop + (bodyHeight - valueHeight) / 2;
+
+    drawCenteredText(valueY, width, text, valueHeight, TFT_EC11_WHITE, directionColor);
+  }
 
   //-- The cost line is the money rate of this channel's own flow: its
   //-- kilowatts times the price per kWh of the shown direction (import
@@ -671,7 +809,7 @@ static void drawPhasePowerView(BoardScreen screen)
   drawStatusLine(width, height);
 }
 
-//-- Line pitch of the system information screens: the 16 px cell plus a
+//-- Line pitch of the system information screens: the 17 px cell plus a
 //-- small gap, so every line stays on its own row.
 #define SYSTEM_LINE_PITCH 20
 
@@ -717,7 +855,7 @@ static void drawSystemKeyValue(int* y, int panelWidth, int labelColumn, const ch
 
 //-- System information screen one: the telegram counters and the P1 input
 //-- facts (country, profile and both polarities), every line title case in
-//-- the 16 px face; the colons sit on one shared label column (the longest
+//-- the 17 px face; the colons sit on one shared label column (the longest
 //-- label is "Rx Polarity").
 static void drawSystemTelegramView(void)
 {
@@ -758,7 +896,7 @@ static void drawSystemTelegramView(void)
 }
 
 //-- System information screen two: the meter date and time as their own
-//-- facts and the network, every line title case in the 16 px face; the
+//-- facts and the network, every line title case in the 17 px face; the
 //-- colons sit on one shared label column (the longest label is "Meter
 //-- Date"). The panel's meter time arrives as "DD-MM-YYYY HH:MM" and is
 //-- split at the space into the date and the clock, so neither value ever
@@ -801,7 +939,7 @@ static void drawSystemNetworkView(void)
 }
 
 //-- System information screen three: the device facts, every line title
-//-- case in the 16 px face; the colons sit on one shared label column (the
+//-- case in the 17 px face; the colons sit on one shared label column (the
 //-- longest label is "Firmware"). The screen name itself is already in the
 //-- heading row, so it is not repeated as a body section.
 static void drawSystemDeviceView(void)
