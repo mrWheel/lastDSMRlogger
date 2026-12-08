@@ -603,6 +603,17 @@
              pending use edits the operator can still review, correct or
              discard before [Save]. -->
         <button id="ringEditFillGaps" type="button" disabled>Fill gaps</button>
+        <!-- [Add Tariffs] fills the three period amounts of every record
+             that stores none (all three EUR amounts zero), for whichever
+             ring is loaded (Hours, Days or Months): the record's own
+             usage — its readings minus the immediately older row's — times
+             the fixed tariff prices from Settings (Tariff 1/2 Delivered
+             and Received, Tariff Gas), each register priced with its own
+             rate. The amounts enter as ordinary pending edits; records
+             that already carry amounts, records with pending amount edits
+             of their own, the locked newest record and the oldest row (no
+             older baseline) are left alone and reported. -->
+        <button id="ringEditAddTariffs" type="button" disabled>Add Tariffs</button>
         <!-- Toolbar twin of the [Save] button below the table: same
              control (identical label and enabled state, one handler), so
              the Save — and its [Are you sure?] second press — is reachable

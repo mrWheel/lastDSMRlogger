@@ -17,7 +17,7 @@
 //-- Library version. Kept in exactly one place; the version travels with the
 //-- source file headers (Date/Build) and with idf_component.yml. Callers read
 //-- it through piggyBackVersion().
-static const char* PROG_VERSION = "v1.7.2";
+static const char* PROG_VERSION = "v1.7.4";
 
 static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t s_panel;

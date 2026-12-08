@@ -25,7 +25,7 @@ extern "C"
 #define TFT_TEXT_MAX_HEIGHT_PX 40
 
   //-- Create the FreeType library handle and install the default font
-  //-- sources (the embedded DejaVu Sans Mono pair when
+  //-- sources (the embedded DejaVu Sans Mono Bold face when
   //-- CONFIG_TFT_EC11_FONT_EMBED). Idempotent; every other engine call
   //-- initialises lazily as well, so metrics queries keep working before
   //-- tft_ec11_init() as the public API documents.
@@ -48,7 +48,7 @@ extern "C"
 
   //-- Monospaced advance and vertical metrics of one pixel height and style.
   //-- Height must lie in the public pixel range and be calibratable; the
-  //-- advance is the same for both styles of one height (aligned tables).
+  //-- advance is the calibrated advance of the style's face at that height.
   esp_err_t piggy_text_metrics(int height_px, tft_ec11_font_style_t style,
                                tft_ec11_font_metrics_t* out);
 

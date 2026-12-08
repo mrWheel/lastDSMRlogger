@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.h - on-device TFT debug lines and user screens
-//-- Date: 2026-12-08 · Build: 23
+//-- Date: 2026-12-08 · Build: 24
 //--
 //-- Before the first telegram the TFT shows debug lines describing what the
 //-- device is doing: the active browser screen name, telegram reception on
@@ -23,7 +23,7 @@
 //-- status row at the bottom carrying the accepted telegram counter only
 //-- (`Telgrms <n>`, in white) and a fully
 //-- white body; every text is drawn through the component's FreeType
-//-- pixel-height API (Regular face), all
+//-- pixel-height API (Bold face), all
 //-- texts are English and no line wraps. The rotary encoder is the only
 //-- means to browse the screens; the AUX button never switches a screen, it
 //-- only lights a dark panel, and every event on any button restarts the
@@ -182,7 +182,7 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- and ends with a dark blue status row in the 16 px face carrying the
 //-- accepted telegram counter only (`Telgrms <n>`, in white); the body
 //-- stays fully white. Every text on every screen is drawn through the
-//-- component's FreeType pixel-height API (tft_ec11_draw_text_px, Regular
+//-- component's FreeType pixel-height API (tft_ec11_draw_text_px, Bold
 //-- face, exposed sizes 16..30 px) except the 90 px watt digits of the
 //-- PHASE POWER screens, which blit the embedded bitmaps of
 //-- board_big_digits. The PHASE LOAD screen shows a

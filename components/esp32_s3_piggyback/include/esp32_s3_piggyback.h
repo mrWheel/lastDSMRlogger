@@ -83,7 +83,7 @@ extern "C"
 //-- 27..29 -> 30); a height outside the 12..30 px request range returns
 //-- ESP_ERR_INVALID_ARG.
 //-- All text is rendered by the FreeType backend from the DejaVu Sans Mono
-//-- Regular face (see tft_ec11_font_style_t).
+//-- Bold face (see tft_ec11_font_style_t).
 //-- Every character of one height shares its baseline, cell height and
 //-- monospaced advance (the advance includes the spacing columns). The cell
 //-- includes room for ascents, accents and descenders: g j p q y and , ;
@@ -102,9 +102,10 @@ extern "C"
 #define TFT_EC11_FONT_HEIGHT_COUNT_PX 9
 #define TFT_EC11_FONT_HEIGHTS_PX {16, 17, 18, 19, 20, 22, 24, 26, 30}
 
-  //-- FreeType styles of the reference monospaced family. Only Regular
-  //-- exists; the enum is kept so the style-aware entry points keep their
-  //-- signature.
+  //-- FreeType styles of the reference monospaced family. Only one style
+  //-- exists and it renders the DejaVu Sans Mono Bold face; the enumerator
+  //-- name (Regular) is unchanged so the style-aware entry points keep
+  //-- their signature and existing applications keep working untouched.
   typedef enum
   {
     TFT_EC11_FONT_STYLE_REGULAR = 0,
@@ -155,7 +156,7 @@ extern "C"
   } tft_ec11_font_metrics_t;
 
   //-- Query the monospaced advance, cell height and vertical metrics of one
-  //-- pixel height (Regular style). A requestable height that is not one of
+  //-- pixel height (the shipped face). A requestable height that is not one of
   //-- the exposed sizes reports the metrics of the height it snaps up to
   //-- (cell_height_px is the snapped height). Works before tft_ec11_init().
   //-- Returns ESP_ERR_INVALID_ARG for
@@ -164,7 +165,7 @@ extern "C"
   //-- the style cannot be opened.
   esp_err_t tft_ec11_get_font_metrics_px(int height_px, tft_ec11_font_metrics_t* metrics);
 
-  //-- Same metrics for one explicit style (only Regular exists).
+  //-- Same metrics for one explicit style (only the single style exists).
   esp_err_t tft_ec11_get_font_metrics_style_px(int height_px, tft_ec11_font_style_t style,
                                                tft_ec11_font_metrics_t* metrics);
 
@@ -193,7 +194,7 @@ extern "C"
   esp_err_t tft_ec11_draw_text_px(int x, int y, const char* text, int height_px,
                                   uint16_t background, uint16_t foreground);
 
-  //-- Pixel-height drawing with an explicit style (only Regular exists).
+  //-- Pixel-height drawing with an explicit style (only the single style exists).
   esp_err_t tft_ec11_draw_text_style_px(int x, int y, const char* text, int height_px,
                                         tft_ec11_font_style_t style, uint16_t background,
                                         uint16_t foreground);

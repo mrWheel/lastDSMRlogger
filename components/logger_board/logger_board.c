@@ -1,13 +1,13 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.c - on-device TFT debug lines and user screens
-//-- Date: 2026-12-08 · Build: 33
+//-- Date: 2026-12-08 · Build: 34
 //--
 //-- Everything is drawn through the documented API of the esp32_s3_piggyback
 //-- component: tft_ec11_init once, then filled rectangles and fixed-width
 //-- text. Every text on every screen is drawn through the component's
-//-- FreeType pixel-height API in its Regular face (component v1.7.2:
-//-- exposed cell sizes 16..30 px, no bold face any more).
+//-- FreeType pixel-height API in its single face (component v1.7.4:
+//-- DejaVu Sans Mono Bold, exposed cell sizes 16..30 px).
 //-- The component inputs are started so a small poll task can act on
 //-- the AUX button, the encoder and the idle display time-out. Drawing is
 //-- serialized with a mutex because WiFi callbacks, the receive task and the
@@ -148,7 +148,7 @@ static const char* tag = "loggerBoard";
 #define PANEL_BAR_MARGIN 6
 
 //-- All panel text uses the documented pixel-height API of the component:
-//-- tft_ec11_draw_text_px() renders the DejaVu Sans Mono Regular face
+//-- tft_ec11_draw_text_px() renders the DejaVu Sans Mono Bold face
 //-- through FreeType at a requested cell height of 12..30 physical pixels,
 //-- snapping up to the exposed sizes 16, 17, 18, 19, 20, 22, 24, 26 and
 //-- 30 px; the cell is exactly that tall and the monospaced advance
@@ -162,8 +162,8 @@ static const char* tag = "loggerBoard";
 //-- exposed size. The watt digits of the phase power value are three
 //-- times that size (90 px) and draw from the embedded digit bitmaps of
 //-- board_big_digits instead, because the text engine stops at 30 px. The
-//-- component has no bold face any more (v1.7.2 removed it); every text
-//-- draws in Regular.
+//-- component's single face is DejaVu Sans Mono Bold (since v1.7.4); every
+//-- text draws in it.
 #define FONT_TITLE_PX 16
 #define FONT_STAMP_PX 16
 #define FONT_VALUE_PX 17
@@ -172,7 +172,7 @@ static const char* tag = "loggerBoard";
 #define FONT_UNIT_PX 30
 
 //-- The cost line of the phase power screens uses the 19 px face; the
-//-- system information screens keep the 17 px face. The FreeType Regular
+//-- system information screens keep the 17 px face. The FreeType Bold
 //-- face spells true lowercase at every exposed height, so "Cost kWh.
 //-- EUR ..." reads exactly as written.
 #define FONT_COST_PX 19
@@ -386,7 +386,7 @@ static int fontAscentPx(int height_px)
 
 //-- All panel text goes through the component's FreeType pixel-height
 //-- rendering: tft_ec11_draw_text_px() clears exactly the cells the text
-//-- occupies and paints the Regular face, so the advance and the cell
+//-- occupies and paints the Bold face, so the advance and the cell
 //-- height stay exactly what tft_ec11_get_font_metrics_px() reports.
 static void drawLeftText(int y, const char* text, int height_px, uint16_t background,
                          uint16_t foreground)

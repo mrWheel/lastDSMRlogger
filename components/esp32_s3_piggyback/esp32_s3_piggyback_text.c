@@ -1,7 +1,7 @@
 //-- FreeType text engine for the ESP32-S3 Piggyback component.
 //--
-//-- One FreeType library instance owns the Regular face (DejaVu Sans Mono
-//-- by default, flash-embedded or opened from a mounted VFS path). Every
+//-- One FreeType library instance owns the Bold face (DejaVu Sans Mono
+//-- Bold by default, flash-embedded or opened from a mounted VFS path). Every
 //-- public text entry point of the component routes through this engine.
 //-- The public size is the exact cell height in physical TFT pixels: for
 //-- each height the engine calibrates the largest hinted pixel size whose
@@ -22,8 +22,8 @@
 //-- Linker-provided flash-mapped copies of the assets embedded by the
 //-- component's CMakeLists.txt. FT_New_Memory_Face() reads them in place;
 //-- they stay valid for the whole face lifetime.
-extern const uint8_t tft_font_embed_regular_start[] asm("_binary_dejavu_sans_mono_regular_start");
-extern const uint8_t tft_font_embed_regular_end[] asm("_binary_dejavu_sans_mono_regular_end");
+extern const uint8_t tft_font_embed_bold_start[] asm("_binary_dejavu_sans_mono_bold_start");
+extern const uint8_t tft_font_embed_bold_end[] asm("_binary_dejavu_sans_mono_bold_end");
 #endif
 
 //-- Lowest pixel size the calibration search tries; below it the declared
@@ -201,8 +201,8 @@ static esp_err_t ensure_context(void)
 #if CONFIG_TFT_EC11_FONT_EMBED
 static esp_err_t open_embedded_face(FT_Face* out)
 {
-  const uint8_t* start = tft_font_embed_regular_start;
-  const uint8_t* end = tft_font_embed_regular_end;
+  const uint8_t* start = tft_font_embed_bold_start;
+  const uint8_t* end = tft_font_embed_bold_end;
   long length = (long)(end - start);
   if (length <= 0)
   {

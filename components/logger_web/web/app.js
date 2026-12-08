@@ -168,7 +168,7 @@ function bindElements()
                "ringFileState", "refreshRingFile", "ringFileTable", "ringFileKeyHeader",
                "ringEditState", "ringEditHint", "ringEditTableWrap", "ringEditTable",
                "ringEditKeyHeader", "ringEditLoad", "ringEditCancel", "ringEditSave",
-               "ringEditSaveTop", "ringEditFillGaps",
+               "ringEditSaveTop", "ringEditFillGaps", "ringEditAddTariffs",
                "hoursGraphState", "refreshHoursGraph", "hoursGraphCanvas",
                "hoursGraphCanvasWrap", "hoursGraphTableWrap", "hoursGraphTable",
                "daysGraphState", "refreshDaysGraph", "daysGraphCanvas",
@@ -2616,6 +2616,16 @@ function renderRingFileList(message)
 // periods below it (the spread simply stops there). [Fill gaps] then
 // spreads over the checked rows only, the high reading above them staying
 // the anchor as always.
+//
+// [Add Tariffs] answers the records the store never priced: when a record
+// holds no tariff amounts at all (all three EUR amounts zero), the button
+// fills its three amounts heuristically for whichever ring is loaded
+// (Hours, Days or Months) — the record's own usage (its readings minus the
+// immediately older row's) times the fixed tariff prices from Settings,
+// each register priced with its own rate — as ordinary pending amount
+// edits. Records that already carry amounts (history is never repriced),
+// the locked newest record and the oldest row (no older baseline) are left
+// alone and reported.
 
 // Wire names of the five channels' consumption edits and the three period
 // amounts (the typed API's keys), in payload order.
@@ -3088,6 +3098,112 @@ function ringEditPlanGapFills(snapshot, rebuilt, selection)
   return {fills: fills, skipped: skipped};
 }
 
+// Plans the [Add Tariffs] pass over the current candidate: every record
+// that stores no tariff amounts at all (all three EUR amounts zero) is
+// valued heuristically with the fixed tariff prices from Settings — the
+// record's own usage times the price of its own register, the same pair
+// difference the store values a blank amount with when it imports a csv:
+//   Import € = used T1 × Tariff 1 Delivered + used T2 × Tariff 2 Delivered
+//   Export € = returned T1 × Tariff 1 Received + returned T2 × Tariff 2 Received
+//   Gas €    = gas m³ × Tariff Gas
+// for whichever ring is loaded (Hours, Days or Months): the usage is the
+// record's readings minus the immediately older row's readings, clamped at
+// zero (counters never fall), taken from the rebuilt draft readings so a
+// pending consumption edit is priced too. Records that already carry
+// amounts (history is never repriced), records with pending amount edits
+// of their own, the locked newest (open-period) record and the oldest row
+// (no older baseline) are left alone and reported. Pure — it reads the
+// draft values and writes nothing, returning {fills: [{index, amounts,
+// changed}], skipped: [{index, reason}]} so the pass is reviewable in
+// tests.
+function ringEditPlanTariffFills(snapshot, draft, rebuilt, settings)
+{
+  const count = snapshot.records.length;
+  const digits = RINGS[snapshot.ring].digits;
+  const fills = [];
+  const skipped = [];
+
+  for (let index = 0; index < count; index++)
+  {
+    const record = snapshot.records[index];
+    const rowDraft = draft.rows[String(record.key)];
+
+    //-- A record carries tariffs when any of its three stored amounts is
+    //-- non-zero: only the records with none are filled.
+    if (record.amounts.some((amount) => Math.abs(amount) >= 0.005))
+    {
+      continue;
+    }
+
+    if (ringEditIsLockedRow(snapshot, index))
+    {
+      skipped.push({index: index,
+                    reason: formatRingKey(record.key, digits) +
+                            ": the locked newest (open-period) record is recalculated by " +
+                            "the logger"});
+      continue;
+    }
+
+    if (index === count - 1)
+    {
+      skipped.push({index: index,
+                    reason: formatRingKey(record.key, digits) +
+                            ": the oldest record has no older baseline to derive its usage " +
+                            "from"});
+      continue;
+    }
+
+    if ((rowDraft !== undefined) && (Object.keys(rowDraft.amounts).length > 0))
+    {
+      skipped.push({index: index,
+                    reason: formatRingKey(record.key, digits) +
+                            ": already carries pending amount edits"});
+      continue;
+    }
+
+    //-- The record's own usage per channel: the pair difference towards
+    //-- the immediately older row, clamped at zero.
+    const used = [];
+
+    for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+    {
+      const delta = rebuilt.readings[index][channel] - rebuilt.readings[index + 1][channel];
+
+      used.push(Math.max(0.0, delta));
+    }
+
+    //-- Each register prices with its own fixed rate (a dual-register
+    //-- meter's T2 energy never rides the T1 rate), rounded to EUR cents.
+    const amounts =
+    [
+      Math.round((used[0] * settings.tariff1ImportPricePerKwh +
+                  used[1] * settings.tariff2ImportPricePerKwh) * 100.0) / 100.0,
+      Math.round((used[2] * settings.tariff1ExportPricePerKwh +
+                  used[3] * settings.tariff2ExportPricePerKwh) * 100.0) / 100.0,
+      Math.round(used[4] * settings.tariffGasPricePerM3 * 100.0) / 100.0,
+    ];
+
+    //-- An amount that computes to what the record already stores is no
+    //-- edit at all; a record whose three amounts all stay is left alone.
+    const changed = [];
+
+    for (let amount = 0; amount < amounts.length; amount++)
+    {
+      if (Math.abs(amounts[amount] - record.amounts[amount]) >= 0.005)
+      {
+        changed.push(amount);
+      }
+    }
+
+    if (changed.length > 0)
+    {
+      fills.push({index: index, amounts: amounts, changed: changed});
+    }
+  }
+
+  return {fills: fills, skipped: skipped};
+}
+
 // Reads the gap selection of a fresh snapshot (built at [Load], the moment
 // the empty periods are constated): every row an [Fill gaps] pass would
 // move — a run's rows between two correct readings, on any channel that
@@ -3362,6 +3478,7 @@ function ringEditShowEmpty(message)
   el.ringEditLoad.disabled = false;
   el.ringEditCancel.disabled = false;
   el.ringEditFillGaps.disabled = true;
+  el.ringEditAddTariffs.disabled = true;
   ringEditor.confirmForce = false;
   ringEditUpdateSaveButtons(0);
   el.ringEditSave.disabled = true;
@@ -3747,6 +3864,99 @@ function ringEditFillGaps()
   setRingEditHint(hints.join(" "));
 }
 
+// [Add Tariffs]: fills the three period amounts of every record that
+// stores none (all three EUR amounts zero) with the heuristic
+// ringEditPlanTariffFills computes — the record's own usage times the
+// fixed tariff prices from Settings — as ordinary pending amount edits
+// (reviewable with the modified tint, correctable per field, discarded by
+// [Cancel] like any edit). Works on whichever ring is loaded (Hours, Days
+// or Months); records that already carry amounts, records with pending
+// amount edits of their own, the locked newest record and the oldest row
+// are left alone and reported in the hint line.
+function ringEditAddTariffs()
+{
+  const snapshot = ringEditor.snapshot;
+
+  if ((snapshot === null) || ringEditor.saving || ringEditor.busy ||
+      (snapshot.records.length < 2))
+  {
+    return;
+  }
+
+  const settings = (state.config !== null) ? state.config.settings : null;
+
+  if ((settings === null) ||
+      !Number.isFinite(settings.tariff1ImportPricePerKwh) ||
+      !Number.isFinite(settings.tariff2ImportPricePerKwh) ||
+      !Number.isFinite(settings.tariff1ExportPricePerKwh) ||
+      !Number.isFinite(settings.tariff2ExportPricePerKwh) ||
+      !Number.isFinite(settings.tariffGasPricePerM3))
+  {
+    //-- The fixed prices ride the config frame (the view open already asked
+    //-- for it): ask again and name what is missing instead of guessing.
+    wsSend("cmd=config");
+    setRingEditState("The fixed tariff prices are not available yet: no configuration frame " +
+                     "was received. Press [Add Tariffs] again once the Settings data has " +
+                     "arrived.");
+    return;
+  }
+
+  //-- Every control is frozen until the pass is done and the table repainted.
+  ringEditSetBusy(true);
+
+  const ring = snapshot.ring;
+  const draft = ringEditDraft(ring);
+  const plan = ringEditPlanTariffFills(snapshot, draft, ringEditRebuild(snapshot, draft),
+                                       settings);
+
+  let cellsWritten = 0;
+
+  plan.fills.forEach((fill) =>
+  {
+    const rowDraft = ringEditDraftRow(draft, String(snapshot.records[fill.index].key));
+
+    fill.changed.forEach((amount) =>
+    {
+      rowDraft.amounts[amount] = {text: fill.amounts[amount].toFixed(2),
+                                  value: fill.amounts[amount],
+                                  invalid: null};
+      cellsWritten++;
+    });
+  });
+
+  //-- The candidate changed under an armed confirmation: it has to be armed
+  //-- again.
+  ringEditor.confirmForce = false;
+
+  // Release the freeze and repaint first (restores the buttons and Save's
+  // enabled state), then report what the pass did and what it left alone.
+  ringEditSetBusy(false);
+  renderRingEditorTable();
+
+  if (plan.fills.length === 0)
+  {
+    setRingEditState("No tariff amounts were added in the " + ring + " ring: " +
+                     (plan.skipped.length === 0 ?
+                      "no record without amounts has usage to price." :
+                      "every record without amounts was left alone."));
+  }
+  else
+  {
+    setRingEditState("Added tariff amounts to " + plan.fills.length + " record(s) of the " +
+                     ring + " ring: " + cellsWritten + " amount(s) entered from the fixed " +
+                     "Tariff prices (usage × price), pending until [Save].");
+  }
+
+  const hints = [];
+
+  if (plan.skipped.length > 0)
+  {
+    hints.push("Left alone: " + plan.skipped.map((item) => item.reason).join("; ") + ".");
+  }
+
+  setRingEditHint(hints.join(" "));
+}
+
 // ----------------------------------------------------------------------- rendering
 
 function ringEditCell(text, className, tooltip)
@@ -3780,16 +3990,17 @@ function ringEditUpdateSaveButtons(hardIssues)
   el.ringEditSaveTop.disabled = el.ringEditSave.disabled;
 }
 
-// Freezes (or releases) every ring editor control while [Fill gaps] or
-// [Save] is running: the ring radios, all five buttons and the gap
-// checkboxes are disabled until the operation is done, so no press can
-// slip in underneath it.
+// Freezes (or releases) every ring editor control while [Fill gaps],
+// [Add Tariffs] or [Save] is running: the ring radios, all six buttons
+// and the gap checkboxes are disabled until the operation is done, so no
+// press can slip in underneath it.
 function ringEditSetBusy(busy)
 {
   ringEditor.busy = busy;
   el.ringEditLoad.disabled = busy;
   el.ringEditCancel.disabled = busy;
   el.ringEditFillGaps.disabled = busy;
+  el.ringEditAddTariffs.disabled = busy;
   el.ringEditSave.disabled = busy;
   el.ringEditSaveTop.disabled = busy;
 
@@ -3813,6 +4024,8 @@ function renderRingEditorTable()
   el.ringEditCancel.disabled = ringEditor.saving || ringEditor.busy;
   el.ringEditFillGaps.disabled = ringEditor.saving || ringEditor.busy ||
                                  (snapshot.records.length < 2);
+  el.ringEditAddTariffs.disabled = ringEditor.saving || ringEditor.busy ||
+                                   (snapshot.records.length < 2);
 
   tbody.textContent = "";
   el.ringEditTableWrap.hidden = false;
@@ -4179,8 +4392,12 @@ function ringEditEdited(kind, index, field, input)
 // always starts empty — no ring is read until [Load] is pressed. Typed
 // drafts of the rings stay kept internally and are re-applied when that
 // ring is loaded again; a response of a load still in flight is dropped.
+// The view also asks for the config frame: [Add Tariffs] values the empty
+// records with the fixed tariff prices, which ride that frame (the same
+// ask the Tariffs view makes for its reference lines).
 function ringEditViewOpened()
 {
+  wsSend("cmd=config");
   ringEditShowEmpty("Pick Hours, Days or Months and press Load to read the ring (nothing is " +
                     "read until then).");
 }
@@ -7476,6 +7693,14 @@ function boot()
   el.ringEditFillGaps.addEventListener("click", () =>
   {
     ringEditFillGaps();
+  });
+
+  // [Add Tariffs] fills the three period amounts of every record that
+  // stores none from the fixed tariff prices in Settings (see
+  // ringEditPlanTariffFills): the amounts enter as pending edits.
+  el.ringEditAddTariffs.addEventListener("click", () =>
+  {
+    ringEditAddTariffs();
   });
 
   document.querySelectorAll('input[name="ringEditChoice"]').forEach((radio) =>

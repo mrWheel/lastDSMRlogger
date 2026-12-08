@@ -79,11 +79,11 @@ config TFT_EC11_LONG_MS
     range 200 10000
 
 config TFT_EC11_FONT_EMBED
-    bool "Embed DejaVu Sans Mono Regular in the app image"
+    bool "Embed DejaVu Sans Mono Bold in the app image"
     default y
     help
       Embed the reference monospaced TrueType font (DejaVu Sans Mono
-      Regular) into the application image so every text entry
+      Bold) into the application image so every text entry
       point works with no filesystem setup. The asset counts toward the
       application size and each populated app/OTA slot.
 
