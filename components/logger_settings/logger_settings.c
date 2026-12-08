@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #include "esp_log.h"
 #include "logger_control.h"
@@ -246,6 +247,45 @@ typedef struct
   float tariff2ExportPricePerKwh;
   uint16_t displayTimeoutMinutes;
 } loggerSettingsConfigPreDisplayMode;
+
+//-- Layout of the stored blob before the scheduled tariff price changes
+//-- were appended. A stored blob of exactly this size migrates like the
+//-- seven above: its fields land in the identical prefix of the current
+//-- struct and the appended schedules get their defaults (none scheduled).
+typedef struct
+{
+  uint32_t structVersion;
+  int rxGpio;
+  bool rxInverted;
+  bool txInverted;
+  uint32_t intervalSeconds;
+  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
+  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
+  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
+  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
+  bool displayFlipped;
+  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
+  uint16_t mqttPort;
+  char mqttUser[LOGGER_MQTT_USER_MAX];
+  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
+  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
+  uint32_t mqttIntervalSeconds;
+  char hostname[LOGGER_HOSTNAME_MAX];
+  uint8_t fixedIpLastOctet;
+  uint16_t rfsSyncIntervalMinutes;
+  float tariff1PricePerKwh;
+  float tariff2PricePerKwh;
+  float tariffGasPricePerM3;
+  bool dynamicTariffsEnabled;
+  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
+  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
+  float networkCostsPerMonthEuro;
+  float tariff1ExportPricePerKwh;
+  float tariff2ExportPricePerKwh;
+  uint16_t displayTimeoutMinutes;
+  bool displayEnabled;
+  uint8_t displayModePadding[3];
+} loggerSettingsConfigPreTariffSchedules;
 
 //-- Human readable protocol version labels for the built-in profiles. The
 //-- stable profile identifier is what gets persisted.
@@ -563,6 +603,29 @@ bool loggerSettingsValidate(const loggerSettingsConfig* config)
     }
   }
 
+  //-- A scheduled tariff price change only exists with an effective instant
+  //-- (0 means none scheduled, the price field is then ignored); a pending
+  //-- schedule must carry a finite rate within the same sanity bounds.
+  for (size_t index = 0u; index < LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT; index++)
+  {
+    const loggerTariffSchedule* schedule = &config->tariffSchedules[index];
+
+    if (schedule->effectiveFromUnix == 0)
+    {
+      continue;
+    }
+
+    if (!isfinite(schedule->scheduledPrice) ||
+        (schedule->scheduledPrice < LOGGER_SETTINGS_TARIFF_PRICE_MIN) ||
+        (schedule->scheduledPrice > LOGGER_SETTINGS_TARIFF_PRICE_MAX))
+    {
+      LOGGER_LOGW(tag, "rejecting scheduled tariff price %u outside %g..%g", (unsigned)index,
+                  (double)LOGGER_SETTINGS_TARIFF_PRICE_MIN,
+                  (double)LOGGER_SETTINGS_TARIFF_PRICE_MAX);
+      return false;
+    }
+  }
+
   //-- The fixed monthly network and transport amount must be finite and
   //-- within the sanity bounds; it is a fee paid, so it is never negative.
   if (!isfinite(config->networkCostsPerMonthEuro) ||
@@ -608,10 +671,12 @@ esp_err_t loggerSettingsLoad(loggerSettingsConfig* config)
   bool migratedExport = (blobSize == sizeof(loggerSettingsConfigPreExportTariffs));
   bool migratedTimeout = (blobSize == sizeof(loggerSettingsConfigPreDisplayTimeout));
   bool migratedDisplayMode = (blobSize == sizeof(loggerSettingsConfigPreDisplayMode));
+  bool migratedSchedules = (blobSize == sizeof(loggerSettingsConfigPreTariffSchedules));
 
-  if ((result != ESP_OK) || ((blobSize != sizeof(loggerSettingsConfig)) && !migrated &&
-                             !migratedTariff && !migratedTopic && !migratedCosts &&
-                             !migratedExport && !migratedTimeout && !migratedDisplayMode))
+  if ((result != ESP_OK) ||
+      ((blobSize != sizeof(loggerSettingsConfig)) && !migrated && !migratedTariff &&
+       !migratedTopic && !migratedCosts && !migratedExport && !migratedTimeout &&
+       !migratedDisplayMode && !migratedSchedules))
   {
     nvs_close(handle);
 
@@ -677,6 +742,12 @@ esp_err_t loggerSettingsLoad(loggerSettingsConfig* config)
     config->displayEnabled = true;
     LOGGER_LOGI(tag, "stored settings migrated: the board display mode takes its default");
   }
+  else if (migratedSchedules && (result == ESP_OK))
+  {
+    //-- The stored blob stopped before the scheduled tariff changes: none is
+    //-- pending (the appended array stays zeroed), so no save is needed.
+    LOGGER_LOGI(tag, "stored settings migrated: the tariff schedules take their defaults");
+  }
 
   if (result != ESP_OK)
   {
@@ -738,6 +809,85 @@ esp_err_t loggerSettingsSave(const loggerSettingsConfig* config)
               config->displayFlipped ? "upside down" : "normal",
               config->displayEnabled ? "piggyback" : "none");
   return ESP_OK;
+}
+
+uint8_t loggerSettingsApplyDueTariffSchedules(void)
+{
+  //-- A clock below the floor has never synchronised: no schedule can tell
+  //-- yet whether its effective instant has arrived, so all stay pending.
+  time_t now = time(NULL);
+
+  if (now < LOGGER_SETTINGS_CLOCK_FLOOR)
+  {
+    return 0u;
+  }
+
+  loggerSettingsConfig config;
+
+  if (loggerSettingsLoad(&config) != ESP_OK)
+  {
+    return 0u;
+  }
+
+  uint8_t applied = 0u;
+
+  for (size_t index = 0u; index < LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT; index++)
+  {
+    loggerTariffSchedule* schedule = &config.tariffSchedules[index];
+
+    if ((schedule->effectiveFromUnix == 0) || (schedule->effectiveFromUnix > now))
+    {
+      continue;
+    }
+
+    //-- The effective instant has arrived: the scheduled rate takes over the
+    //-- live price and the schedule clears, so the pricing engine (which only
+    //-- ever reads the live prices) values the next reading with it.
+    float* livePrice = NULL;
+
+    switch (index)
+    {
+    case LOGGER_TARIFF_SCHEDULE_IMPORT1:
+      livePrice = &config.tariff1ImportPricePerKwh;
+      break;
+    case LOGGER_TARIFF_SCHEDULE_IMPORT2:
+      livePrice = &config.tariff2ImportPricePerKwh;
+      break;
+    case LOGGER_TARIFF_SCHEDULE_EXPORT1:
+      livePrice = &config.tariff1ExportPricePerKwh;
+      break;
+    case LOGGER_TARIFF_SCHEDULE_EXPORT2:
+      livePrice = &config.tariff2ExportPricePerKwh;
+      break;
+    case LOGGER_TARIFF_SCHEDULE_GAS:
+      livePrice = &config.tariffGasPricePerM3;
+      break;
+    default:
+      break;
+    }
+
+    if (livePrice != NULL)
+    {
+      *livePrice = schedule->scheduledPrice;
+      schedule->scheduledPrice = 0.0f;
+      schedule->effectiveFromUnix = 0;
+      applied++;
+    }
+  }
+
+  if (applied == 0u)
+  {
+    return 0u;
+  }
+
+  if (loggerSettingsSave(&config) != ESP_OK)
+  {
+    LOGGER_LOGE(tag, "applying the due tariff schedules could not be persisted");
+    return 0u;
+  }
+
+  LOGGER_LOGI(tag, "applied %u due tariff schedule change(s): the new prices are in use", applied);
+  return applied;
 }
 
 //-- --------------------------------------------------------------------------
@@ -1023,6 +1173,30 @@ static void iniWritePrice(IniWriter* writer, const char* key, double value)
   writer->fields++;
 }
 
+//-- Writes the "From" text of one scheduled tariff change: the effective
+//-- instant as the local "YYYY-MM-DD HH:MM" it was set to, or empty when no
+//-- change is scheduled.
+static void iniWriteScheduleFrom(IniWriter* writer, const char* key, int64_t effectiveFromUnix)
+{
+  char text[24] = "";
+
+  if (effectiveFromUnix != 0)
+  {
+    time_t instant = (time_t)effectiveFromUnix;
+    struct tm localTime;
+
+    if (localtime_r(&instant, &localTime) != NULL)
+    {
+      if (strftime(text, sizeof text, "%Y-%m-%d %H:%M", &localTime) == 0)
+      {
+        text[0] = '\0';
+      }
+    }
+  }
+
+  iniWriteText(writer, key, text);
+}
+
 esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFields)
 {
   if ((absolutePath == NULL) || (outFields == NULL))
@@ -1117,10 +1291,30 @@ esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFiel
   iniWriteSection(&writer, "tariffs");
   iniWriteText(&writer, "dynamicTariffs", config.dynamicTariffsEnabled ? "true" : "false");
   iniWritePrice(&writer, "tariff1Delivered", (double)config.tariff1ImportPricePerKwh);
+  iniWritePrice(&writer, "tariff1DeliveredScheduled",
+                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].scheduledPrice);
+  iniWriteScheduleFrom(&writer, "tariff1DeliveredFrom",
+                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].effectiveFromUnix);
   iniWritePrice(&writer, "tariff2Delivered", (double)config.tariff2ImportPricePerKwh);
+  iniWritePrice(&writer, "tariff2DeliveredScheduled",
+                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].scheduledPrice);
+  iniWriteScheduleFrom(&writer, "tariff2DeliveredFrom",
+                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].effectiveFromUnix);
   iniWritePrice(&writer, "tariff1Received", (double)config.tariff1ExportPricePerKwh);
+  iniWritePrice(&writer, "tariff1ReceivedScheduled",
+                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].scheduledPrice);
+  iniWriteScheduleFrom(&writer, "tariff1ReceivedFrom",
+                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].effectiveFromUnix);
   iniWritePrice(&writer, "tariff2Received", (double)config.tariff2ExportPricePerKwh);
+  iniWritePrice(&writer, "tariff2ReceivedScheduled",
+                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].scheduledPrice);
+  iniWriteScheduleFrom(&writer, "tariff2ReceivedFrom",
+                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].effectiveFromUnix);
   iniWritePrice(&writer, "tariffGasDelivered", (double)config.tariffGasPricePerM3);
+  iniWritePrice(&writer, "tariffGasDeliveredScheduled",
+                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].scheduledPrice);
+  iniWriteScheduleFrom(&writer, "tariffGasDeliveredFrom",
+                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].effectiveFromUnix);
   iniWritePrice(&writer, "networkCostsPerMonth", (double)config.networkCostsPerMonthEuro);
 
   fclose(file);
@@ -1135,6 +1329,84 @@ esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFiel
 
   *outFields = writer.fields;
   LOGGER_LOGI(tag, "ini export wrote %" PRIu32 " setting(s) to %s", writer.fields, absolutePath);
+  return ESP_OK;
+}
+
+//-- Parses the "YYYY-MM-DD HH:MM" local time the ini carries as the effective
+//-- instant of a scheduled tariff change; false for any other text (the load
+//-- then aborts rather than guessing an instant).
+static bool iniParseScheduleInstant(const char* value, int64_t* outEpoch)
+{
+  int year = 0;
+  int month = 0;
+  int day = 0;
+  int hour = 0;
+  int minute = 0;
+  int consumed = 0;
+
+  if (sscanf(value, "%d-%d-%d %d:%d%n", &year, &month, &day, &hour, &minute, &consumed) != 5)
+  {
+    return false;
+  }
+
+  //-- Only trailing blanks may follow the minutes.
+  for (const char* cursor = value + consumed; *cursor != '\0'; cursor++)
+  {
+    if ((*cursor != ' ') && (*cursor != '\t'))
+    {
+      return false;
+    }
+  }
+
+  if ((year < 1970) || (year > 2100) || (month < 1) || (month > 12) || (day < 1) || (day > 31) ||
+      (hour < 0) || (hour > 23) || (minute < 0) || (minute > 59))
+  {
+    return false;
+  }
+
+  struct tm localTime;
+  memset(&localTime, 0, sizeof localTime);
+  localTime.tm_year = year - 1900;
+  localTime.tm_mon = month - 1;
+  localTime.tm_mday = day;
+  localTime.tm_hour = hour;
+  localTime.tm_min = minute;
+  localTime.tm_isdst = -1;
+
+  time_t epoch = mktime(&localTime);
+
+  if (epoch == (time_t)-1)
+  {
+    return false;
+  }
+
+  *outEpoch = (int64_t)epoch;
+  return true;
+}
+
+//-- Applies one "From" text of the ini to one schedule: empty clears the
+//-- pending change (with its rate), a well-formed "YYYY-MM-DD HH:MM" sets
+//-- the effective instant the scheduled rate takes over at.
+static esp_err_t iniApplyScheduleFrom(loggerSettingsConfig* config, size_t scheduleIndex,
+                                      const char* value)
+{
+  loggerTariffSchedule* schedule = &config->tariffSchedules[scheduleIndex];
+
+  if (value[0] == '\0')
+  {
+    schedule->scheduledPrice = 0.0f;
+    schedule->effectiveFromUnix = 0;
+    return ESP_OK;
+  }
+
+  int64_t epoch = 0;
+
+  if (!iniParseScheduleInstant(value, &epoch))
+  {
+    return ESP_ERR_INVALID_SIZE;
+  }
+
+  schedule->effectiveFromUnix = epoch;
   return ESP_OK;
 }
 
@@ -1407,6 +1679,22 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
       return ESP_OK;
     }
 
+    if (strcasecmp(key, "tariff1DeliveredScheduled") == 0)
+    {
+      if (!iniParseNumber(value, &price))
+      {
+        return ESP_ERR_INVALID_SIZE;
+      }
+
+      config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].scheduledPrice = price;
+      return ESP_OK;
+    }
+
+    if (strcasecmp(key, "tariff1DeliveredFrom") == 0)
+    {
+      return iniApplyScheduleFrom(config, LOGGER_TARIFF_SCHEDULE_IMPORT1, value);
+    }
+
     if (strcasecmp(key, "tariff2Delivered") == 0)
     {
       if (!iniParseNumber(value, &price))
@@ -1416,6 +1704,22 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
 
       config->tariff2ImportPricePerKwh = price;
       return ESP_OK;
+    }
+
+    if (strcasecmp(key, "tariff2DeliveredScheduled") == 0)
+    {
+      if (!iniParseNumber(value, &price))
+      {
+        return ESP_ERR_INVALID_SIZE;
+      }
+
+      config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].scheduledPrice = price;
+      return ESP_OK;
+    }
+
+    if (strcasecmp(key, "tariff2DeliveredFrom") == 0)
+    {
+      return iniApplyScheduleFrom(config, LOGGER_TARIFF_SCHEDULE_IMPORT2, value);
     }
 
     if (strcasecmp(key, "tariff1Received") == 0)
@@ -1429,6 +1733,22 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
       return ESP_OK;
     }
 
+    if (strcasecmp(key, "tariff1ReceivedScheduled") == 0)
+    {
+      if (!iniParseNumber(value, &price))
+      {
+        return ESP_ERR_INVALID_SIZE;
+      }
+
+      config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].scheduledPrice = price;
+      return ESP_OK;
+    }
+
+    if (strcasecmp(key, "tariff1ReceivedFrom") == 0)
+    {
+      return iniApplyScheduleFrom(config, LOGGER_TARIFF_SCHEDULE_EXPORT1, value);
+    }
+
     if (strcasecmp(key, "tariff2Received") == 0)
     {
       if (!iniParseNumber(value, &price))
@@ -1440,6 +1760,22 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
       return ESP_OK;
     }
 
+    if (strcasecmp(key, "tariff2ReceivedScheduled") == 0)
+    {
+      if (!iniParseNumber(value, &price))
+      {
+        return ESP_ERR_INVALID_SIZE;
+      }
+
+      config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].scheduledPrice = price;
+      return ESP_OK;
+    }
+
+    if (strcasecmp(key, "tariff2ReceivedFrom") == 0)
+    {
+      return iniApplyScheduleFrom(config, LOGGER_TARIFF_SCHEDULE_EXPORT2, value);
+    }
+
     if (strcasecmp(key, "tariffGasDelivered") == 0)
     {
       if (!iniParseNumber(value, &price))
@@ -1449,6 +1785,22 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
 
       config->tariffGasPricePerM3 = price;
       return ESP_OK;
+    }
+
+    if (strcasecmp(key, "tariffGasDeliveredScheduled") == 0)
+    {
+      if (!iniParseNumber(value, &price))
+      {
+        return ESP_ERR_INVALID_SIZE;
+      }
+
+      config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].scheduledPrice = price;
+      return ESP_OK;
+    }
+
+    if (strcasecmp(key, "tariffGasDeliveredFrom") == 0)
+    {
+      return iniApplyScheduleFrom(config, LOGGER_TARIFF_SCHEDULE_GAS, value);
     }
 
     if (strcasecmp(key, "networkCostsPerMonth") == 0)

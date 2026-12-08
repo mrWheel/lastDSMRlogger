@@ -48,6 +48,12 @@ static const char* tag = "pricing";
 //-- store and the tariffs component use).
 #define PRICING_CLOCK_FLOOR 1700000000ULL
 
+//-- The pricing task parks on the work semaphore between bursts, but a meter
+//-- that never publishes would leave it parked forever; this idle timeout
+//-- wakes it often enough to apply due scheduled tariff price changes even
+//-- without a single reading.
+#define PRICING_IDLE_CHECK_MS 30000u
+
 //-- A validated delta allocated proportionally over a gap longer than this
 //-- many seconds flags the bucket estimated: the energy is real, its exact
 //-- spread inside the gap is not.
@@ -1540,14 +1546,18 @@ static void processReading(const loggerTelegramReading* reading)
 //-- Drains the reading ring on its own task: every queued reading runs the
 //-- full pricing path under the pricing mutex, so the store hooks always
 //-- see consistent state. The task parks on the work semaphore between
-//-- bursts; a dropped-overload reading never wakes it twice.
+//-- bursts; a dropped-overload reading never wakes it twice. The park carries
+//-- an idle timeout so a meter that never publishes still wakes the task
+//-- often enough to apply due scheduled tariff price changes.
 static void pricingTask(void* argument)
 {
   (void)argument;
 
   for (;;)
   {
-    xSemaphoreTake(pricingWorkSem, portMAX_DELAY);
+    //-- Wait for the next reading burst; the idle timeout keeps the task
+    //-- alive without readings so due tariff schedules still get applied.
+    (void)xSemaphoreTake(pricingWorkSem, pdMS_TO_TICKS(PRICING_IDLE_CHECK_MS));
 
     for (;;)
     {
@@ -1581,6 +1591,13 @@ static void pricingTask(void* argument)
 
       processReading(&reading);
     }
+
+    //-- The burst has drained (or the idle timeout expired): every scheduled
+    //-- tariff price change whose effective instant has arrived takes over
+    //-- its live price here, so the pricing engine — which only ever reads
+    //-- the live prices — values the next reading with the new rate without
+    //-- the browser or a save being involved.
+    (void)loggerSettingsApplyDueTariffSchedules();
   }
 }
 

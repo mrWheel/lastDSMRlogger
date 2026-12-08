@@ -1182,6 +1182,43 @@ footer
   padding-left: 14px;
 }
 
+/* Contract panel tooltips: the native title bubbles render far too small to
+   read (the user ruling of 08-12-2026), so every contract element carries its
+   tip text in data-tip and this rule draws it on hover and on keyboard focus
+   as a dark card a size larger than the body text — the same ground as the
+   tariffs graph tooltip so the light shades stay readable in both themes. The
+   card sits under its element, never intercepts the pointer, and caps its
+   width so the longer sentences wrap instead of running off the page. */
+[data-tip]
+{
+  position: relative;
+}
+
+[data-tip]:hover::after,
+[data-tip]:focus-visible::after
+{
+  content: attr(data-tip);
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  width: max-content;
+  max-width: 320px;
+  padding: 9px 13px;
+  border-radius: 9px;
+  background: rgba(28, 28, 30, 0.96);
+  color: #fff;
+  border: 1px solid var(--hairline);
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 400;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+
 /* Colour chip in front of every Actual Graph phase checkbox, matching the
    stacked bar shades (see ACTUAL_COLORS in app.js). */
 .phaseSwatch

@@ -156,6 +156,11 @@ function bindElements()
                "inpRfsSync", "rfsWearEstimate", "inpDynamicTariffs",
                "inpTariff1", "inpTariff2", "inpTariff1Export", "inpTariff2Export",
                "inpTariffGas", "inpNetworkCosts",
+               "inpTariff1Scheduled", "inpTariff1From",
+               "inpTariff2Scheduled", "inpTariff2From",
+               "inpTariff1ExportScheduled", "inpTariff1ExportFrom",
+               "inpTariff2ExportScheduled", "inpTariff2ExportFrom",
+               "inpTariffGasScheduled", "inpTariffGasFrom",
                "saveSettings", "telegramState", "showTelegram",
                "telegramDetail", "recordMeta", "recordNotes", "summaryTable", "rawView", "footerInfo",
                "powerPanel", "powerTelegram", "powerRows",
@@ -1421,6 +1426,73 @@ function clampNetworkCosts(input)
   return value;
 }
 
+// Formats a UTC epoch second as the "YYYY-MM-DDTHH:MM" a datetime-local
+// field holds, in the browser's local time: the schedule travels as an
+// absolute instant and comes back as the local time it was set to. Empty
+// when the instant is absent or unusable.
+function epochToDatetimeLocalText(epochSeconds)
+{
+  if (!Number.isFinite(epochSeconds) || (epochSeconds <= 0))
+  {
+    return "";
+  }
+
+  const date = new Date(epochSeconds * 1000);
+
+  if (Number.isNaN(date.getTime()))
+  {
+    return "";
+  }
+
+  const pad = (value) => String(value).padStart(2, "0");
+
+  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
+         "T" + pad(date.getHours()) + ":" + pad(date.getMinutes());
+}
+
+// Reads a datetime-local field back as a UTC epoch second: the absolute
+// instant the browser converts the local date-time to (a date-time without
+// an offset is local time). 0 when the field is empty or unusable, which
+// means no scheduled change.
+function datetimeLocalToEpochSeconds(value)
+{
+  const text = (value || "").trim();
+
+  if (text === "")
+  {
+    return 0;
+  }
+
+  const date = new Date(text);
+
+  if (Number.isNaN(date.getTime()))
+  {
+    return 0;
+  }
+
+  return Math.floor(date.getTime() / 1000);
+}
+
+// The five scheduled tariff changes ("Effective from"), each as its rate
+// field, its date field, the two config keys the schedule travels under and
+// the English name for the rejection message. Built on call because the
+// element bindings only exist after bindElements ran.
+function tariffScheduleFields()
+{
+  return [
+    {rate: el.inpTariff1Scheduled, from: el.inpTariff1From,
+     scheduledKey: "tariff1Scheduled", fromKey: "tariff1From", label: "Tariff 1 Delivered"},
+    {rate: el.inpTariff2Scheduled, from: el.inpTariff2From,
+     scheduledKey: "tariff2Scheduled", fromKey: "tariff2From", label: "Tariff 2 Delivered"},
+    {rate: el.inpTariff1ExportScheduled, from: el.inpTariff1ExportFrom,
+     scheduledKey: "tariff1ExportScheduled", fromKey: "tariff1ExportFrom", label: "Tariff 1 Received"},
+    {rate: el.inpTariff2ExportScheduled, from: el.inpTariff2ExportFrom,
+     scheduledKey: "tariff2ExportScheduled", fromKey: "tariff2ExportFrom", label: "Tariff 2 Received"},
+    {rate: el.inpTariffGasScheduled, from: el.inpTariffGasFrom,
+     scheduledKey: "tariffGasScheduled", fromKey: "tariffGasFrom", label: "Tariff Gas"},
+  ];
+}
+
 function renderSettings(message)
 {
   state.config = message;
@@ -1513,6 +1585,28 @@ function renderSettings(message)
       (settings && Number.isFinite(settings.tariff2ExportPricePerKwh)) ? String(settings.tariff2ExportPricePerKwh) : "0";
   el.inpTariffGas.value =
       (settings && Number.isFinite(settings.tariffGasPricePerM3)) ? String(settings.tariffGasPricePerM3) : "0";
+
+  // The scheduled tariff changes ("Effective from"): only a pending schedule
+  // (a non-zero effective instant) fills both fields — the rate it takes over
+  // at and the local date-time it arrives at. An empty date means no change
+  // is scheduled, so both fields stay empty.
+  tariffScheduleFields().forEach((entry) =>
+  {
+    const fromEpoch = (settings && Number.isFinite(settings[entry.fromKey])) ? settings[entry.fromKey] : 0;
+    const scheduledRate = (settings && Number.isFinite(settings[entry.scheduledKey])) ? settings[entry.scheduledKey] : 0;
+
+    if (fromEpoch > 0)
+    {
+      entry.rate.value = String(scheduledRate);
+      entry.from.value = epochToDatetimeLocalText(fromEpoch);
+    }
+    else
+    {
+      entry.rate.value = "";
+      entry.from.value = "";
+    }
+  });
+
   el.inpNetworkCosts.value =
       (settings && Number.isFinite(settings.networkCostsPerMonthEuro)) ? String(settings.networkCostsPerMonthEuro) : "0";
   el.inpDynamicTariffs.checked = !!(settings && settings.dynamicTariffsEnabled);
@@ -1653,6 +1747,50 @@ function saveSettings(event)
   const networkCosts = clampNetworkCosts(el.inpNetworkCosts);
   const dynamicTariffs = el.inpDynamicTariffs.checked ? "1" : "0";
 
+  // The scheduled tariff changes ("Effective from"): a date demands a usable
+  // rate (the save is refused otherwise, so a schedule can never go pending
+  // without a price); an empty date clears the schedule and nothing travels.
+  // The instant rides as the UTC epoch second the browser converts the local
+  // date-time to, and the rate is clamped to the device bounds like the live
+  // prices.
+  let scheduleError = "";
+  let scheduleBody = "";
+
+  tariffScheduleFields().forEach((entry) =>
+  {
+    const fromText = (entry.from.value || "").trim();
+
+    if (fromText === "")
+    {
+      return;
+    }
+
+    const fromEpoch = datetimeLocalToEpochSeconds(fromText);
+    const rateText = (entry.rate.value || "").trim();
+
+    if (rateText === "")
+    {
+      scheduleError = entry.label + ": a scheduled rate is required with the effective date";
+      return;
+    }
+
+    if (!Number.isFinite(parseFloat(rateText)))
+    {
+      scheduleError = entry.label + ": the scheduled rate is not a usable price";
+      return;
+    }
+
+    const clampedRate = clampTariff(entry.rate);
+    scheduleBody += "&" + entry.scheduledKey + "=" + encodeURIComponent(clampedRate) +
+                    "&" + entry.fromKey + "=" + encodeURIComponent(fromEpoch);
+  });
+
+  if (scheduleError !== "")
+  {
+    el.settingsMessage.textContent = "Rejected: " + scheduleError + ". The active configuration is preserved.";
+    return;
+  }
+
   const body = "cmd=save" +
                "&rxGpio=" + encodeURIComponent(rxGpio) +
                "&rxInverted=" + rxInverted +
@@ -1689,7 +1827,8 @@ function saveSettings(event)
                "&tariff2Export=" + encodeURIComponent(tariff2Export) +
                "&tariffGas=" + encodeURIComponent(tariffGas) +
                "&networkCosts=" + encodeURIComponent(networkCosts) +
-               "&dynamicTariffs=" + dynamicTariffs;
+               "&dynamicTariffs=" + dynamicTariffs +
+               scheduleBody;
 
   wsSend(body);
 }
@@ -6250,7 +6389,7 @@ function showTariffsView()
     setTariffsState((intervals.length === 0)
                       ? "No dynamic tariff prices are stored on the device."
                       : "The dynamic price schedule ended at " + formatTariffDateTime(lastEndIso) +
-                        " — no prices are in use.");
+                        " — the fixed prices are used from now on.");
 
     return;
   }
@@ -6908,6 +7047,24 @@ function drawTariffsGraph()
   });
 
   ctx.setLineDash([]);
+
+  //-- The light vertical line at the present moment: it marks where "now"
+  // sits on the time axis, straight across the tariff lines of the interval
+  // that covers the present (the user ruling of 08-12-2026). It is drawn
+  // over the series and only shows when the present falls inside the
+  // plotted span; a light system-gray shade stays visible in both themes.
+  const nowMs = Date.now();
+
+  if ((nowMs >= t0) && (nowMs <= t1))
+  {
+    const nowX = xOf(nowMs);
+    ctx.strokeStyle = "rgba(142, 142, 147, 0.6)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(nowX, panel.y);
+    ctx.lineTo(nowX, panel.y + panel.height);
+    ctx.stroke();
+  }
 
   //-- The legend last, above the panel (it was measured for the canvas
   // height before the sizing above).

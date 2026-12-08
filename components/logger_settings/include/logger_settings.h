@@ -100,6 +100,10 @@ typedef enum
 //-- false selects "No Display"). Blobs of any earlier size migrate on
 //-- load: the appended field gets its default (the piggyback board), so no
 //-- save is required after updating.
+//-- Version 5 (extended an eighth time): the scheduled tariff price changes
+//-- were appended at the end of the struct. Blobs of any earlier size
+//-- migrate on load: the appended schedules get their defaults (none
+//-- scheduled), so no save is required after updating.
 #define LOGGER_SETTINGS_VERSION 5u
 #define LOGGER_SETTINGS_PROFILE_ID_MAX 32
 #define LOGGER_SETTINGS_COUNTRY_MAX 3
@@ -150,6 +154,39 @@ typedef enum
 //-- treatment of the network costs may follow later.
 #define LOGGER_SETTINGS_NETWORK_COST_MIN_EURO 0.0f
 #define LOGGER_SETTINGS_NETWORK_COST_MAX_EURO 1000.0f
+
+//-- --------------------------------------------------------------------------
+//-- Scheduled tariff price changes ("Effective from")
+//-- --------------------------------------------------------------------------
+
+//-- System-time floor for a usable clock: a time below it means the device
+//-- clock never synchronised, so a scheduled change cannot tell yet whether
+//-- its effective instant has arrived.
+#define LOGGER_SETTINGS_CLOCK_FLOOR 1700000000LL
+
+//-- One scheduled tariff price change: the scheduledPrice takes over the
+//-- live price when its effectiveFromUnix instant arrives (the device then
+//-- clears the schedule and persists the result, so the pricing engine only
+//-- ever reads the live prices and never needs date logic of its own). An
+//-- effectiveFromUnix of 0 means no change is scheduled and the scheduled
+//-- price field is ignored.
+typedef struct
+{
+  float scheduledPrice;
+  int64_t effectiveFromUnix;
+} loggerTariffSchedule;
+
+//-- Number of scheduled tariff price changes, one per manual tariff price
+//-- (the two import prices, the two export prices and the gas price).
+#define LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT 5
+
+//-- Index of each schedule in the loggerSettingsConfig::tariffSchedules
+//-- array, matching the live price field it replaces when it becomes due.
+#define LOGGER_TARIFF_SCHEDULE_IMPORT1 0 //-- tariff1ImportPricePerKwh
+#define LOGGER_TARIFF_SCHEDULE_IMPORT2 1 //-- tariff2ImportPricePerKwh
+#define LOGGER_TARIFF_SCHEDULE_EXPORT1 2 //-- tariff1ExportPricePerKwh
+#define LOGGER_TARIFF_SCHEDULE_EXPORT2 3 //-- tariff2ExportPricePerKwh
+#define LOGGER_TARIFF_SCHEDULE_GAS 4     //-- tariffGasPricePerM3
 
 typedef struct
 {
@@ -313,6 +350,16 @@ typedef struct
   //-- the flag hides in the padding the uint16_t time-out already left behind
   //-- and an up-to-date blob would look exactly like a pre-mode blob.
   uint8_t displayModePadding[3];
+
+  //-- ------------------------------------------------------------------------
+  //-- Scheduled tariff price changes (appended with the eighth version 5
+  //-- extension; older blobs leave these at their defaults: none scheduled)
+  //-- ------------------------------------------------------------------------
+
+  //-- One scheduled change per manual tariff price: when the effective
+  //-- instant arrives the scheduled rate replaces the live price and the
+  //-- schedule clears. The pricing engine only reads the live prices.
+  loggerTariffSchedule tariffSchedules[LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT];
 } loggerSettingsConfig;
 
 //-- Loads the stored configuration and validates it. Returns ESP_ERR_NOT_FOUND
@@ -326,6 +373,15 @@ bool loggerSettingsValidate(const loggerSettingsConfig* config);
 
 //-- Validates and persists the complete configuration as one operation.
 esp_err_t loggerSettingsSave(const loggerSettingsConfig* config);
+
+//-- Applies every scheduled tariff price change whose effective instant has
+//-- arrived: the scheduled rate replaces the live price and the schedule
+//-- clears (the swapped configuration is persisted). Only runs with a
+//-- usable clock (LOGGER_SETTINGS_CLOCK_FLOOR); a time below the floor
+//-- leaves every schedule pending. Returns the number of schedules applied
+//-- (0 when none was due, when the clock is not usable yet, or when nothing
+//-- could be read or stored).
+uint8_t loggerSettingsApplyDueTariffSchedules(void);
 
 //-- --------------------------------------------------------------------------
 //-- Plain ascii ini export and import (the telnet console's settings
@@ -342,9 +398,12 @@ esp_err_t loggerSettingsSave(const loggerSettingsConfig* config);
 //-- [mqtt] brokerUrl, brokerPort, user, password, topTopic, clientId,
 //-- subTopic and broadcastInterval; [network] hostname and fixedIpLastOctet;
 //-- [store] rfsSyncIntervalMinutes; [tariffs] dynamicTariffs, the five
-//-- manual prices and networkCostsPerMonth. Returns the number of fields
-//-- written; without a valid stored configuration nothing is written and
-//-- ESP_ERR_NOT_FOUND is returned.
+//-- manual prices and networkCostsPerMonth, plus one Scheduled/From pair
+//-- per price ("tariff1DeliveredScheduled"/"tariff1DeliveredFrom" and
+//-- friends): the rate that takes over at the "From" instant (local time
+//-- "YYYY-MM-DD HH:MM", empty when no change is scheduled). Returns the
+//-- number of fields written; without a valid stored configuration nothing
+//-- is written and ESP_ERR_NOT_FOUND is returned.
 esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFields);
 
 //-- Reads back a file written by loggerSettingsExportToFile() (the absolute

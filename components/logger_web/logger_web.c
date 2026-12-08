@@ -836,6 +836,33 @@ static void appendSettingsJson(stringBuilder* sb, const loggerSettingsConfig* co
   sbAppendFmt(sb, ",\"tariff1ExportPricePerKwh\":%.5f", (double)config->tariff1ExportPricePerKwh);
   sbAppendFmt(sb, ",\"tariff2ExportPricePerKwh\":%.5f", (double)config->tariff2ExportPricePerKwh);
   sbAppendFmt(sb, ",\"tariffGasPricePerM3\":%.5f", (double)config->tariffGasPricePerM3);
+
+  //-- Scheduled tariff price changes ("Effective from"): the rate that takes
+  //-- over each live price at its effective instant, and the instant itself
+  //-- as UTC epoch seconds (0 means no change is scheduled). The device
+  //-- swaps a due change into the live price on its own, so the pricing
+  //-- engine only ever reads the live prices above.
+  sbAppendFmt(sb, ",\"tariff1Scheduled\":%.5f",
+              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].scheduledPrice);
+  sbAppendFmt(sb, ",\"tariff1From\":%lld",
+              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].effectiveFromUnix);
+  sbAppendFmt(sb, ",\"tariff2Scheduled\":%.5f",
+              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].scheduledPrice);
+  sbAppendFmt(sb, ",\"tariff2From\":%lld",
+              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].effectiveFromUnix);
+  sbAppendFmt(sb, ",\"tariff1ExportScheduled\":%.5f",
+              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].scheduledPrice);
+  sbAppendFmt(sb, ",\"tariff1ExportFrom\":%lld",
+              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].effectiveFromUnix);
+  sbAppendFmt(sb, ",\"tariff2ExportScheduled\":%.5f",
+              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].scheduledPrice);
+  sbAppendFmt(sb, ",\"tariff2ExportFrom\":%lld",
+              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].effectiveFromUnix);
+  sbAppendFmt(sb, ",\"tariffGasScheduled\":%.5f",
+              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].scheduledPrice);
+  sbAppendFmt(sb, ",\"tariffGasFrom\":%lld",
+              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].effectiveFromUnix);
+
   sbAppend(sb, ",\"dynamicTariffsEnabled\":");
   sbAppend(sb, config->dynamicTariffsEnabled ? "true" : "false");
 
@@ -1092,6 +1119,60 @@ static float parseNetworkCosts(const char* text)
   return (float)value;
 }
 
+//-- One scheduled tariff price change ("Effective from") from the form text:
+//-- the effective instant (UTC epoch seconds, the browser converts the local
+//-- date-time it shows) the scheduled rate takes over at, and the rate
+//-- itself. An absent or empty date clears the schedule; a date demands a
+//-- usable rate, so a schedule can never go pending without a price. Writes
+//-- the failure reason into errText and returns false when the date or the
+//-- rate is unusable.
+static bool applyTariffSchedule(loggerSettingsConfig* candidate, const char* body,
+                                const char* fromName, const char* rateName, size_t scheduleIndex,
+                                const char* tariffName, char* errText, size_t errSize)
+{
+  char fromText[24];
+  char rateText[24];
+
+  loggerTariffSchedule* schedule = &candidate->tariffSchedules[scheduleIndex];
+
+  if (!formGet(body, fromName, fromText, sizeof fromText) || (fromText[0] == '\0'))
+  {
+    schedule->scheduledPrice = 0.0f;
+    schedule->effectiveFromUnix = 0;
+    return true;
+  }
+
+  char* end = NULL;
+  long long epoch = strtoll(fromText, &end, 10);
+
+  if ((end == fromText) || (*end != '\0'))
+  {
+    snprintf(errText, errSize, "the effective date of %s is not a valid instant", tariffName);
+    return false;
+  }
+
+  if (!formGet(body, rateName, rateText, sizeof rateText) || (rateText[0] == '\0'))
+  {
+    snprintf(errText, errSize, "%s: a scheduled rate is required with the effective date",
+             tariffName);
+    return false;
+  }
+
+  double rate = strtod(rateText, &end);
+
+  if ((end == rateText) || (*end != '\0') || !isfinite(rate) ||
+      (rate < (double)LOGGER_SETTINGS_TARIFF_PRICE_MIN) ||
+      (rate > (double)LOGGER_SETTINGS_TARIFF_PRICE_MAX))
+  {
+    snprintf(errText, errSize, "%s: the scheduled rate is not a usable price", tariffName);
+    return false;
+  }
+
+  schedule->scheduledPrice = (float)rate;
+  schedule->effectiveFromUnix = (int64_t)epoch;
+  return true;
+}
+
 //-- Lowercases every letter of the buffer in place (hostname spelling).
 static void lowercaseText(char* text)
 {
@@ -1106,7 +1187,10 @@ static void lowercaseText(char* text)
   }
 }
 
-static const char* applySettingsFromForm(const char* body)
+//-- The caller owns errText: a scheduled-tariff rejection writes its detailed
+//-- reason there (the other failure paths return static literals), so the
+//-- returned pointer always outlives the call.
+static const char* applySettingsFromForm(const char* body, char* errText, size_t errSize)
 {
   char text[LOGGER_MQTT_BROKER_MAX];
   loggerSettingsConfig candidate;
@@ -1332,6 +1416,41 @@ static const char* applySettingsFromForm(const char* body)
   candidate.tariffGasPricePerM3 =
       formGet(body, "tariffGas", text, sizeof text) ? parseTariffPrice(text) : 0.0f;
 
+  //-- Scheduled tariff price changes ("Effective from"): one rate plus an
+  //-- effective instant per price. A date demands a usable rate (the save is
+  //-- refused otherwise); an empty date clears the schedule. A change whose
+  //-- instant has already arrived is applied right after the save, so the
+  //-- fresh configuration the SPA reads back already shows the swapped prices.
+  if (!applyTariffSchedule(&candidate, body, "tariff1From", "tariff1Scheduled",
+                           LOGGER_TARIFF_SCHEDULE_IMPORT1, "Tariff 1 Delivered", errText, errSize))
+  {
+    return errText;
+  }
+
+  if (!applyTariffSchedule(&candidate, body, "tariff2From", "tariff2Scheduled",
+                           LOGGER_TARIFF_SCHEDULE_IMPORT2, "Tariff 2 Delivered", errText, errSize))
+  {
+    return errText;
+  }
+
+  if (!applyTariffSchedule(&candidate, body, "tariff1ExportFrom", "tariff1ExportScheduled",
+                           LOGGER_TARIFF_SCHEDULE_EXPORT1, "Tariff 1 Received", errText, errSize))
+  {
+    return errText;
+  }
+
+  if (!applyTariffSchedule(&candidate, body, "tariff2ExportFrom", "tariff2ExportScheduled",
+                           LOGGER_TARIFF_SCHEDULE_EXPORT2, "Tariff 2 Received", errText, errSize))
+  {
+    return errText;
+  }
+
+  if (!applyTariffSchedule(&candidate, body, "tariffGasFrom", "tariffGasScheduled",
+                           LOGGER_TARIFF_SCHEDULE_GAS, "Tariff Gas", errText, errSize))
+  {
+    return errText;
+  }
+
   //-- Fixed monthly network and transport costs: an unusable value becomes
   //-- 0.0, which simply earns nothing in the Costs presentation.
   candidate.networkCostsPerMonthEuro =
@@ -1412,6 +1531,11 @@ static const char* applySettingsFromForm(const char* body)
 
     return "persistence failed";
   }
+
+  //-- A scheduled tariff change whose effective instant has already arrived
+  //-- takes over its live price right away, so the fresh configuration the
+  //-- SPA reads back after the save already shows the swapped prices.
+  (void)loggerSettingsApplyDueTariffSchedules();
 
   //-- The persisted configuration owns the board display mode, the panel
   //-- orientation and the idle display time-out too: apply them only now,
@@ -2180,7 +2304,8 @@ static esp_err_t handleConfigSave(httpd_req_t* req)
     return sendError(req, 400, "cannot read body");
   }
 
-  const char* failure = applySettingsFromForm(body);
+  char settingsError[96];
+  const char* failure = applySettingsFromForm(body, settingsError, sizeof settingsError);
 
   if (failure != NULL)
   {
@@ -3959,7 +4084,8 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
   if (strcmp(command, "save") == 0)
   {
-    const char* failure = applySettingsFromForm(body);
+    char settingsError[96];
+    const char* failure = applySettingsFromForm(body, settingsError, sizeof settingsError);
 
     if (failure != NULL)
     {
