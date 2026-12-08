@@ -1,6 +1,6 @@
 # lastDSMRlogger
 <!--
-fileVersion: [86] - 07-12-2026 - 13:32
+fileVersion: [87] - 07-12-2026 - 23:08
 
 Buildnumber: 58
 Last update-date: 2026-12-07
@@ -150,7 +150,7 @@ trusted local network only.
 |esp-idf-wifi-provisioner  |ESP Component Registry `michmich/esp-idf-wifi-provisioner`                                                  |version `0.4.0` (upstream commit `2c7aaa6aa0e319a429186ee470e137b8579f632f`) |
 |ring_file_store           |ESP Component Registry `mrwheel/ring_file_store`                                                            |`^0.1.3` |
 |littlefs                  |ESP Component Registry `joltwallet/littlefs`                                                                |`^1.23.1` |
-|smb_server                |ESP Component Registry `mrwheel/smb_server`                                                                 |`^0.3.1` (GPL-3.0, guest-only read/write SMB2/SMB3 file server) |
+|smb_server                |ESP Component Registry `mrwheel/smb_server`                                                                 |`^0.3.2` (GPL-3.0, guest-only read/write SMB2/SMB3 file server) |
 |mqtt                      |ESP Component Registry `espressif/mqtt`                                                                     |`^1.1.0` (MQTT client for telegram publication and the tariff subscription) |
 |cjson                     |ESP Component Registry `espressif/cjson`                                                                    |`^1.7.19` (tariff document parsing) |
 |mdns                      |ESP Component Registry `espressif/mdns`                                                                     |`^1.15.1` (hostname and `_http._tcp` discovery on the local network) |

@@ -165,12 +165,21 @@ extern const char styleCssEnd[] asm("_binary_style_css_end");
 static httpd_handle_t server;
 static int wsFds[WS_MAX_CLIENTS];
 static SemaphoreHandle_t wsMutex;
+static SemaphoreHandle_t wsSendMutex;
 static TaskHandle_t wsPushTask;
 static uint32_t wsPushedAcceptedCount;
 static uint32_t wsPushedPowerSequence;
 
 static void wsClientsInit(void)
 {
+  //-- The send mutex comes first: wsSendFrame tolerates a missing mutex by
+  //-- sending unlocked, so a failed creation here degrades to the old
+  //-- behaviour instead of stalling every frame.
+  if (wsSendMutex == NULL)
+  {
+    wsSendMutex = xSemaphoreCreateMutex();
+  }
+
   if (wsMutex == NULL)
   {
     wsMutex = xSemaphoreCreateMutex();
@@ -279,6 +288,33 @@ static bool wsClientCount(void)
   return any;
 }
 
+//-- Sends one WebSocket frame with every other sender on the socket locked
+//-- out. The push task (status/telegram/power), the command handlers
+//-- (replies, raw bytes, PONG) and the eviction frame all write to the one
+//-- client socket, and two overlapping send() calls on a single lwIP
+//-- netconn make the second one fail with EINPROGRESS - the "Failed to
+//-- send WS header" warnings that used to drop the browser session on
+//-- every collision. The mutex is created with the client table, before
+//-- the /ws route exists, so every frame goes through here.
+static esp_err_t wsSendFrame(httpd_handle_t target, int fd, httpd_ws_frame_t* frame)
+{
+  esp_err_t result;
+
+  if (wsSendMutex != NULL)
+  {
+    xSemaphoreTake(wsSendMutex, portMAX_DELAY);
+  }
+
+  result = httpd_ws_send_frame_async(target, fd, frame);
+
+  if (wsSendMutex != NULL)
+  {
+    xSemaphoreGive(wsSendMutex);
+  }
+
+  return result;
+}
+
 //-- Sends one text frame to a single client from outside a request. A client
 //-- that cannot be reached is dropped from the table.
 static void wsSendToClient(int fd, const char* text)
@@ -300,7 +336,7 @@ static void wsSendToClient(int fd, const char* text)
   frame.payload = (uint8_t*)(uintptr_t)text;
   frame.len = strlen(text);
 
-  if (httpd_ws_send_frame_async(server, fd, &frame) != ESP_OK)
+  if (wsSendFrame(server, fd, &frame) != ESP_OK)
   {
     wsClientRemove(fd);
   }
@@ -369,7 +405,7 @@ static esp_err_t wsSendReply(httpd_req_t* req, const char* text)
   frame.type = HTTPD_WS_TYPE_TEXT;
   frame.payload = (uint8_t*)(uintptr_t)text;
   frame.len = strlen(text);
-  return httpd_ws_send_frame(req, &frame);
+  return wsSendFrame(req->handle, httpd_req_to_sockfd(req), &frame);
 }
 
 //-- --------------------------------------------------------------------------
@@ -3892,7 +3928,7 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
       frame.type = HTTPD_WS_TYPE_BINARY;
       frame.payload = record->rawBytes;
       frame.len = record->meta.rawLength;
-      esp_err_t sent = httpd_ws_send_frame(req, &frame);
+      esp_err_t sent = wsSendFrame(req->handle, httpd_req_to_sockfd(req), &frame);
       (void)sent;
       free(record);
       return;
@@ -4071,7 +4107,7 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
     frame.type = HTTPD_WS_TYPE_PONG;
     frame.len = 0u;
     frame.payload = NULL;
-    return httpd_ws_send_frame(req, &frame);
+    return wsSendFrame(req->handle, httpd_req_to_sockfd(req), &frame);
   }
 
   if ((frame.type != HTTPD_WS_TYPE_TEXT) || (!frame.final) || (frame.len == 0u))

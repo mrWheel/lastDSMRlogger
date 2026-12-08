@@ -298,7 +298,9 @@ static void ensureTariffSubscription(void)
   }
 
   xSemaphoreTake(clientMutex, portMAX_DELAY);
-  int result = (client != NULL) ? esp_mqtt_client_subscribe(client, wanted, 1) : -1;
+  bool clientConnected =
+      (client != NULL) && (esp_mqtt_client_get_state(client) == MQTT_CLIENT_STATE_CONNECTED);
+  int result = clientConnected ? esp_mqtt_client_subscribe(client, wanted, 1) : -1;
   xSemaphoreGive(clientMutex);
 
   if (result >= 0)
@@ -308,6 +310,15 @@ static void ensureTariffSubscription(void)
     tariffSubscribePending = false;
     tariffSubscribeRetryMs = 0u;
     LOGGER_LOGI(tag, "subscribed to the tariff topic %s (qos 1)", wanted);
+  }
+  else if (!clientConnected)
+  {
+    //-- The client is still bringing the broker connection up (or the broker
+    //-- is down): the component itself logs "Client has not connected" for
+    //-- every subscribe made in this state, so the attempt is deferred to
+    //-- the next tick silently instead. The CONNECTED event re-arms the
+    //-- pending flag, so the subscription lands within a tick of the join.
+    return;
   }
   else
   {

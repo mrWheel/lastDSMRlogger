@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v0.7.9";
+static const char* PROG_VERSION = "v0.7.10";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1004,17 +1004,6 @@ static void wifiTask(void* argument)
     LOGGER_LOGE(tag, "Wi-Fi stack could not initialise: %s", esp_err_to_name(initialised));
   }
 
-  //-- The station never dozes: in the default PWR_SAVE mode the radio
-  // sleeps between beacons and the bursty TX of a large SPA asset
-  // transfer (app.js is over 200 KB) backs up until the transfer dies
-  // mid-body. This logger runs on power, so throughput wins over saving.
-  esp_err_t powerSave = esp_wifi_set_ps(WIFI_PS_NONE);
-
-  if (powerSave != ESP_OK)
-  {
-    LOGGER_LOGW(tag, "Wi-Fi power save could not be disabled: %s", esp_err_to_name(powerSave));
-  }
-
   //-- The persistent link handlers are registered before the provisioner
   //-- starts connecting, so not even the very first signals are missed;
   //-- until the handoff every signal only updates the picture and never
@@ -1045,6 +1034,23 @@ static void wifiTask(void* argument)
   if (result != ESP_OK)
   {
     LOGGER_LOGE(tag, "provisioner start failed: %s", esp_err_to_name(result));
+  }
+
+  //-- The station never dozes: in the default PWR_SAVE mode (the IDF
+  //-- default is WIFI_PS_MIN_MODEM) the radio sleeps between beacons and
+  //-- the bursty TX of a large SPA asset transfer (app.js is over 200 KB)
+  //-- backs up until the transfer dies mid-body. This logger runs on
+  //-- power, so throughput wins over saving. The call sits here because
+  //-- the provisioner initialises the Wi-Fi driver inside
+  //-- wifi_prov_start(); before that point every call returns
+  //-- ESP_ERR_WIFI_NOT_INIT and the warning used to appear on every boot.
+  //-- The setting lives in the driver, so it survives the recovery
+  //-- manager's stop/start escalations and every later reconnect.
+  esp_err_t powerSave = esp_wifi_set_ps(WIFI_PS_NONE);
+
+  if (powerSave != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "Wi-Fi power save could not be disabled: %s", esp_err_to_name(powerSave));
   }
 
   //-- The manager loop: every queued signal is handled first, then the tick
