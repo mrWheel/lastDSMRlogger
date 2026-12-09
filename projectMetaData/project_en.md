@@ -1,5 +1,5 @@
 <!--
-fileVersion: [1] - 02-12-2026 - 17:28
+fileVersion: [2] - 09-12-2026 - 08:11
 -->
 # lastDSMRlogger
 
@@ -23,10 +23,10 @@ browser, stores cumulative readings per hour, day and month on a dedicated
 LittleFS volume, and values every period with either manual tariff prices
 or a dynamic price schedule pushed from your own supplier integration.
 
-Its main features: a single-page web application with eleven views
+Its main features: a single-page web application with twelve views
 (Settings, Telegrams, Phase Load, Show RingFile, an Edit view that revises
-stored periods transactionally, Hours/Days/Months/Actual graphs, Tariffs
-and a live API listing); a telnet console with eighteen commands for
+stored periods transactionally, Hours/Days/Months/Actual graphs, a Status
+report, Tariffs and a live API listing); a telnet console with eighteen commands for
 diagnostics, csv import/export, settings ini export/import and volume
 maintenance; a read/write SMB share of the storage volume; MQTT
 publication of the latest telegram plus a QoS 1 subscription for dynamic
@@ -63,7 +63,7 @@ offline at `http://<hostname>.local/`.
 ## Features
 
 - P1 reception via parserDSMR with per-frame CRC and profile validation, honest counters and UART0 TX forwarding
-- Single-page web app with eleven views over one WebSocket, including a transactional history editor
+- Single-page web app with twelve views over one WebSocket, including a transactional history editor
 - Meter rings on LittleFS (49 hours / 32 days / 25 months) with csv import/export and SMB share
 - Dynamic tariffs over MQTT (retained QoS 1) or HTTP POST, with time-weighted hourly/daily/monthly averages
 - Live power on the on-device TFT panel (nine screens, encoder navigation) and in the browser

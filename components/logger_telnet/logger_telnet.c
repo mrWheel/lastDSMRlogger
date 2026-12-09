@@ -661,6 +661,13 @@ static const char* resetReasonName(uint32_t reason)
   }
 }
 
+//-- The public wrapper the /api/v3/status endpoint answers the reason text
+//-- from: the SPA's Status view shows the same name the console prints.
+const char* loggerTelnetResetReasonName(uint32_t reason)
+{
+  return resetReasonName(reason);
+}
+
 static void printStatus(int fd, char* arguments)
 {
   bool longForm = false;

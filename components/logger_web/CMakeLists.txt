@@ -14,6 +14,6 @@ idf_component_register(
   INCLUDE_DIRS "include"
   EMBED_TXTFILES "web/index.html" "web/app.js" "web/style.css"
   REQUIRES logger_control logger_receiver logger_settings logger_board logger_store
-           logger_telnet logger_tariffs logger_contract espressif__cjson
+           logger_telnet logger_tariffs logger_contract logger_mqtt espressif__cjson
            esp_http_server esp_wifi esp_netif esp_system esp-idf-wifi-provisioner
 )

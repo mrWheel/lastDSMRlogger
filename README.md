@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [88] - 08-12-2026 - 15:02
+fileVersion: [89] - 09-12-2026 - 08:10
 
-Buildnumber: 59
-Last update-date: 2026-12-08
+Buildnumber: 60
+Last update-date: 2026-12-09
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -40,9 +40,9 @@ runs on standard hardware. Either:
 
 What the logger offers, in short — every topic is covered in its own section:
 
-- **Single-page web application** — eleven views (Settings, Telegrams, Phase
-  Load, Show RingFile, Edit, Hours/Days/Months Graph, Actual Graph, Tariffs
-  and API), iOS-style, served by the device itself (section 6);
+- **Single-page web application** — twelve views (Settings, Telegrams, Phase
+  Load, Show RingFile, Edit, Hours/Days/Months Graph, Actual Graph, Status,
+  Tariffs and API), iOS-style, served by the device itself (section 6);
 - **HTTP API and WebSocket** — everything the console and the SPA show is
   also a plain GET under `/api/v3/`, listed live by the device (section 6,
   *API — standard data calls*);
@@ -298,8 +298,8 @@ registry: adding a feature button takes one registry entry in `app.js`
 (including its `group`), a matching `<section>` in `index.html`, and an
 answer to the view's command on the device. The registry's `group` property
 assigns every view to one of the two bars: the **logger bar** shows the
-feature views (Telegrams, Phase Load, Hours, Days, Months, Actual) and ends
-with a **System** button, the **system bar** shows the settings views
+feature views (Telegrams, Phase Load, Hours, Days, Months, Actual, Status)
+and ends with a **System** button, the **system bar** shows the settings views
 (Settings, Show RingFile, Edit, Tariffs, API), carries a **Restart**
 action button and ends with a **Back** button.
 Pressing System swaps to the system bar and opens its first view (Settings);
@@ -524,6 +524,18 @@ restart, with the popup saying so.
   shifts one slot left with every accepted telegram once the table is
   full. The view polls on the Phase Load timer; hovering a slot pops up a
   chip with the sample time, the per-phase kW and the gas m³/h.
+- **Status**: the device's full status report — the same information the
+  telnet console's `status long` command prints. The view reads
+  `GET /api/v3/status` (reception state and P1 pins with their polarity,
+  profile and interval, uptime, the accepted/rejected/sent/data-loss
+  counters, the boot count and last reset reason, the last acceptance,
+  diagnostic and error, the device clock, Wi-Fi, the MQTT publication side
+  while a broadcast interval is configured and the control owners) plus
+  `GET /api/v3/device` (the device state block: copyright, hostname,
+  firmware and toolchain versions with build/compile stamps, memory, chip
+  and flash facts) over plain HTTP when the view opens; the **Refresh**
+  button re-reads both answers. The rows are listed in the console's own
+  order.
 - **Tariffs**: the stored dynamic tariff schedule in two presentations
   behind a **Table/Graph** radio (Table is the default). The **table** lists
   every fetched interval oldest first — **expired records included** — with
@@ -682,7 +694,7 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3`                               |Index: lists all v3 endpoints with descriptions               |
 |GET    |`/api/v3/config`                        |NVS settings + active state + valid choices (data sources, interval bounds, countries, profiles); never includes `mqttPassword` |
 |POST   |`/api/v3/config`                        |Save form-urlencoded settings incl. `rxGpio`, `rxInverted` (0/1) and `interval` (interval clamped to 2..600; one atomic operation; omitted `mqttPassword` keeps the stored password) |
-|GET    |`/api/v3/status`                        |Reception state, counters, last diagnostic, uptime **plus** the console's extra facts: `wifiSsid`, `wifiIp`, `wifiConnected`, `controlWebClaimed`, `controlTelnetClaimed` |
+|GET    |`/api/v3/status`                        |Reception state, counters, last diagnostic, uptime **plus** the console's extra facts: `wifiSsid`, `wifiIp`, `wifiConnected`, `controlWebClaimed`, `controlTelnetClaimed`, the RX/TX polarity (`rxInverted`, `txInverted`), the `sentCount`, the boot statistics (`bootCount`, `lastResetReason`, `lastResetReasonText`) and the MQTT publication side (`mqttIntervalSeconds`, `mqttConnected`, `mqttPublishedCount`) — together the facts the SPA's **Status** view shows |
 |GET    |`/api/v3/version`                       |Console version line as JSON: firmware, parserDSMR, ESP-IDF and gcc versions, compile stamp **and** the component versions (the table also names the vendored `esp32_s3_piggyback` board component) |
 |GET    |`/api/v3/device`                        |Console state block as JSON: copyright, hostname, versions, chip, heap, PSRAM, image and flash facts |
 |GET    |`/api/v3/telegrams`                     |Metadata of retained records (incl. `meterTimeText` from OBIS `0-0:1.0.0`), newest first |

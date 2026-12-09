@@ -1,10 +1,10 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [28] - 08-12-2026 - 21:05
+fileVersion: [29] - 09-12-2026 - 08:10
 
-Buildnumber: 56
-Last update-date: 2026-12-08
+Buildnumber: 57
+Last update-date: 2026-12-09
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
 -->
@@ -12,7 +12,7 @@ Every Markdown document in the project shall include `Buildnumber` and `Last upd
 
 lastDSMRlogger shall read P1 telegrams from a Dutch or Belgian smart meter, validate and decode them through parserDSMR, and make the result available on the local network and on the device itself:
 
-- a single-page web application (SPA) served by the logger, with eleven views: **Settings**, **Telegrams**, **Phase Load** (live power bars), **Show RingFile** (stored periods), **Edit** (the meter-ring history editor), **Hours Graph**, **Days Graph**, **Months Graph**, **Actual Graph**, **Tariffs** and **API**;
+- a single-page web application (SPA) served by the logger, with twelve views: **Settings**, **Telegrams**, **Phase Load** (live power bars), **Show RingFile** (stored periods), **Edit** (the meter-ring history editor), **Hours Graph**, **Days Graph**, **Months Graph**, **Actual Graph**, **Status** (the full device status report), **Tariffs** and **API**;
 - a telnet console on port 23 for operator questions and the volume maintenance commands;
 - an SMB file share exposing the storage volume;
 - a direct OTA firmware upload listener on the local network (section 16);
@@ -81,7 +81,7 @@ In M-Bus **Auto** mode the application shall use the device type reported in the
 
 5. Single-page application
 
-The SPA shall be served from the same origin as the API over one WebSocket (`/ws`) that carries every push and command. The device pushes a status frame every second, telegram updates when the accepted count changes, and a power frame with every accepted telegram; pushes go only to the browser that holds the web control slot. All responses shall carry `Cache-Control: no-store`. The eleven views:
+The SPA shall be served from the same origin as the API over one WebSocket (`/ws`) that carries every push and command. The device pushes a status frame every second, telegram updates when the accepted count changes, and a power frame with every accepted telegram; pushes go only to the browser that holds the web control slot. All responses shall carry `Cache-Control: no-store`. The twelve views:
 
 - **Settings**: the seven groups of section 4 behind a group bar (**P1 port, Display, M-Bus, MQTT, Network, Store, Tariffs**), saved with one action that re-shows the active configuration; settings inputs use the shared fieldset/row style throughout (never ad-hoc styling).
 - **Telegrams**: opens directly with the decoded summary of the newest accepted record — the record list was dropped; its header line carries the sequence number, meter time, profile, meter-reported version and a CRC verdict — and the exact raw bytes with original line endings and trailer, rendered as text and never as HTML (the summary covers available electricity measurements and enabled M-Bus channels of that same telegram). A follow toggle (default on, a Pause/Show button on the view title row) pins the view to the newest record; while paused new arrivals leave the shown record frozen until it ages out of the retained memory, and Show returns to the latest. Wall-clock times render only once the clock is synchronised; until then uptime-relative ages are shown explicitly.
@@ -90,6 +90,7 @@ The SPA shall be served from the same origin as the API over one WebSocket (`/ws
 - **Edit**: the history editor (section 8).
 - **Hours/Days/Months Graph**: per-period used/returned kWh and gas m³ as bar graphs (differences of consecutive counters), with the stored tariff amounts and network costs; the Months view additionally offers a table with **Totals**, **Difference Import/Export** and **Average monthly usage** footer rows, and a Costs mode with per-half-year **Year, Energy, Gas, Netw., Total** columns (Energy = import − export credit) plus an **Average monthly amount** row (÷12).
 - **Actual Graph**: a rolling table/graph of the newest ~100 accepted telegrams with per-phase delivered and returned watts (checkboxes *Import L1..L3*, *Export L1..L3*), held gas m³/h and sample time; capacity 100 slots baseline, doubled to 200 when the heap allowed it at boot (the real slot count is published as `capacity`).
+- **Status**: the device's full status report — the same information the telnet `status long` command prints: the reception state and P1 pins with their polarity, profile and interval, uptime, the four counters, the boot count and last reset reason, the last acceptance, diagnostic and error, the device clock, Wi-Fi, the MQTT publication side while a broadcast interval is configured, the control owners and — below them — the device state block (copyright, hostname, firmware and toolchain versions with build/compile stamps, memory, chip and flash facts). It reads `GET /api/v3/status` and `GET /api/v3/device` over plain HTTP when the view opens and on its **[Refresh]** button, and carries no WebSocket command.
 - **Tariffs**: a stored-schedule query over a window (`from` = now−7 d, `to` = now+366 d, `resolution=raw`) in two presentations behind a **Table/Graph** radio (Table the default): the **table** lists every fetched interval oldest first — expired records included — with the interval start/end, the import/export price per kWh and the gas price per m³, the row active now tinted light blue with all its values bold, and the table seats that row five rows below the top of the visible window when it opens — in Table mode the title, the status line and the presentation toolbar stay pinned under the app header while the records scroll; a **graph** over the same window draws the dynamic import/export/gas step lines in clear colours (red, green — dashed, so a schedule publishing one price for both directions keeps its import line visible — and blue) plus the five manual fixed prices as lighter reference lines (fixed import T1/T2 solid, fixed export T1/T2 dashed so an identical fixed import price stays visible underneath, fixed gas) with a wrapping legend, a price scale and a hover tooltip — the dynamic period on top, the dynamic prices below and the fixed prices last, every amount in its own line colour, and over a hole in the schedule (a gap between two published blocks, which the step line ramps across) the card falls back to the nearest interval instead of vanishing; the view stays empty (one status line, no table/graph) while no interval is stored or the current time is past the last stored end.
 - **API**: a live listing of the endpoint surface.
 The system bar of the view tabs carries a **[Restart]** action button next to **Back**: it synchronises the ring files (`cmd=sync`) and only then opens a popup asking `Restart the device now?` with an **Are you sure** button and a **Cancel** button (`cmd=restart`, which synchronises once more before rebooting); [Cancel], the dim overlay or Escape closes the popup without rebooting, and it closes on its own when the link drops.
@@ -176,7 +177,7 @@ The repository shall ship small host-side Python helpers in `tools/`, each readi
 
 17. Acceptance criteria
 
-1. The project builds with ESP-IDF 6.0.2 for ESP32-S3. After flash and documented Wi-Fi setup, the device serves all eleven SPA views and the SPA opens on **Phase Load** at every reload.
+1. The project builds with ESP-IDF 6.0.2 for ESP32-S3. After flash and documented Wi-Fi setup, the device serves all twelve SPA views and the SPA opens on **Phase Load** at every reload.
 2. Saving a supported country/profile, interval, polarity, M-Bus and MQTT configuration activates the complete configuration and survives a power cycle; an older-versioned stored configuration migrates instead of being rejected. Invalid values produce feedback and preserve the active configuration. A settings ini exported by telnet loads back into a second device and a restart applies it.
 3. Representative valid Dutch and Belgian fixtures travel through the normal receive path and appear in the SPA. The raw response matches the supplied accepted frame byte for byte. The decoded summary matches parser output, including units and missing values. A negative P1 counter value is refused by the store while the raw record stays retained.
 4. Invalid CRC, truncated input and input received during a profile change leave the most recent accepted record intact and raise only the right counters (timeouts and interval-skipped frames never do). Reception recovers on the next complete valid frame. Each read frame, accepted or skipped, also leaves the UART0 TX pin byte-for-byte.

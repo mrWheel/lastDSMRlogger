@@ -77,6 +77,12 @@ typedef struct
 //-- null pointer.
 bool loggerTelnetGetDeviceInfo(loggerTelnetDeviceInfo* out);
 
+//-- Human-readable name of an esp_reset_reason_t value: the reason the last
+//-- boot happened for (a crash reads as PANIC or a watchdog reason). The
+//-- console's status command and the /api/v3/status endpoint name the
+//-- reason from this one mapping. Safe from any task; never returns NULL.
+const char* loggerTelnetResetReasonName(uint32_t reason);
+
 //-- --------------------------------------------------------------------------
 //-- Managed component versions
 //-- --------------------------------------------------------------------------

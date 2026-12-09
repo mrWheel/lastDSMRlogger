@@ -113,6 +113,12 @@ const VIEWS =
    command: "cmd=graph&ring=months", group: "logger"},
   {id: "actualGraph", label: "Actual", section: "viewActualGraph",
    command: "cmd=actualgraph", group: "logger"},
+  // The Status view shows the device's full status report — the same
+  // information the telnet console's "status long" command prints (see
+  // refreshStatusView). It reads GET /api/v3/status plus GET /api/v3/device
+  // over plain HTTP, so it carries a refresh hook instead of a command.
+  {id: "status", label: "Status", section: "viewStatus", command: null,
+   refresh: refreshStatusView, group: "logger"},
   // The Tariffs view reads the stored schedule over plain HTTP (see
   // refreshTariffs), so it carries a refresh hook like the API view
   // instead of a WebSocket command.
@@ -177,11 +183,13 @@ function bindElements()
                "monthsGraphCanvasWrap", "monthsGraphTableWrap", "monthsGraphTable",
                "monthsGraphCostsTableWrap", "monthsGraphCostsTable",
                "actualGraphState", "refreshActualGraph", "actualGraphCanvas", "actualGraphChecks",
+               "statusState", "refreshStatus", "statusTable",
                "tariffsState", "refreshTariffs", "tariffsTable", "tariffsTableWrap",
                "tariffsGraphCanvasWrap", "tariffsGraphCanvas",
                "viewSettings", "viewTelegrams", "viewPower", "viewRingFile", "viewRingEdit",
                "viewHoursGraph",
-               "viewDaysGraph", "viewMonthsGraph", "viewActualGraph", "viewTariffs", "viewApi",
+               "viewDaysGraph", "viewMonthsGraph", "viewActualGraph", "viewStatus",
+               "viewTariffs", "viewApi",
                "apiState", "apiList",
                "takeoverModal", "takeoverMessage", "takeoverTakeBack",
                "restartModal", "restartMessage", "restartConfirm", "restartCancel",
@@ -6463,6 +6471,234 @@ function renderApiList(data)
 }
 
 //-- --------------------------------------------------------------------------
+//-- Status view
+//-- --------------------------------------------------------------------------
+
+function setStatusState(message)
+{
+  el.statusState.textContent = message;
+}
+
+//-- The Status view shows the device's full status report — the same
+//-- information the telnet console's "status long" command prints: the
+//-- reception state and P1 pins, the counters, the boot statistics, MQTT,
+//-- the clock, Wi-Fi, the control owners and the device state block. Both
+//-- answers are read over plain HTTP: GET /api/v3/status carries the live
+//-- facts (the per-second WebSocket status push does not carry the sent
+//-- counter, the boot statistics, the TX polarity or the MQTT fields) and
+//-- GET /api/v3/device carries the device state block the long form adds.
+//-- The view loads when it opens and on [Refresh]; it does not poll.
+function refreshStatusView()
+{
+  setStatusState("Loading the device status ...");
+
+  Promise.all(
+    ["/api/v3/status", "/api/v3/device"].map((url) =>
+      fetch(url, {cache: "no-store"}).then((response) =>
+      {
+        if (!response.ok)
+        {
+          throw new Error("HTTP " + response.status + " from " + url);
+        }
+
+        return response.json();
+      })
+    )
+  )
+    .then((frames) =>
+    {
+      renderStatusView(frames[0], frames[1]);
+    })
+    .catch((error) =>
+    {
+      setStatusState("Could not load the device status: " + error.message + ".");
+    });
+}
+
+//-- Formats a byte count in the unit that fits the value best, exactly as
+//-- the console's state block does: plain bytes below a kibibyte, Kbytes
+//-- up to a mebibyte and Mbytes from there up.
+function formatStatusBytes(bytes)
+{
+  if (bytes < 1024)
+  {
+    return bytes + " bytes";
+  }
+
+  if (bytes < 1024 * 1024)
+  {
+    return (bytes / 1024).toFixed(1) + " Kbytes";
+  }
+
+  return (bytes / (1024 * 1024)).toFixed(1) + " Mbytes";
+}
+
+//-- Formats an uptime in milliseconds the way the console prints it: whole
+//-- days, then the rest of the day as a zero-padded hh:mm:ss.mmm clock.
+function formatStatusUptime(ms)
+{
+  const days = Math.floor(ms / 86400000);
+  const hours = Math.floor(ms / 3600000) % 24;
+  const minutes = Math.floor(ms / 60000) % 60;
+  const seconds = Math.floor(ms / 1000) % 60;
+  const pad = (value) => String(value).padStart(2, "0");
+
+  return days + " d, " + pad(hours) + ":" + pad(minutes) + ":" + pad(seconds) +
+         "." + String(ms % 1000).padStart(3, "0");
+}
+
+//-- Appends one label/value row to the status table; all text goes in
+//-- through textContent.
+function addStatusRow(tbody, label, value)
+{
+  const row = document.createElement("tr");
+
+  const labelCell = document.createElement("td");
+  labelCell.textContent = label;
+
+  const valueCell = document.createElement("td");
+  valueCell.textContent = value;
+
+  row.appendChild(labelCell);
+  row.appendChild(valueCell);
+  tbody.appendChild(row);
+}
+
+//-- Builds the report: the live status lines first (in the console's own
+//-- order, its labels kept), then the device state block the "status
+//-- long" form adds, separated by the copyright line like the console.
+function renderStatusView(status, device)
+{
+  const tbody = el.statusTable.tBodies[0];
+
+  tbody.textContent = "";
+
+  addStatusRow(tbody, "state",
+                status.state + " (" + (status.receiverRunning ? "receiver running"
+                                                             : "receiver stopped") + ")");
+
+  // The RX pin: the test generator has no UART and ignores the polarity;
+  // live data always arrives on the fixed P1 input.
+  addStatusRow(tbody, "rx gpio",
+                status.testMode
+                  ? status.rxGpio + " (test data)"
+                  : status.rxGpio + " (live P1, " + (status.rxInverted ? "inverted" : "normal") +
+                    ")");
+
+  addStatusRow(tbody, "tx gpio",
+                status.txGpio + " (" + (status.txInverted ? "inverted" : "normal") + ")");
+  addStatusRow(tbody, "profile", status.activeProfileId);
+  addStatusRow(tbody, "interval", status.intervalSeconds + " s");
+  addStatusRow(tbody, "uptime", formatStatusUptime(status.uptimeMs));
+  addStatusRow(tbody, "counters",
+                "accepted " + status.acceptedCount + ", rejected " + status.rejectedCount +
+                ", sent " + status.sentCount + ", data loss " + status.dataLossCount);
+  addStatusRow(tbody, "boot count", status.bootCount + " (since zerocounters)");
+  addStatusRow(tbody, "last reset", status.lastResetReasonText);
+
+  addStatusRow(tbody, "last accept",
+                status.hasLastAccepted ? status.lastAcceptedAgeMs + " ms ago" : "none yet");
+
+  // The diagnostic and the error line only exist when something was
+  // recorded, like the console (they stay out of the report otherwise).
+  const diagText = [status.lastDiagReason, status.lastDiagObis]
+    .filter((text) => text && text.length > 0).join(" ");
+
+  if (diagText !== "")
+  {
+    addStatusRow(tbody, "last diag", diagText);
+  }
+
+  if (status.lastError && status.lastError.length > 0)
+  {
+    addStatusRow(tbody, "last error", status.lastError);
+  }
+
+  addStatusRow(tbody, "device time",
+                status.wallClock ? status.deviceTime : "clock not synchronised");
+  addStatusRow(tbody, "wifi", "'" + status.wifiSsid + "' at " + status.wifiIp);
+
+  // The MQTT line only exists while a broadcast interval is configured,
+  // like the console.
+  if (status.mqttIntervalSeconds > 0)
+  {
+    addStatusRow(tbody, "mqtt",
+                  "broker " + (status.mqttConnected ? "connected" : "not connected") +
+                  ", published " + status.mqttPublishedCount +
+                  " (interval " + status.mqttIntervalSeconds + " s)");
+  }
+
+  addStatusRow(tbody, "control",
+                "web " + (status.controlWebClaimed ? "claimed" : "free") +
+                ", telnet " + (status.controlTelnetClaimed ? "claimed" : "free"));
+
+  //-- The device state block (the console's printState): copyright, identity,
+  //-- build versions, chip, memory and flash facts, every size formatted in
+  //-- the unit that fits the value best.
+  addStatusRow(tbody, "copyright", device.copyright);
+  addStatusRow(tbody, "hostname", device.hostname);
+  addStatusRow(tbody, "firmware", device.firmwareVersion + " (" + device.compileDate + ")");
+  addStatusRow(tbody, "compiled", device.compileStamp);
+  addStatusRow(tbody, "compiled with",
+                "ESP-IDF " + device.idfVersion + ", gcc " + device.compilerVersion);
+  addStatusRow(tbody, "sdk version", device.idfVersion);
+  addStatusRow(tbody, "chip model",
+                device.chipModel + " (revision " + device.chipRevisionMajor + "." +
+                device.chipRevisionMinor + ", " + device.chipCores + " core(s))");
+  addStatusRow(tbody, "chip ID",
+                "0x" + Number(device.chipId).toString(16).toUpperCase().padStart(12, "0") +
+                " (efuse mac)");
+  addStatusRow(tbody, "CPU freq", device.cpuFreqMhz + " MHz (configured)");
+  addStatusRow(tbody, "free heap", formatStatusBytes(device.freeHeapBytes));
+  addStatusRow(tbody, "min free heap",
+                formatStatusBytes(device.minFreeHeapBytes) + " (lowest since boot)");
+  addStatusRow(tbody, "max block",
+                formatStatusBytes(device.largestFreeBlockBytes) + " (largest free block)");
+  addStatusRow(tbody, "free PSRAM", formatStatusBytes(device.psramFreeBytes));
+  addStatusRow(tbody, "PSRAM size", formatStatusBytes(device.psramTotalBytes));
+  addStatusRow(tbody, "free internal", formatStatusBytes(device.internalFreeBytes));
+  addStatusRow(tbody, "internal size", formatStatusBytes(device.internalTotalBytes));
+  addStatusRow(tbody, "max int block",
+                formatStatusBytes(device.internalLargestFreeBlockBytes) +
+                " (largest free internal block)");
+
+  if (device.hasAppPartition)
+  {
+    addStatusRow(tbody, "program size",
+                  formatStatusBytes(device.appPartitionBytes) + " (running app partition)");
+
+    if (device.imageVerified)
+    {
+      addStatusRow(tbody, "program used", formatStatusBytes(device.imageBytes));
+      addStatusRow(tbody, "free sketch",
+                    formatStatusBytes(device.appPartitionBytes - device.imageBytes));
+    }
+    else
+    {
+      addStatusRow(tbody, "program used", "not verified");
+    }
+
+    if (device.hasImageHeader)
+    {
+      addStatusRow(tbody, "flash mode", device.flashMode);
+      addStatusRow(tbody, "flash speed", device.flashSpeed);
+    }
+  }
+
+  addStatusRow(tbody, "flash size",
+                device.flashSizeReadable
+                  ? formatStatusBytes(device.flashBytes)
+                  : "unreadable (" + device.flashSizeError + ")");
+  addStatusRow(tbody, "littlefs size",
+                device.hasStoragePartition
+                  ? formatStatusBytes(device.storageKb * 1024)
+                  : "no storage partition");
+
+  setStatusState("The device status as the telnet console's \"status long\" command " +
+                 "reports it: GET /api/v3/status plus GET /api/v3/device.");
+}
+
+//-- --------------------------------------------------------------------------
 //-- Tariffs view
 //-- --------------------------------------------------------------------------
 
@@ -7749,6 +7985,13 @@ function boot()
   el.actualGraphChecks.addEventListener("change", () =>
   {
     drawActualGraph();
+  });
+
+  // The status report is read on demand (and when the view opens): this
+  // button re-reads /api/v3/status and /api/v3/device right away.
+  el.refreshStatus.addEventListener("click", () =>
+  {
+    refreshStatusView();
   });
 
   // The tariff schedule is read on demand (and when the view opens): tariff

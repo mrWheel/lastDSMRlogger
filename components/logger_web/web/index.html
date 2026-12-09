@@ -869,6 +869,29 @@
       </div>
     </section>
 
+    <section id="viewStatus" class="card" hidden>
+      <h2>Status</h2>
+      <div id="statusState" class="message"></div>
+      <div class="listToolbar">
+        <!-- The full status report of the device: the same information the
+             telnet console's "status long" command prints — reception
+             state and P1 pins, counters, boot statistics, MQTT, clock,
+             Wi-Fi, control owners and the device state block. The view
+             reads GET /api/v3/status plus GET /api/v3/device over plain
+             HTTP (see refreshStatusView in app.js); the button re-reads
+             both answers. Rows are built by app.js. -->
+        <button id="refreshStatus" type="button">Refresh</button>
+      </div>
+      <div class="tableWrap">
+        <table id="statusTable">
+          <thead>
+            <tr><th>Item</th><th>Value</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
     <section id="viewTariffs" class="card" hidden>
       <!-- The table view keeps this block (title, status line and the
            presentation toolbar) pinned under the app header while the rows

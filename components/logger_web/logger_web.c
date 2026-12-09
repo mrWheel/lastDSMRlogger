@@ -49,6 +49,7 @@
 #include "logger_board.h"
 #include "logger_control.h"
 #include "logger_contract.h"
+#include "logger_mqtt.h"
 #include "logger_pricing.h"
 #include "logger_receiver.h"
 #include "logger_settings.h"
@@ -79,6 +80,14 @@ extern const char* getAppVersion(void);
 //-- entry (main/app_main.c): the provisioner's own state latches, this one
 //-- follows the station.
 extern bool wifiManagerStationHasIp(void);
+
+//-- The boot statistics the application keeps in NVS (main/app_main.c): how
+//-- often the logger has started since the counters were last zeroed and
+//-- the reset reason of the latest boot. The telnet console reads them
+//-- through the same externs for its status command; the v3 status frame
+//-- reports them to the SPA's Status view.
+extern uint32_t bootCountGet(void);
+extern uint32_t bootResetReasonGet(void);
 
 //-- Embedded SPA assets (EMBED_TXTFILES in CMakeLists.txt).
 extern const char indexHtmlStart[] asm("_binary_index_html_start");
@@ -130,9 +139,11 @@ extern const char styleCssEnd[] asm("_binary_style_css_end");
 //-- as malformed JSON and left the view blank.
 #define WEB_ACTUALGRAPH_JSON_BYTES 24576
 
-//-- The v3 status frame carries the reception status plus the Wi-Fi and
-//-- control owner fields the console's status command reports next to it.
-#define WEB_STATUS_V3_JSON_BYTES 1536
+//-- The v3 status frame carries the reception status plus the Wi-Fi, control
+//-- owner, boot statistic and MQTT fields the console's status command
+//-- reports next to it, so it is sized with headroom above the fullest
+//-- answer (the reset reason text is the longest added field).
+#define WEB_STATUS_V3_JSON_BYTES 2048
 //-- The v3 device frame renders the console's state block and the v3 store
 //-- frame lists every file on the LittleFS volume with the capacity block,
 //-- so both are sized with headroom above the fullest answer.
@@ -3374,7 +3385,8 @@ static const ApiV3Entry apiV3Entries[] = {
     {"GET", "/api/v3/config", "stored settings with the active state and valid choices"},
     {"POST", "/api/v3/config",
      "save form-urlencoded settings; omitting mqttPassword keeps the stored password"},
-    {"GET", "/api/v3/status", "reception state, counters, clock, Wi-Fi and control owners"},
+    {"GET", "/api/v3/status",
+     "reception state, counters, boot statistics, MQTT, clock, Wi-Fi and control owners"},
     {"GET", "/api/v3/version",
      "firmware, parser, ESP-IDF and compiler versions plus the managed component versions"},
     {"GET", "/api/v3/device",
@@ -3495,7 +3507,38 @@ static esp_err_t handleApiV3StatusGet(httpd_req_t* req)
 
   sbAppendFmt(&sb, ",\"controlWebClaimed\":%s", webClaimed ? "true" : "false");
   sbAppendFmt(&sb, ",\"controlTelnetClaimed\":%s", telnetClaimed ? "true" : "false");
+
+  //-- The remaining facts the console's status command prints that the plain
+  //-- status frame does not carry: the RX polarity of the live input, the
+  //-- sent counter over the TX pin with the TX GPIO and its polarity, the
+  //-- NVS boot statistics (boot count since zerocounters and the reset
+  //-- reason of the latest boot) and the MQTT publication side. Together
+  //-- with the fields above they complete the "status long" information
+  //-- the SPA's Status view shows.
+  sbAppendFmt(&sb, ",\"rxInverted\":%s", status.rxInverted ? "true" : "false");
+  sbAppendFmt(&sb, ",\"sentCount\":%" PRIu32, status.sentCount);
+  sbAppendFmt(&sb, ",\"txGpio\":%d", LOGGER_P1_UART0_TX_GPIO);
+  sbAppendFmt(&sb, ",\"txInverted\":%s", status.txInverted ? "true" : "false");
+  sbAppendFmt(&sb, ",\"bootCount\":%u", (unsigned)bootCountGet());
+
+  uint32_t resetReason = bootResetReasonGet();
+
+  sbAppendFmt(&sb, ",\"lastResetReason\":%u", (unsigned)resetReason);
+  sbAppend(&sb, ",\"lastResetReasonText\":");
+  sbAppendJsonString(&sb, loggerTelnetResetReasonName(resetReason));
+
+  loggerMqttStatus mqttStatus;
+  loggerMqttGetStatus(&mqttStatus);
+
+  sbAppendFmt(&sb, ",\"mqttIntervalSeconds\":%" PRIu32, mqttStatus.intervalSeconds);
+  sbAppendFmt(&sb, ",\"mqttConnected\":%s", mqttStatus.connected ? "true" : "false");
+  sbAppendFmt(&sb, ",\"mqttPublishedCount\":%" PRIu32, mqttStatus.publishedCount);
   sbAppend(&sb, "}");
+
+  if (sb.overflow)
+  {
+    LOGGER_LOGE(tag, "status v3 json overflow");
+  }
 
   return sendJson(req, buffer);
 }
