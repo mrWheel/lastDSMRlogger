@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_web.c - SPA, WebSocket transport and JSON API over esp_http_server
-//-- Date: 2026-12-07 · Build: 37
+//-- Date: 2026-12-09 · Build: 38
 //--
 //-- The SPA transfers all dynamic data over one WebSocket at /ws: the device
 //-- pushes status, telegram-list and realtime-power JSON and answers
@@ -96,6 +96,14 @@ extern const char appJsStart[] asm("_binary_app_js_start");
 extern const char appJsEnd[] asm("_binary_app_js_end");
 extern const char styleCssStart[] asm("_binary_style_css_start");
 extern const char styleCssEnd[] asm("_binary_style_css_end");
+
+//-- The built-in contract help documents (EMBED_TXTFILES in CMakeLists.txt):
+//-- the [Help] popup defaults GET /api/v3/help falls back to when the
+//-- storage volume carries no copy of its own.
+extern const char contractHelpEnStart[] asm("_binary_contractHelp_en_md_start");
+extern const char contractHelpEnEnd[] asm("_binary_contractHelp_en_md_end");
+extern const char contractHelpNlStart[] asm("_binary_contractHelp_nl_md_start");
+extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 
 #define WEB_BODY_MAX 768
 #define WEB_STATUS_JSON_BYTES 1024
@@ -3422,6 +3430,9 @@ static const ApiV3Entry apiV3Entries[] = {
      "validate a candidate document (?validateOnly=1) or save it (?generation=N)"},
     {"POST", "/api/v3/contract/seed",
      "build the contract from the legacy tariff settings and save it (?generation=N)"},
+    {"GET", "/api/v3/help?doc=contractHelp_en|contractHelp_nl",
+     "the contract help document as markdown (text/markdown; the volume copy when the "
+     "storage volume carries one, else the built-in default)"},
 };
 
 static esp_err_t handleApiV3IndexGet(httpd_req_t* req)
@@ -4860,6 +4871,96 @@ static esp_err_t handleApiV3ContractSeedPost(httpd_req_t* req)
 }
 
 //-- --------------------------------------------------------------------------
+//-- Contract help documents (the SPA's [Help] button)
+//-- --------------------------------------------------------------------------
+
+//-- The largest help document the endpoint serves from the volume (the
+//-- embedded defaults are far below it; a larger volume file is refused and
+//-- the built-in text stands).
+#define WEB_HELP_MAX_BYTES (32u * 1024u)
+
+//-- The GET: ?doc=contractHelp_en|contractHelp_nl answers the contract help
+//-- document as markdown. The storage volume copy wins when the volume
+//-- carries one (the operator uploads it through the SMB share to customise
+//-- the text); the built-in embedded default stands while the volume holds
+//-- no file of its own. An unknown document name is refused.
+static esp_err_t handleApiV3HelpGet(httpd_req_t* req)
+{
+  const char* query = strchr(req->uri, '?');
+  char docText[32] = {0};
+
+  if ((query == NULL) || !formGet(query + 1, "doc", docText, sizeof docText))
+  {
+    return sendError(req, 400, "the help document name is missing (?doc=contractHelp_en)");
+  }
+
+  const char* start;
+  const char* end;
+
+  if (strcmp(docText, "contractHelp_en") == 0)
+  {
+    start = contractHelpEnStart;
+    end = contractHelpEnEnd;
+  }
+  else if (strcmp(docText, "contractHelp_nl") == 0)
+  {
+    start = contractHelpNlStart;
+    end = contractHelpNlEnd;
+  }
+  else
+  {
+    return sendError(req, 400, "unknown help document");
+  }
+
+  //-- The volume copy first: uploading contractHelp_en.md / contractHelp_nl.md
+  //-- to the volume root through the SMB share replaces the built-in text.
+  //-- A file that cannot be read (or is larger than the bound) falls back to
+  //-- the embedded default.
+  const char* mountPoint = loggerStoreMountPoint();
+
+  if (mountPoint != NULL)
+  {
+    char path[160];
+    snprintf(path, sizeof path, "%s/%s.md", mountPoint, docText);
+
+    FILE* file = fopen(path, "rb");
+
+    if (file != NULL)
+    {
+      fseek(file, 0, SEEK_END);
+      long fileSize = ftell(file);
+      fseek(file, 0, SEEK_SET);
+
+      if ((fileSize >= 0) && ((size_t)fileSize <= WEB_HELP_MAX_BYTES))
+      {
+        char* text = webAllocate((size_t)fileSize + 1u);
+
+        if (text != NULL)
+        {
+          size_t readBytes = fread(text, 1, (size_t)fileSize, file);
+          text[readBytes] = '\0';
+          fclose(file);
+
+          httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+          httpd_resp_set_type(req, "text/markdown; charset=utf-8");
+
+          esp_err_t result = httpd_resp_send(req, text, (ssize_t)readBytes);
+          free(text);
+          return result;
+        }
+      }
+
+      fclose(file);
+      LOGGER_LOGW(tag,
+                  "help document %s.md on the volume could not be read, the built-in text stands",
+                  docText);
+    }
+  }
+
+  return sendAsset(req, start, end, "text/markdown; charset=utf-8");
+}
+
+//-- --------------------------------------------------------------------------
 //-- Server lifecycle
 //-- --------------------------------------------------------------------------
 
@@ -4977,6 +5078,7 @@ esp_err_t loggerWebStart(void)
   registerUri(server, "/api/v3/contract", HTTP_GET, false, handleApiV3ContractGet);
   registerUri(server, "/api/v3/contract", HTTP_POST, false, handleApiV3ContractPost);
   registerUri(server, "/api/v3/contract/seed", HTTP_POST, false, handleApiV3ContractSeedPost);
+  registerUri(server, "/api/v3/help", HTTP_GET, false, handleApiV3HelpGet);
 
   registerUri(server, "/ws", HTTP_GET, true, handleWebSocket);
 

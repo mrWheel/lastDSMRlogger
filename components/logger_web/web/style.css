@@ -1,5 +1,5 @@
 /* lastDSMRlogger SPA — iOS/macOS look and feel
-   Date: 2026-11-25 · Build: 30 */
+   Date: 2026-12-09 · Build: 31 */
 
 :root
 {
@@ -45,6 +45,14 @@
 *
 {
   box-sizing: border-box;
+}
+
+/* The hidden attribute wins over every display declaration: rows that
+   carry their own display (the flex .iosRow rows, the fixed .modal
+   overlay) would otherwise stay on screen while hidden. */
+[hidden]
+{
+  display: none !important;
 }
 
 body
@@ -618,6 +626,24 @@ fieldset.iosGroup legend
   font-size: 0.92rem;
   color: var(--secondary);
   overflow-wrap: anywhere;
+}
+
+/* The contract plan hint rows (see #contractImportModeHint and friends in
+   index.html): the explanation of the chosen plan option stands under its
+   drop-down — secondary text that wraps over the full row width. */
+.planHintRow
+{
+  align-items: flex-start;
+}
+
+.planHint
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--secondary);
 }
 
 .contractTextarea
@@ -1686,6 +1712,173 @@ footer
 }
 
 #restartCancel:active
+{
+  transform: scale(0.97);
+}
+
+/* Contract help popup (see #contractHelpModal in index.html and the help
+   flow in app.js): the wide scrollable card of the [Help] document —
+   language radios on top, the rendered markdown between, [Close] at the
+   bottom. The card keeps the .modalCard look; only the width, the scroll
+   area and the left-aligned text differ. */
+.helpCard
+{
+  max-width: min(760px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+}
+
+.helpLangRow
+{
+  display: flex;
+  gap: 18px;
+  margin: 0 0 12px;
+  font-size: 0.9rem;
+}
+
+.helpLangRow label
+{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.helpLangRow input
+{
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.helpBody
+{
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 6px;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.helpBody h1,
+.helpBody h2,
+.helpBody h3,
+.helpBody h4
+{
+  margin: 18px 0 8px;
+  line-height: 1.3;
+}
+
+.helpBody h1
+{
+  font-size: 1.25rem;
+}
+
+.helpBody h2
+{
+  font-size: 1.1rem;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--separator);
+}
+
+.helpBody h3
+{
+  font-size: 1rem;
+}
+
+.helpBody h4
+{
+  font-size: 0.95rem;
+}
+
+.helpBody p
+{
+  color: var(--fg);
+  margin: 0 0 10px;
+}
+
+.helpBody ul,
+.helpBody ol
+{
+  margin: 0 0 10px;
+  padding-left: 22px;
+}
+
+.helpBody li
+{
+  margin: 3px 0;
+}
+
+.helpBody table
+{
+  width: 100%;
+  margin: 0 0 12px;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.helpBody th,
+.helpBody td
+{
+  padding: 6px 8px;
+  border: 1px solid var(--separator);
+  text-align: left;
+  vertical-align: top;
+}
+
+.helpBody th
+{
+  background: var(--controlFill);
+}
+
+.helpBody code
+{
+  font-family: var(--mono);
+  font-size: 0.85em;
+  background: var(--controlFill);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.helpBody hr
+{
+  border: none;
+  border-top: 1px solid var(--separator);
+  margin: 14px 0;
+}
+
+#contractHelpMessage
+{
+  margin-top: 10px;
+}
+
+/* The popup's [Close]: the same neutral pill as the restart popup's
+   [Cancel]. */
+#contractHelpClose
+{
+  align-self: flex-end;
+  margin-top: 12px;
+  padding: 10px 22px;
+  background: var(--controlFill);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  border: 1px solid var(--separator);
+  border-radius: 11px;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+
+#contractHelpClose:hover
+{
+  background: var(--separator);
+}
+
+#contractHelpClose:active
 {
   transform: scale(0.97);
 }

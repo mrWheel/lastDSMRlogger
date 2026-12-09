@@ -200,8 +200,11 @@ function bindElements()
                "contractExportMode", "contractExportRate1", "contractExportRate2",
                "contractExportRate1Row", "contractExportRate2Row",
                "contractGasMode", "contractGasRate", "contractGasRateRow",
+               "contractImportModeHint", "contractExportModeHint", "contractGasModeHint",
                "contractBuild", "contractIni", "contractValidate", "contractSave",
-               "contractDownload", "contractSeed", "contractMessage"];
+               "contractDownload", "contractSeed", "contractMessage",
+               "contractHelp", "contractHelpModal", "contractHelpClose",
+               "contractHelpBody", "contractHelpMessage"];
 
   ids.forEach((id) =>
   {
@@ -813,7 +816,8 @@ function contractMessage(text)
 
 //-- Shows or hides the rate fields that belong to the chosen plan modes:
 //-- the dual-rate fields appear with the fixed dual modes, the gas field
-//-- with the fixed gas mode.
+//-- with the fixed gas mode. The hint rows under the three plan drop-downs
+//-- are refreshed with the explanation of the chosen option.
 function contractUpdateBasicVisibility()
 {
   el.contractImportRate1Row.hidden = (el.contractImportMode.value !== "fixed1");
@@ -822,6 +826,55 @@ function contractUpdateBasicVisibility()
                                           el.contractExportMode.value === "dynamic");
   el.contractExportRate2Row.hidden = (el.contractExportMode.value !== "fixed2");
   el.contractGasRateRow.hidden = (el.contractGasMode.value !== "fixed1");
+  contractUpdateModeHints();
+}
+
+//-- What each plan drop-down choice means for the calculations: one
+//-- sentence per choice, shown in the hint row under the select. The
+//-- help popup documents the same rules in full.
+const contractModeHintText =
+{
+  contractImportMode:
+  {
+    fixed1: "Every imported kilowatt-hour is charged with Import rate 1, no matter which register (T1 or T2) it ran through: Import € = (ΔT1 + ΔT2) × rate 1. The meter's tariff indicator plays no role in pricing.",
+    fixed2: "Each import register is charged with its own rate: Import € = ΔT1 × rate 1 + ΔT2 × rate 2. Rate 1 prices register 1-0:1.8.1 (tariff 1), rate 2 prices register 1-0:1.8.2 (tariff 2). The tariff indicator only shows which tariff is active now — it never re-prices stored history.",
+    dynamic: "No manual import rate is used: every priced slice takes the import price of the tariff-table interval that is active at that moment (the schedule published over MQTT or POST /api/v3/newTariffs). A slice the table does not cover falls back to the manual Tariff 1 Delivered price of the Tariffs settings."
+  },
+  contractExportMode:
+  {
+    none: "The revision gets no export plan: exported kilowatt-hours earn no credit and the export amount stays 0 (the console logs this once per boot).",
+    fixed1: "Every exported kilowatt-hour is credited with Export rate 1: Export € = (ΔErT1 + ΔErT2) × rate 1 — a credit; a negative rate turns it into a charge.",
+    fixed2: "Each export register is credited with its own rate: Export € = ΔErT1 × rate 1 + ΔErT2 × rate 2. Rate 1 prices register 1-0:2.8.1, rate 2 prices register 1-0:2.8.2.",
+    dynamic: "No manual export rate is used: every priced slice takes the export price of the tariff-table interval that is active at that moment. A slice the table does not cover falls back to the manual Tariff 1 Received price of the Tariffs settings."
+  },
+  contractGasMode:
+  {
+    none: "The revision gets no gas plan: the gas amount stays 0 no matter how much gas the meter reports.",
+    fixed1: "Every cubic metre is charged with the Gas rate: Gas € = Δm³ × rate. The full document can add a volume correction factor and a billing-unit conversion (kWh, MWh or therm)."
+  }
+};
+
+//-- Writes the explanation of the currently chosen option into the hint
+//-- row under each plan drop-down. Called whenever a plan select changes
+//-- or the Contract group opens (contractUpdateBasicVisibility).
+function contractUpdateModeHints()
+{
+  const hintPairs =
+  [
+    ["contractImportMode", "contractImportModeHint"],
+    ["contractExportMode", "contractExportModeHint"],
+    ["contractGasMode", "contractGasModeHint"]
+  ];
+
+  hintPairs.forEach((pair) =>
+  {
+    const hintText = (contractModeHintText[pair[0]] || {})[el[pair[0]].value] || "";
+    const hintParagraph = el[pair[1]];
+    const hintRow = hintParagraph.parentElement;
+
+    hintRow.hidden = (hintText.length === 0);
+    hintParagraph.textContent = hintText;
+  });
 }
 
 //-- Renders the installed state, the active revision and the revision
@@ -1277,6 +1330,300 @@ function contractBuild()
 
   el.contractIni.value = lines.join("\r\n") + "\r\n";
   contractMessage("Document built. Press Validate to check it, then Save to apply it.");
+}
+
+//-- --------------------------------------------------------------------------
+//-- Contract help popup (the [Help] button of the Contract settings group)
+//-- --------------------------------------------------------------------------
+//
+// The popup shows the contract help document as markdown: GET
+// /api/v3/help?doc=contractHelp_en or contractHelp_nl returns the
+// storage-volume copy when the volume carries one (upload it through the
+// SMB share to customise the text) and the built-in default otherwise.
+// The English/Dutch radios pick the document and the choice is
+// remembered in localStorage (English is the default). [Close], clicking
+// the dim overlay or pressing Escape closes the popup.
+//
+// The tiny markdown renderer below covers the documents' own subset:
+// comments, headings, --- rules, pipe tables, (nested) lists and the
+// **bold** and `code` runs. The text is HTML-escaped before anything
+// else happens, so a document on the volume can never inject markup.
+
+const contractHelp =
+{
+  loading: false
+};
+
+//-- The language the popup shows: the checked radio, English when none
+//-- is checked.
+function contractHelpLang()
+{
+  const checked = el.contractHelpModal.querySelector("input[name='contractHelpLang']:checked");
+  return (checked && (checked.value === "en" || checked.value === "nl")) ? checked.value : "en";
+}
+
+//-- Opens the popup: restores the remembered language choice (English is
+//-- the default), then loads the document.
+function contractHelpOpen()
+{
+  el.contractHelpMessage.textContent = "";
+
+  const savedLang = localStorage.getItem("contractHelpLang");
+  if (savedLang === "en" || savedLang === "nl")
+  {
+    const radio = el.contractHelpModal.querySelector(
+        "input[name='contractHelpLang'][value='" + savedLang + "']");
+    if (radio)
+      radio.checked = true;
+  }
+
+  el.contractHelpModal.hidden = false;
+  contractHelpLoad();
+}
+
+// Retires the popup; the loaded text stays in the body for the next open.
+function closeContractHelpModal()
+{
+  el.contractHelpModal.hidden = true;
+}
+
+//-- Fetches the help document of the checked language and renders it into
+//-- the popup body. The language choice is remembered for the next open.
+function contractHelpLoad()
+{
+  if (contractHelp.loading)
+    return;
+
+  const lang = contractHelpLang();
+  contractHelp.loading = true;
+  el.contractHelpMessage.textContent = "Loading the help text ...";
+
+  fetch("/api/v3/help?doc=contractHelp_" + lang, {cache: "no-store"})
+    .then((response) =>
+    {
+      if (!response.ok)
+        throw new Error("HTTP " + response.status);
+      return response.text();
+    })
+    .then((text) =>
+    {
+      localStorage.setItem("contractHelpLang", lang);
+      el.contractHelpBody.innerHTML = contractHelpRenderMarkdown(text);
+      el.contractHelpMessage.textContent = "";
+    })
+    .catch((error) =>
+    {
+      el.contractHelpBody.innerHTML = "";
+      el.contractHelpMessage.textContent =
+          "The help text could not be loaded: " + error.message;
+    })
+    .finally(() =>
+    {
+      contractHelp.loading = false;
+    });
+}
+
+//-- Renders the help document (markdown) into safe HTML. The text is
+//-- escaped first, so nothing in the document can inject markup; the
+//-- renderer then walks the lines over the documents' own subset:
+//-- comments, headings, --- rules, pipe tables, nested lists and the
+//-- inline **bold** and `code` runs.
+function contractHelpRenderMarkdown(markdown)
+{
+  const escapeHtml = (text) => text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+
+  //-- The inline runs on already-escaped text: **bold** and `code`.
+  const inline = (text) => text
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+
+  const lines = escapeHtml(markdown.replace(/<!--[\s\S]*?-->/g, "")).split("\n");
+  const html = [];        // every tag is its own entry; the join order is
+                          // the document order, so nesting falls out right
+  const listStack = [];   // tags of the open lists, innermost last
+  const liStack = [];     // liStack[d]: html index of the <li> open at
+                          // depth d, or -1 when no item of that depth runs
+  const liParts = [];     // liParts[d]: the raw text fragments of the <li>
+                          // open at depth d; they join into one run so a
+                          // **bold** may span the soft wraps of the item
+  let tableOpen = false;
+
+  //-- Closes the <li> open at depth: its text rides on its own entry (so
+  //-- it stays ahead of any nested list that opened inside it) while the
+  //-- closing tag rides as its own entry at the close point (so it lands
+  //-- behind that nested list).
+  const closeLiAt = (depth) =>
+  {
+    if ((depth >= 0) && (depth < liStack.length) && (liStack[depth] >= 0))
+    {
+      const parts = liParts[depth] || [];
+      html[liStack[depth]] += " " + inline(parts.join(" "));
+      html.push("</li>");
+      liStack[depth] = -1;
+      liParts[depth] = null;
+    }
+  };
+
+  const closeTable = () =>
+  {
+    if (tableOpen)
+    {
+      html.push("</tbody></table>");
+      tableOpen = false;
+    }
+  };
+
+  //-- Paragraph fragments (soft-wrapped lines) join into one <p> so a
+  //-- **bold** or `code` run may span the wrap.
+  let paraParts = [];
+
+  const flushPara = () =>
+  {
+    if (paraParts.length > 0)
+    {
+      html.push("<p>" + inline(paraParts.join(" ")) + "</p>");
+      paraParts = [];
+    }
+  };
+
+  //-- Closes the lists and items deeper than depth: the list at depth
+  //-- itself stays open for the next item of that depth (one list per
+  //-- level, no re-opening between items). depth -1 closes everything —
+  //-- a blank line, heading, rule, table or paragraph ends the list.
+  const closeListTo = (depth) =>
+  {
+    while (listStack.length > depth + 1)
+    {
+      closeLiAt(listStack.length - 1);
+      html.push("</" + listStack.pop() + ">");
+      liStack.length = listStack.length;
+      liParts.length = listStack.length;
+    }
+  };
+
+  lines.forEach((rawLine) =>
+  {
+    const line = rawLine.replace(/\s+$/, "");
+
+    if (line.trim().length === 0)
+    {
+      flushPara();
+      closeListTo(-1);
+      closeTable();
+      return;
+    }
+
+    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+    if (heading)
+    {
+      flushPara();
+      closeListTo(-1);
+      closeTable();
+      const level = heading[1].length;
+      html.push("<h" + level + ">" + inline(heading[2].trim()) + "</h" + level + ">");
+      return;
+    }
+
+    if (/^---+$/.test(line.trim()))
+    {
+      flushPara();
+      closeListTo(-1);
+      closeTable();
+      html.push("<hr>");
+      return;
+    }
+
+    if (line.trim().startsWith("|"))
+    {
+      flushPara();
+      closeListTo(-1);
+      const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
+
+      //-- The |---|---| row right under the header opens the body; it is
+      //-- not a data row.
+      if (cells.every((cell) => /^[\s:.-]*$/.test(cell)))
+        return;
+
+      if (!tableOpen)
+      {
+        tableOpen = true;
+        html.push("<table><thead><tr>" +
+                  cells.map((cell) => "<th>" + inline(cell.trim()) + "</th>").join("") +
+                  "</tr></thead><tbody>");
+      }
+      else
+      {
+        html.push("<tr>" +
+                  cells.map((cell) => "<td>" + inline(cell.trim()) + "</td>").join("") +
+                  "</tr>");
+      }
+
+      return;
+    }
+
+    closeTable();
+
+    const unordered = line.match(/^(\s*)[-*]\s+(.*)$/);
+    const ordered = line.match(/^(\s*)\d+\.\s+(.*)$/);
+    const item = unordered || ordered;
+
+    if (item)
+    {
+      const kind = unordered ? "ul" : "ol";
+      const depth = Math.floor(item[1].length / 2);
+
+      //-- A list item ends a running paragraph; close everything deeper
+      //-- than this item, open the lists missing up to its depth and
+      //-- close the previous sibling item.
+      flushPara();
+      closeListTo(depth);
+
+      while (listStack.length < depth + 1)
+      {
+        html.push("<" + kind + ">");
+        listStack.push(kind);
+      }
+
+      closeLiAt(depth);
+
+      html.push("<li>");
+      liStack[depth] = html.length - 1;
+      liParts[depth] = [item[2]];
+      return;
+    }
+
+    //-- A plain line continues the list item its indentation belongs to
+    //-- (the deepest open one when the indentation matches none) or
+    //-- stands as a paragraph.
+    const plainDepth = Math.floor((line.length - line.trimStart().length) / 2);
+    let targetDepth = (plainDepth < listStack.length) ? plainDepth : -1;
+
+    if ((targetDepth < 0) || (liStack[targetDepth] === undefined) || (liStack[targetDepth] < 0))
+    {
+      targetDepth = (listStack.length > 0) ? listStack.length - 1 : -1;
+    }
+
+    if ((targetDepth >= 0) && (liStack[targetDepth] >= 0))
+    {
+      if (liParts[targetDepth] === undefined)
+        liParts[targetDepth] = [];
+      liParts[targetDepth].push(line.trim());
+      return;
+    }
+
+    //-- A running paragraph swallows the line; the blank-line, heading,
+    //-- rule, table and item branches above flush it.
+    closeListTo(-1);
+    paraParts.push(line.trim());
+  });
+
+  flushPara();
+  closeListTo(-1);
+  closeTable();
+  return html.join("");
 }
 
 // The bounds of the rfs sync interval, taken from the published choices
@@ -7865,6 +8212,27 @@ function boot()
   el.contractDownload.addEventListener("click", contractDownload);
   el.contractSeed.addEventListener("click", contractSeed);
 
+  // The contract help popup: [Help] opens it, the language radios reload
+  // the document in the chosen language, [Close], the dim overlay and the
+  // Escape key close it (the Escape handling lives with the restart
+  // popup's below).
+  el.contractHelp.addEventListener("click", contractHelpOpen);
+
+  el.contractHelpClose.addEventListener("click", closeContractHelpModal);
+
+  el.contractHelpModal.addEventListener("click", (event) =>
+  {
+    if (event.target === el.contractHelpModal)
+    {
+      closeContractHelpModal();
+    }
+  });
+
+  el.contractHelpModal.querySelectorAll("input[name='contractHelpLang']").forEach((radio) =>
+  {
+    radio.addEventListener("change", contractHelpLoad);
+  });
+
   // Show starts the live follow of every newly accepted telegram (the
   // button becomes Pause); Pause freezes the shown telegram again.
   el.showTelegram.addEventListener("click", () =>
@@ -8052,6 +8420,11 @@ function boot()
     if ((event.key === "Escape") && (el.restartModal.hidden === false))
     {
       closeRestartModal();
+    }
+
+    if ((event.key === "Escape") && (el.contractHelpModal.hidden === false))
+    {
+      closeContractHelpModal();
     }
   });
 

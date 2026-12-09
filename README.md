@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [89] - 09-12-2026 - 08:10
+fileVersion: [90] - 09-12-2026 - 10:05
 
-Buildnumber: 60
+Buildnumber: 61
 Last update-date: 2026-12-09
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -321,9 +321,9 @@ restart, with the popup saying so.
 - **Settings**: prefilled with the configuration currently stored in NVS and
   refilled after every save, so the form always shows the settings in force.
   The form is switched by a radio-style group bar — **P1 port**, **Display**,
-  **M-Bus**, **MQTT**, **Network**, **Store** and **Tariffs** — the same
-  groups the telnet settings ini writes; one **Save** button submits the
-  whole configuration.
+  **M-Bus**, **MQTT**, **Network**, **Store**, **Tariffs** and **Contract** —
+  the first seven the same groups the telnet settings ini writes; one
+  **Save** button submits the whole configuration.
   A *Data source* toggle (iOS-style switch) switches between **Live data**
   (the fixed P1 input on UART0, GPIO43/44) and **Test data** (the internal
   generator); a *P1 RX polarity* toggle (iOS-style switch) selects **Normal**
@@ -377,7 +377,21 @@ restart, with the popup saying so.
   meter's tariff indicator (OBIS `0-0:96.14.0`) names which of the two
   tariff prices of a direction values a reading; a meter that names no
   active tariff prices like tariff 1. Gas is only ever delivered to the
-  home, so it needs no Received price. Save validates and
+  home, so it needs no Received price.
+  A **Contract** group holds the energy-contract panel: the installed state,
+  the active revision and the revision summary; a basic setup (contract
+  currency, effective from, the import/export/gas plan drop-downs — each
+  with a hint row explaining the chosen option's calculation — and the rate
+  fields the choice needs) that builds a minimal `energyContract.ini` into
+  the document box; and the document box itself with **Validate**, **Save**,
+  **Download .ini** and **Seed from current rates** (a save on a stale
+  generation is refused and the panel reloads the current document). The
+  panel's **[Help]** button opens the contract help document in English or
+  Dutch — the storage-volume copy when the volume carries one, else the
+  built-in default that ships with the firmware — explaining every field
+  and how the amounts are calculated. Once a contract is installed it
+  prices the ring amounts; the legacy Tariffs prices keep pricing until a
+  save installs the contract. Save validates and
   applies the complete configuration as one operation and stores it in NVS;
   on any failure the active configuration is preserved and the reason is
   shown.
@@ -712,6 +726,10 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/tariffs`                       |The active electricity tariff interval, or an explicit unavailable report |
 |GET    |`/api/v3/tariffs?from=<utc>&to=<utc>&resolution=raw\|hour\|day\|month` |Stored intervals (`raw`) or time-weighted price averages for the UTC range; gas prices only come back with `raw` — averaged buckets do not carry them |
 |POST   |`/api/v3/newTariffs`                    |Accepts the shared newTariff schedule JSON document (the exact same format as on the MQTT topic); invalid documents answer 400 with the validator's reason |
+|GET    |`/api/v3/contract`                      |The stored energy contract (`energyContract.ini`) with its parse verdict and activation state: installed flag, generation, revisions with their effective-from instants and states |
+|POST   |`/api/v3/contract`                      |Validates a candidate document (`?validateOnly=1`) or saves it (`?generation=N`); a stale generation answers 409, a document that does not parse answers 400 with the validator's reason |
+|POST   |`/api/v3/contract/seed`                 |Builds the contract from the legacy Tariffs settings (Tariff 1/2 Delivered and Received, Tariff Gas, the monthly network amount as a recurring charge) and saves it (`?generation=N`) |
+|GET    |`/api/v3/help?doc=contractHelp_en\|contractHelp_nl` |The contract help document as markdown (`text/markdown`): the storage-volume copy when the volume carries one (upload it through the SMB share to customise it), else the built-in default that ships with the firmware — the text behind the SPA's Contract panel [Help] popup |
 
 ### Test data mode
 

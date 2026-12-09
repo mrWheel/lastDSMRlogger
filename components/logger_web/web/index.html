@@ -355,7 +355,11 @@
              or dynamic document without advanced fields, and the raw INI
              document with validation preview, save, download and the seed
              action. The document is the source of truth: the basic setup
-             only fills the textarea, everything else is edited there. -->
+             only fills the textarea, everything else is edited there.
+             Every plan drop-down carries a hint row that explains the
+             chosen option and its calculation (contractUpdateModeHints in
+             app.js); the [Help] button opens the two-language help
+             document (GET /api/v3/help). -->
         <div class="settingsGroup" data-group="contract" hidden>
           <fieldset class="iosGroup">
             <legend>Energy contract</legend>
@@ -371,20 +375,26 @@
               <label>Revisions</label>
               <span id="contractRevisionList" class="contractValue">—</span>
             </div>
+            <div class="iosRow">
+              <label></label>
+              <button id="contractHelp" type="button"
+                      data-tip="Opens the help text: what every field means, what each drop-down choice calculates and how the amounts are built (English or Dutch).">
+                Help</button>
+            </div>
           </fieldset>
 
           <fieldset class="iosGroup">
             <legend>Basic setup</legend>
             <div class="iosRow">
               <label for="contractCurrency"
-                     data-tip="Selects the currency the contract amounts are written in.">
+                     data-tip="The ISO code written next to every contract amount (three letters, EUR default). It labels the amounts; the logger never converts currencies.">
                 Contract currency</label>
               <input id="contractCurrency" type="text" maxlength="3" value="EUR"
                      aria-label="Contract currency (ISO code)">
             </div>
             <div class="iosRow">
               <label for="contractEffectiveFrom"
-                     data-tip="Starts this revision at the selected local date and time in the billing timezone. Later consumption uses the new tariff.">
+                     data-tip="Starts this revision at the selected local date and time in the billing timezone. The device switches over by itself when the moment arrives; consumption before that instant keeps the rates that were active then — history is never re-priced.">
                 Effective from</label>
               <input id="contractEffectiveFrom" type="datetime-local"
                      aria-label="Effective from (local date and time)">
@@ -398,6 +408,9 @@
                 <option value="fixed2">Fixed dual rate (T1 + T2)</option>
                 <option value="dynamic">Dynamic tariff feed</option>
               </select>
+            </div>
+            <div class="iosRow planHintRow">
+              <p id="contractImportModeHint" class="planHint"></p>
             </div>
             <div class="iosRow" id="contractImportRate1Row">
               <label for="contractImportRate1"
@@ -424,6 +437,9 @@
                 <option value="dynamic">Dynamic tariff feed</option>
               </select>
             </div>
+            <div class="iosRow planHintRow">
+              <p id="contractExportModeHint" class="planHint"></p>
+            </div>
             <div class="iosRow" id="contractExportRate1Row" hidden>
               <label for="contractExportRate1"
                      data-tip="The credit per kilowatt-hour for exported electricity, all-in.">
@@ -446,6 +462,9 @@
                 <option value="none">No gas</option>
                 <option value="fixed1">Fixed single rate (per m³)</option>
               </select>
+            </div>
+            <div class="iosRow planHintRow">
+              <p id="contractGasModeHint" class="planHint"></p>
             </div>
             <div class="iosRow" id="contractGasRateRow" hidden>
               <label for="contractGasRate"
@@ -994,6 +1013,26 @@
       <p id="restartMessage">The ring files are synchronized. Restart the device now?</p>
       <button id="restartConfirm" type="button">Are you sure</button>
       <button id="restartCancel" type="button">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Contract help popup (see the contract help flow in app.js): the
+       [Help] button of the Contract settings group opens it. The
+       English/Dutch radios pick the document — GET /api/v3/help serves
+       the storage-volume copy when the volume carries one and the
+       built-in default otherwise. The choice is remembered in
+       localStorage (English is the default). [Close], clicking the dim
+       overlay or pressing Escape closes the popup. -->
+  <div id="contractHelpModal" class="modal" hidden>
+    <div class="modalCard helpCard">
+      <h2>Contract help</h2>
+      <div class="helpLangRow" role="radiogroup" aria-label="Help language">
+        <label><input type="radio" name="contractHelpLang" value="en" checked> English</label>
+        <label><input type="radio" name="contractHelpLang" value="nl"> Dutch</label>
+      </div>
+      <div id="contractHelpBody" class="helpBody"></div>
+      <div id="contractHelpMessage" class="message"></div>
+      <button id="contractHelpClose" type="button">Close</button>
     </div>
   </div>
 
