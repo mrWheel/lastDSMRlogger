@@ -640,6 +640,12 @@ fieldset.iosGroup legend
 {
   flex: 1 1 auto;
   min-width: 0;
+  /* Zero intrinsic width on purpose: the settings form is a grid with a
+     max-content first column, and the long hint sentences would otherwise
+     inflate that column and stretch every row of the Contract group past
+     the card. The flex grow above still fills the row, so the text wraps
+     over the full row width as before. */
+  width: 0;
   margin: 0;
   font-size: 0.8rem;
   line-height: 1.45;

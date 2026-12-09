@@ -351,11 +351,13 @@
 
         <!-- Energy contract: the billing document the pricing engine runs
              on. The panel shows the installed state and the revision
-             summary, a basic setup that builds a fixed single, fixed dual
-             or dynamic document without advanced fields, and the raw INI
-             document with validation preview, save, download and the seed
-             action. The document is the source of truth: the basic setup
-             only fills the textarea, everything else is edited there.
+             summary and a basic setup that builds a fixed single, fixed
+             dual or dynamic document without advanced fields. The raw INI
+             document box stays hidden: the operator works with the basic
+             setup only, [Build INI] fills the box and the [Save] button
+             below the groups rebuilds the document from the setup and
+             saves it (contractSaveFromSettings in app.js); the Validate,
+             Download .ini and Seed actions act on the box as before.
              Every plan drop-down carries a hint row that explains the
              chosen option and its calculation (contractUpdateModeHints in
              app.js); the [Help] button opens the two-language help
@@ -476,25 +478,27 @@
             <div class="iosRow">
               <label></label>
               <button id="contractBuild" type="button"
-                      data-tip="Writes a minimal contract document for the chosen plans into the document box below.">
+                      data-tip="Builds a minimal contract document for the chosen plans; the Save below applies it.">
                 Build INI</button>
             </div>
           </fieldset>
 
           <fieldset class="iosGroup">
             <legend>Document</legend>
+            <!-- The document box carries the INI text the actions act on
+                 (contractRender loads the stored document into it, Build
+                 INI and the group's Save write the built document); it
+                 stays off screen — the operator never needs to see the
+                 raw INI. -->
             <textarea id="contractIni" class="contractTextarea" spellcheck="false" rows="16"
-                      aria-label="Contract INI document"
+                      aria-label="Contract INI document" hidden
                       placeholder="[Contract]&#10;schemaVersion = 1&#10;contractCurrency = EUR"></textarea>
             <div class="contractButtonRow">
               <button id="contractValidate" type="button"
-                      data-tip="Parses the document above and reports the first problem without saving anything.">
+                      data-tip="Parses the contract document and reports the first problem without saving anything.">
                 Validate</button>
-              <button id="contractSave" type="button"
-                      data-tip="Saves the document above to the device; the pricing engine uses it from the next reading on.">
-                Save</button>
               <button id="contractDownload" type="button"
-                      data-tip="Downloads the document above as energyContract.ini.">
+                      data-tip="Downloads the contract document as energyContract.ini.">
                 Download .ini</button>
               <button id="contractSeed" type="button"
                       data-tip="Builds the contract from the current Tariffs settings and saves it; the legacy pricing keeps running until then.">
@@ -507,7 +511,10 @@
         <!-- The one Save button of the settings screen: it stands below the
              sections and is visible on all of them, submitting the complete
              configuration (every group's fields, shown or not) as one
-             operation. -->
+             operation. On the Contract group the same press also saves the
+             energy contract (contractSaveFromSettings in app.js): the
+             document is rebuilt from the basic setup and posted beside the
+             settings save. -->
         <button id="saveSettings" type="submit">Save</button>
       </form>
     </section>

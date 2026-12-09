@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [90] - 09-12-2026 - 10:05
+fileVersion: [91] - 09-12-2026 - 12:31
 
-Buildnumber: 61
+Buildnumber: 62
 Last update-date: 2026-12-09
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -379,13 +379,16 @@ restart, with the popup saying so.
   active tariff prices like tariff 1. Gas is only ever delivered to the
   home, so it needs no Received price.
   A **Contract** group holds the energy-contract panel: the installed state,
-  the active revision and the revision summary; a basic setup (contract
+  the active revision and the revision summary; and a basic setup (contract
   currency, effective from, the import/export/gas plan drop-downs — each
   with a hint row explaining the chosen option's calculation — and the rate
-  fields the choice needs) that builds a minimal `energyContract.ini` into
-  the document box; and the document box itself with **Validate**, **Save**,
-  **Download .ini** and **Seed from current rates** (a save on a stale
-  generation is refused and the panel reloads the current document). The
+  fields the choice needs) that builds a minimal `energyContract.ini`. The
+  document box itself stays hidden — the operator never needs to see the
+  raw INI — while **Validate**, **Download .ini** and **Seed from current
+  rates** act on it (a save on a stale generation is refused and the panel
+  reloads the current document). The single **Save** button below the
+  groups is the contract's Save on this group too: one press rebuilds the
+  document from the basic setup and saves it beside the settings save. The
   panel's **[Help]** button opens the contract help document in English or
   Dutch — the storage-volume copy when the volume carries one, else the
   built-in default that ships with the firmware — explaining every field

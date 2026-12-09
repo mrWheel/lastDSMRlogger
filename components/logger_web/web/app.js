@@ -201,7 +201,7 @@ function bindElements()
                "contractExportRate1Row", "contractExportRate2Row",
                "contractGasMode", "contractGasRate", "contractGasRateRow",
                "contractImportModeHint", "contractExportModeHint", "contractGasModeHint",
-               "contractBuild", "contractIni", "contractValidate", "contractSave",
+               "contractBuild", "contractIni", "contractValidate",
                "contractDownload", "contractSeed", "contractMessage",
                "contractHelp", "contractHelpModal", "contractHelpClose",
                "contractHelpBody", "contractHelpMessage"];
@@ -1115,20 +1115,24 @@ function contractSeed()
     });
 }
 
-//-- The Build INI button: assembles a minimal document from the basic
-//-- setup fields. It replaces the document box only after a confirmation
-//-- when the box already holds text, so a hand-edited document is never
-//-- lost silently.
+//-- The Build INI button: assembles a minimal document from the basic setup
+//-- fields into the (hidden) document box. The box is not on screen any
+//-- more, so a rebuild can never lose a hand-edited document and the old
+//-- confirmation guard is gone with the visible box.
 function contractBuild()
 {
-  const existing = el.contractIni.value.trim();
-
-  if ((existing.length > 0) &&
-      !window.confirm("Building replaces the document box. Continue?"))
+  if (contractBuildDocument())
   {
-    return;
+    contractMessage("Document built. Press Save to apply it.");
   }
+}
 
+//-- Builds the document from the basic setup fields and writes it into the
+//-- document box; returns false (with the missing field named in the
+//-- contract message) when a required field is empty. The bottom [Save] of
+//-- the Contract group runs this before it saves the contract.
+function contractBuildDocument()
+{
   const currency = (el.contractCurrency.value || "EUR").trim().toUpperCase() || "EUR";
 
   //-- The effective-from text: the browser's date/time control yields
@@ -1329,7 +1333,21 @@ function contractBuild()
   }
 
   el.contractIni.value = lines.join("\r\n") + "\r\n";
-  contractMessage("Document built. Press Validate to check it, then Save to apply it.");
+
+  return true;
+}
+
+//-- The Contract group's share of the bottom [Save]: rebuilds the document
+//-- from the basic setup fields and saves it beside the settings POST of
+//-- the same button press. A build that misses a required field reports
+//-- itself in the contract message and skips the contract save; the
+//-- settings save of the press is unaffected.
+function contractSaveFromSettings()
+{
+  if (contractBuildDocument())
+  {
+    contractSave();
+  }
 }
 
 //-- --------------------------------------------------------------------------
@@ -2186,6 +2204,16 @@ function saveSettings(event)
                scheduleBody;
 
   wsSend(body);
+
+  //-- On the Contract group the same [Save] press also saves the energy
+  //-- contract: the document is rebuilt from the basic setup fields (the
+  //-- box stays hidden, so a rebuild can never lose a hand edit) and
+  //-- posted beside the settings save. A build that misses a required
+  //-- field reports itself and skips the contract save only.
+  if (document.querySelector('input[name="settingsSection"]:checked').value === "contract")
+  {
+    contractSaveFromSettings();
+  }
 }
 
 function handleSaveResult(message)
@@ -8205,10 +8233,10 @@ function boot()
   el.contractGasMode.addEventListener("change", contractUpdateBasicVisibility);
 
   // The contract panel's own buttons (all type="button": the settings Save
-  // below never fires for them).
+  // below never fires for them). The contract Save rides the settings Save
+  // of the Contract group (contractSaveFromSettings in saveSettings).
   el.contractBuild.addEventListener("click", contractBuild);
   el.contractValidate.addEventListener("click", contractValidate);
-  el.contractSave.addEventListener("click", contractSave);
   el.contractDownload.addEventListener("click", contractDownload);
   el.contractSeed.addEventListener("click", contractSeed);
 
