@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_mqtt.h - MQTT telegram publication and tariff ingestion
-//-- Date: 2026-11-22 · Build: 6
+//-- Date: 2026-12-10 · Build: 7
 //--
 //-- When the stored configuration names a broker and a broadcast interval
 //-- above zero, a background task publishes the most recently accepted
@@ -46,13 +46,16 @@ bool loggerMqttIsConnected(void);
 
 //-- The publication status the status console shows while a broadcast
 //-- interval is configured: the interval in seconds, whether the client is
-//-- connected to the broker right now and how many telegram documents the
-//-- client has published since boot (a reboot starts the count at zero).
+//-- connected to the broker right now, how many telegram documents the
+//-- client has published since boot and how many complete messages it has
+//-- received on the tariff topic since boot (both counts start at zero at
+//-- a reboot).
 typedef struct
 {
   uint32_t intervalSeconds;
   bool connected;
   uint32_t publishedCount;
+  uint32_t receivedCount;
 } loggerMqttStatus;
 
 //-- Copies a consistent publication status snapshot into status (leaving it

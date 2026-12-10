@@ -1,13 +1,14 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.h - on-device TFT debug lines and user screens
-//-- Date: 2026-12-10 · Build: 25
+//-- Date: 2026-12-10 · Build: 27
 //--
-//-- Before the first telegram the TFT shows debug lines describing what the
-//-- device is doing: the active browser screen name, telegram reception on
-//-- P1, the start of the WiFi portal with its IP address, and the SSID and
-//-- IP address after connecting. Once the first telegram arrives the screen
-//-- is cleared and taken over by the user screens: PHASE LOAD (signed watt
+//-- Before the first telegram the TFT shows a scrolling boot log: the
+//-- application appends one line per boot step (the tasks it starts, the
+//-- Wi-Fi connection, the joined SSID or the portal address, the wait for
+//-- the first telegram) and the newest lines stand on the panel, older ones
+//-- scrolling off the top. Once the first telegram arrives the screen is
+//-- cleared and taken over by the user screens: PHASE LOAD (signed watt
 //-- bars per phase plus the total, consumption red and feed-in green, the
 //-- channel label left of every bar and the import or export watts under
 //-- it, the bar track a few pixels away from both panel edges on a fully
@@ -15,7 +16,7 @@
 //-- PHASE POWER screen per phase plus a TOTAL screen (each showing only
 //-- the active direction of its channel: the direction word, the watts of
 //-- that direction as 90 px digit bitmaps with the unit W behind them and
-//-- the running cost line) and three SYSTEM INFO screens (the device
+//-- the running cost line) and four SYSTEM INFO screens (the device
 //-- facts grouped in logical sections, every line title case in the 18 px
 //-- face with the colons of a screen aligned on one shared label column and
 //-- no data ever wrapping). Every screen has a dark blue heading row with
@@ -81,20 +82,36 @@ void loggerBoardSetRotation(bool upsideDown);
 //-- the panel permanently on. Without a usable panel the call is a no-op.
 void loggerBoardSetDisplayTimeoutMinutes(uint16_t minutes);
 
-//-- Shows the name of the screen the browser is currently on.
+//-- --------------------------------------------------------------------------
+//-- Boot log (the scrolling lines before the first telegram)
+//-- --------------------------------------------------------------------------
+
+//-- Appends one line to the scrolling boot log shown before the first
+//-- accepted telegram: the newest lines stand at the bottom of the panel
+//-- and older ones scroll off the top once the log is full. The line is
+//-- clipped to the panel width; while the power screens are active the
+//-- line is dropped (the boot log no longer has a screen). A NULL or empty
+//-- line appends nothing.
+void loggerBoardBootLog(const char* line);
+
+//-- Shows the name of the screen the browser is currently on as a boot
+//-- log line ("screen : <name>").
 void loggerBoardShowScreen(const char* screen);
 
-//-- Shows the parserDSMR library version on the boot debug lines, taken
-//-- from dsmrParserVersion(). An empty or NULL value leaves the line blank.
+//-- Shows the parserDSMR library version on the boot log ("parser : <v>"),
+//-- taken from dsmrParserVersion(). An empty or NULL value leaves the
+//-- version blank.
 void loggerBoardShowParserVersion(const char* version);
 
-//-- Notes an accepted telegram on the P1 input.
+//-- Notes an accepted telegram on the P1 input as a boot log line.
 void loggerBoardNoteTelegram(uint32_t sequence);
 
-//-- Notes that the captive portal is active at the given URL.
+//-- Notes that the captive portal is active at the given URL as boot log
+//-- lines.
 void loggerBoardWifiPortal(const char* url);
 
-//-- Notes the joined network and the assigned IP address.
+//-- Notes the joined network and the assigned IP address as boot log lines
+//-- (and feeds the SSID and IP of the SYSTEM INFO (Meter & Net) screen).
 void loggerBoardWifiConnected(const char* ssid, const char* ip);
 
 //-- --------------------------------------------------------------------------
@@ -166,6 +183,72 @@ typedef void (*loggerBoardTariffGetter)(uint8_t tariffIndicator, float* importPr
 //-- drawing (a NULL getter keeps both prices at zero on the "EUR" default).
 void loggerBoardSetTariffGetter(loggerBoardTariffGetter getter);
 
+//-- --------------------------------------------------------------------------
+//-- Device facts for the SYSTEM INFO (Device) screen
+//-- --------------------------------------------------------------------------
+
+//-- Room for the hostname string the provider hands back (the settings
+//-- hostname is at most 32 characters plus the NUL).
+#define LOGGER_BOARD_HOSTNAME_MAX 33
+
+//-- The device facts of the SYSTEM INFO (Device) screen the board does not
+//-- own: the effective hostname, the rfs synchronisation interval in
+//-- minutes, the energy contract state (installed, and whether its active
+//-- revision prices any channel off the dynamic tariff feed) and the MQTT
+//-- broker state (broker configured, client connected). The board never
+//-- depends on the settings, contract or MQTT components, so the
+//-- application wires them together through this provider, like the tariff
+//-- getter above; without a provider the screen reads the facts as unknown
+//-- (no hostname, zero interval, no contract, MQTT off).
+typedef struct
+{
+  char hostname[LOGGER_BOARD_HOSTNAME_MAX];
+  uint16_t rfsSyncIntervalMinutes;
+  bool contractInstalled;
+  bool contractDynamic; //-- an active channel plan prices off the tariff feed
+  bool mqttBrokerConfigured;
+  bool mqttConnected;
+} loggerBoardDeviceInfo;
+
+typedef void (*loggerBoardDeviceInfoGetter)(loggerBoardDeviceInfo* out);
+
+//-- Installs the device info provider the SYSTEM INFO (Device) screen
+//-- queries while drawing (a NULL provider keeps the facts unknown).
+void loggerBoardSetDeviceInfoGetter(loggerBoardDeviceInfoGetter getter);
+
+//-- --------------------------------------------------------------------------
+//-- MQTT facts for the SYSTEM INFO (MQTT) screen
+//-- --------------------------------------------------------------------------
+
+//-- Room for the broker string the provider hands back; the screen clips a
+//-- longer value with a trailing ellipsis, so this only bounds the struct.
+#define LOGGER_BOARD_MQTT_BROKER_MAX 64
+
+//-- The MQTT facts of the SYSTEM INFO (MQTT) screen the board does not
+//-- own: the broker URL/IP, its port, the broadcast interval in seconds,
+//-- whether a broker is configured at all, whether the client is connected
+//-- to the broker right now and the message counts since boot (published
+//-- telegram documents and complete messages received on the tariff
+//-- topic). The board never depends on the settings or MQTT components, so
+//-- the application wires them together through this provider; without a
+//-- provider the screen reads the facts as unknown (no broker, off).
+typedef struct
+{
+  char broker[LOGGER_BOARD_MQTT_BROKER_MAX];
+  uint16_t port;
+  uint32_t intervalSeconds;
+  bool configured;
+  bool connected;
+  uint32_t publishedCount;
+  uint32_t receivedCount;
+} loggerBoardMqttInfo;
+
+typedef void (*loggerBoardMqttInfoGetter)(loggerBoardMqttInfo* out);
+
+//-- Installs the MQTT info provider the SYSTEM INFO (MQTT) screen queries
+//-- while drawing (a NULL provider keeps the facts unknown).
+void loggerBoardSetMqttInfoGetter(loggerBoardMqttInfoGetter getter);
+
 //-- Watt scale ladder shared by the panel bars and the SPA realtime view:
 //-- the smallest step that fits the largest absolute watt of a frame is
 //-- picked, so both presentations scale identically. The steps roughly
@@ -207,7 +290,7 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- the body with the unit W behind them at the 30 px face, and the
 //-- running cost of that channel's own flow as a plain 19 px line above
 //-- the status row.
-//-- The three
+//-- The four
 //-- SYSTEM INFO screens group the device facts into sections, every line
 //-- title case in the 18 px face with the colons of a screen aligned on
 //-- one shared label column;
@@ -224,7 +307,8 @@ void loggerBoardShowPower(const loggerPowerSnapshot* snapshot);
 //-- The rotary encoder is the only means to browse: it walks through all
 //-- screens one by one, PHASE LOAD -> PHASE 1 -> PHASE 2 -> PHASE 3 ->
 //-- TOTAL -> SYSTEM INFO (reception) -> SYSTEM INFO (meter & net) ->
-//-- SYSTEM INFO (device) and back. The AUX button never switches a screen
+//-- SYSTEM INFO (device) -> SYSTEM INFO (mqtt) and back. The AUX button
+//-- never switches a screen
 //-- (it is reserved for leaving a future menu); while the idle time-out has
 //-- the panel dark, any AUX press lights it again. Every event on any
 //-- button — encoder turns, the encoder button and the AUX button —

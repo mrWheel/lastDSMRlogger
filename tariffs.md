@@ -1,7 +1,8 @@
-fileVersion: [1] - 02-12-2026 - 17:22
 
 # Implement dynamic electricity tariffs in lastDSMRlogger
-
+<!--
+fileVersion: [1] - 02-12-2026 - 17:22
+-->
 Extend lastDSMRlogger to accept dynamic electricity tariffs through MQTT and an HTTP API. Users obtain prices from their energy supplier and publish them through Home Assistant, Node-RED, or a custom application. Support any supplier that can produce the documented JSON format.
 
 Inspect the project first. Reuse its MQTT client, HTTP routing, configuration, time handling, and history storage where suitable. Follow the project’s ESP-IDF and C conventions. Write all new code comments, API messages, UI text, and documentation in English.

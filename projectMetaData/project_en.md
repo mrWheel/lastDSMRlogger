@@ -1,106 +1,102 @@
 <!--
-fileVersion: [2] - 09-12-2026 - 08:11
+fileVersion: [3] - 10-12-2026 - 14:19
+Buildnumber: 1
+Last update-date: 2026-12-10
 -->
 # lastDSMRlogger
 
 ## Overview
 
 lastDSMRlogger is a complete, self-contained P1 smart-meter logger for the
-ESP32-S3, built as a native ESP-IDF 6.0.2 application for the TFT LCD
-Display EC11 Piggyback Board v3. It reads the telegrams a Dutch or Belgian
-smart meter publishes on its P1 port, validates and decodes them with the
-parserDSMR component (framing, CRC check, country and protocol profiles,
-OBIS field decoding and M-Bus submeter interpretation), and makes every
-result available on the local network and on the device's own TFT panel —
-no cloud account, no external service, no vendor lock-in.
+ESP32-S3, built for the TFT LCD Display EC11 and the
+<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/">Piggyback Board</a>. The logger
+reads the telegrams that smart meters send out on their
+P1 port, validates and decodes them with the parserDSMR library
+(framing, CRC check, country and protocol profiles, OBIS field decoding and
+M-Bus submeter interpretation)
+and makes every result available on the local network and on the device's own
+TFT screen — without a cloud account, without an external service,
+without vendor lock-in.
 
-The project was created to give energy-conscious households and tinkerers a
-small, readable and fully documented logger that answers the practical
-questions around a P1 meter: what is flowing through my connection right
-now, what did it cost me this month, and can I keep the history locally in
-a form I trust. It shows live per-phase power bars on the panel and in the
-browser, stores cumulative readings per hour, day and month on a dedicated
-LittleFS volume, and values every period with either manual tariff prices
-or a dynamic price schedule pushed from your own supplier integration.
+The project was created to give energy-conscious households and `makers`
+a small, readable and fully documented logger that answers the
+practical questions around a P1 meter: what is flowing through my
+connection right now, what it has cost this month, and whether I can keep the
+history locally in a reliable format. It shows live
+power bars per phase on the panel and in the browser, stores
+cumulative counters per hour, day and month on its own LittleFS volume, and
+values every period with manual tariff prices or with a dynamic
+price schedule supplied by your own supplier integration.
 
-Its main features: a single-page web application with twelve views
-(Settings, Telegrams, Phase Load, Show RingFile, an Edit view that revises
-stored periods transactionally, Hours/Days/Months/Actual graphs, a Status
-report, Tariffs and a live API listing); a telnet console with eighteen commands for
-diagnostics, csv import/export, settings ini export/import and volume
-maintenance; a read/write SMB share of the storage volume; MQTT
-publication of the latest telegram plus a QoS 1 subscription for dynamic
-tariff schedules; and nine on-device TFT screens (power bars, per-channel
-import/export with active prices, and three system-information screens)
-navigated with the board's rotary encoder. Telegrams are retained in RAM,
-counted with honest reception statistics, and forwarded byte-for-byte on
-the UART0 TX pin for a second consumer.
+The main features: 
+- a single-page web application
+with which you can query and configure nearly everything from the device:
+telegrams, live power per phase, stored periods, graphs,
+tariffs, status and settings, including an Edit view that
+restores stored periods transactionally; 
+- a
+telnet console for diagnostics, csv import/export,
+settings ini export/import and volume management; 
+- a read/write SMB share
+of the storage volume; 
+- MQTT publication of the latest telegram plus a
+QoS 1 subscription for dynamic tariff schedules; 
+- TFT screens on
+the device itself (power bars, import/export per channel with active
+prices and system information), fully operated with the board's
+rotary encoder. Telegrams are kept in RAM, counted
+with honest reception statistics and forwarded byte-for-byte on
+the UART0 TX pin for a second receiver.
 
-The target audience is homeowners with a P1-capable meter who want local
-insight and history, and developers who want a worked example of a serious
-ESP-IDF application: versioned NVS settings with migration, idempotent
-Wi-Fi recovery, control slots per channel, durable journal-based ring
-edits, a bounded tariff validator, and host-side Python publishers for
-real (EnergyZero) and random test prices.
+The target audience is the homeowner with a P1 meter who wants local insight and
+history, and the developer who wants a worked-out example of a
+solid embedded application: versioned settings with migration,
+idempotent Wi-Fi recovery, per-channel control slots, durable
+journal-based ring operations, a bounded tariff validator and
+host-side Python publishers for real (EnergyZero) and random
+test prices.
 
-Technically the device is an ESP32-S3 (8 MB flash, 8 MB octal PSRAM) on the
-EC11 piggy-back board (ST7789 TFT, rotary encoder, buttons). The meter
-hangs on fixed UART0 pins (RX GPIO44, TX GPIO43) while the console runs on
-USB-Serial-JTAG; polarity of both lines is a setting. The SPA, the telnet
-console, the SMB share and MQTT are re-armed through one idempotent
-startup path on every Wi-Fi join. The meter store keeps three ring files
-(49 hours, 32 days, 25 months) with nine values per record including the
-three tariff amounts and prorated network costs; the tariff store keeps one
-compact binary document fed by both MQTT and HTTP.
+Technically the device is an ESP32-S3 (8 MB flash, 8 MB octal PSRAM) on
+the EC11 piggyback board (ST7789 TFT, rotary encoder, buttons). The meter
+hangs on the fixed UART0 pins (RX GPIO44, TX GPIO43); the polarity of both
+lines can be set to "Non-Inverting" or "Inverting". The
+meter store keeps three ring files (49 hours, 32 days, 25 months).
 
-It works like this: the meter sends a telegram, the parser accepts or
-rejects it with exact counters, the SPA and panel refresh from one owner
-task, the store minutes out the used energy at the active price, and every
-hour, day and month closes as a stored period — downloadable as csv,
-editable through the browser, shareable over SMB, and always queryable
-offline at `http://<hostname>.local/`.
+The firmware runs on any ESP32-S3 N8R8 board. For the best experience, use the
+<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/">Piggyback Board</a> with a TFT LCD and a rotary encoder.
 
 ## Features
 
-- P1 reception via parserDSMR with per-frame CRC and profile validation, honest counters and UART0 TX forwarding
-- Single-page web app with twelve views over one WebSocket, including a transactional history editor
+- P1 reception via <a href="https://github.com/mrWheel/parserDSMR">parserDSMR</a> with per-frame CRC and profile validation, honest counters and UART0 TX forwarding
+- Single-page web app with which everything can be queried and configured, including a transactional history editor
 - Meter rings on LittleFS (49 hours / 32 days / 25 months) with csv import/export and SMB share
-- Dynamic tariffs over MQTT (retained QoS 1) or HTTP POST, with time-weighted hourly/daily/monthly averages
-- Live power on the on-device TFT panel (nine screens, encoder navigation) and in the browser
-- Telnet console (18 commands) and versioned NVS settings with ini export/import and migration
-- Robust Wi-Fi recovery: backoff, deadlines, idempotent service re-arm, captive-portal provisioning
+- Dynamic tariffs via MQTT (retained QoS 1) or HTTP POST, with time-weighted hour/day/month averages
+- Live power on the TFT panel, operated with the rotary encoder, and in the browser
+- Telnet console with ini export/import, migration of <a href="https://willem.aandewiel.nl/index.php/2024/09/24/slimme-meter-uitlezer-nieuwe-functionaliteit/">DSMRlogger32</a> files and various query commands
 
 ## Installation
 
-Flash with ESP-IDF 6.0.2: `idf.py set-target esp32s3`, `idf.py build`,
-`idf.py -p /dev/cu.usbmodem… flash monitor`. Wire the meter's P1 port
-through a conditioning interface to the board's UART0 RX pad, power on,
-provision Wi-Fi via the captive portal `lastDSMRlogger-Setup`, then open
-`http://lastlogger.local/` (or the reported IP). Full wiring and build
-instructions are in the repository README.
+Installation happens through the flasher website [flasher.aandewiel.nl](https://flasher.aandewiel.nl): connect the board to the USB port of your
+computer, open the site and flash the software to the board. Flash both the
+firmware and the file system the first time; flash only the firmware for later
+firmware updates, because re-flashing the file system erases the stored
+history.
 
 ## Usage
 
-Open the SPA and set the data source, RX/TX polarity, read interval,
-country and profile in Settings, then watch Telegrams or Phase Load.
-Publish a price schedule with `tools/getPrices.py` (real prices) or
-`tools/randomEnergyTariffs.py` (test prices), or POST it to
+Open the SPA and set the data source, RX/TX polarity,
+read interval, country and profile in Settings, then view Telegrams or
+Phase Load. Publish a price schedule with `tools/getPrices.py` (real
+prices) or `tools/randomEnergyTariffs.py` (test prices), or POST it to
 `/api/v3/newTariffs`. Use the telnet console (`telnet <ip> 23`) for
 `ring2csv`, `populate`, `settings save` and diagnostics, and the SMB share
-`DSMRLOGGER` to reach the volume from any desktop.
+`DSMRLOGGER` to reach the volume from any desktop (within your own network).
 
 ## Requirements
 
-- ESP-IDF 6.0.2 for building; an ESP32-S3 TFT LCD EC11 Piggyback Board v3 as target
-- A P1-capable smart meter with a 3.3 V-compatible conditioned signal on UART0 RX
-- Python 3.8 or higher on the host for the supplier/publisher tools
+- The firmware runs on any ESP32-S3 board with 8 MiB flash memory and 8 MiB PSRAM. For the best experience, use the esp32_s3_piggyback board with a TFT LCD and a rotary encoder.
+- A smart meter as used in the Netherlands, Belgium, Hungary, Sweden, Finland, Lithuania, Ireland, Luxembourg and Switzerland.
 
 ## License
 
 This project is licensed under the MIT license.
-
-## Contact
-
-Questions and issues: the GitHub repository
-[github.com/mrWheel/lastDSMRlogger](https://github.com/mrWheel/lastDSMRlogger),
-or via [willem.aandewiel.nl](https://willem.aandewiel.nl/).

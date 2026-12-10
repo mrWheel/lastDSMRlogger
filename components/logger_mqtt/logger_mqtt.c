@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_mqtt.c - MQTT telegram publication and tariff ingestion
-//-- Date: 2026-11-24 · Build: 10
+//-- Date: 2026-12-10 · Build: 11
 //--
 //-- One background task owns the esp_mqtt client and the broadcast cadence.
 //-- It keeps a copy of the relevant settings behind a mutex; the settings
@@ -101,6 +101,12 @@ static bool taskStarted = false;
 //-- increments it under clientMutex right after a successful publish and
 //-- the status readers only read the 32-bit value. A reboot starts at zero.
 static volatile uint32_t publishedCount = 0u;
+
+//-- Complete messages the client has received on the tariff topic since
+//-- boot: the event task increments it when the last payload fragment of a
+//-- message on the topic has landed (oversized messages and foreign topics
+//-- never reach that point). A reboot starts at zero.
+static volatile uint32_t receivedCount = 0u;
 
 //-- --------------------------------------------------------------------------
 //-- Tariff ingestion (the subscription side of the client)
@@ -241,6 +247,10 @@ static void handleTariffMessageData(esp_mqtt_event_t* event)
 
   if (tariffRxReceived >= tariffRxTotal)
   {
+    //-- The whole message on the tariff topic has landed: count it even
+    //-- when the pending slot cannot take it (the message was received).
+    receivedCount++;
+
     if (tariffPendingBuffer == NULL)
     {
       tariffPendingBuffer = allocateTariffBuffer();
@@ -960,4 +970,5 @@ void loggerMqttGetStatus(loggerMqttStatus* status)
 
   status->connected = loggerMqttIsConnected();
   status->publishedCount = publishedCount;
+  status->receivedCount = receivedCount;
 }

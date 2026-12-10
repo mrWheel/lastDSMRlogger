@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: app_main.c - application entry
-//-- Date: 2026-12-03 · Build: 28
+//-- Date: 2026-12-10 · Build: 30
 //--
 //-- Boot order: NVS comes up first and the stored settings are read, because
 //-- the stored display mode decides whether the board stays up ("No Display"
@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v0.8.9";
+static const char* PROG_VERSION = "v1.0.1";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -52,6 +52,7 @@ static const char* PROG_VERSION = "v0.8.9";
 #include "freertos/task.h"
 #include "dsmr_parser.h"
 #include "logger_board.h"
+#include "logger_contract.h"
 #include "logger_control.h"
 #include "logger_mqtt.h"
 #include "logger_pricing.h"
@@ -374,6 +375,7 @@ static void startSmbShare(void)
 
   LOGGER_LOGI(tag, "SMB share '%s' open on port %u (read/write, guest access)", config.share_name,
               (unsigned)config.port);
+  loggerBoardBootLog("smb share up");
 }
 
 //-- Direct firmware upload from the local network through mrwheel's
@@ -430,6 +432,7 @@ static void startOtaUpload(void)
 
   LOGGER_LOGI(tag, "OTA upload ready on TCP port %u (idf.py ota --host %s.local)",
               (unsigned)config.port, hostname);
+  loggerBoardBootLog("ota listener up");
 }
 
 //-- ==========================================================================
@@ -618,21 +621,25 @@ static void handleStationUp(void)
   //-- while the station is down). On a recovery this is the re-arm the old
   //-- code missed: publication must travel again after the outage.
   loggerMqttSetNetworkReady(true);
+  loggerBoardBootLog("mqtt network ready");
 
   //-- The captive portal released port 80 when it stopped: serve the SPA and
   //-- open the telnet console. Each channel arbitrates its own clients: one
   //-- browser page and one telnet session may be active at the same time.
   loggerWebStart();
+  loggerBoardBootLog("web server up");
 
   esp_err_t telnetStarted = loggerTelnetStart();
 
   if (telnetStarted != ESP_OK)
   {
     LOGGER_LOGE(tag, "telnet console could not start: %s", esp_err_to_name(telnetStarted));
+    loggerBoardBootLog("telnet failed");
   }
   else
   {
     LOGGER_LOGI(tag, "telnet console open on port 23");
+    loggerBoardBootLog("telnet console up");
   }
 
   startSmbShare();
@@ -1029,6 +1036,8 @@ static void wifiTask(void* argument)
   provisionerConfig.on_connected = onWifiConnected;
   provisionerConfig.on_portal_start = onWifiPortalStart;
 
+  loggerBoardBootLog("wifi connecting...");
+
   esp_err_t result = wifi_prov_start(&provisionerConfig);
 
   if (result != ESP_OK)
@@ -1237,6 +1246,112 @@ static void tftTariffPrices(uint8_t tariffIndicator, float* importPricePerKwh,
   snprintf(currencyOut, currencySize, "%s", loggerTariffsCurrency());
 }
 
+//-- Device facts provider of the SYSTEM INFO (Device) screen: the effective
+//-- hostname (the stored one, or the built-in default when none is stored),
+//-- the rfs synchronisation interval, the energy contract state and the
+//-- MQTT broker state. The board never depends on the settings, contract or
+//-- MQTT components, so the application wires them together here, exactly
+//-- like the tariff getter above. The contract reads Dynamic when the
+//-- active revision has a single channel plan pricing off the dynamic
+//-- tariff feed, Fixed when all its plans carry contract rates; while no
+//-- revision is active yet (the clock not past any effectiveFrom) the whole
+//-- document answers.
+static void tftDeviceInfo(loggerBoardDeviceInfo* out)
+{
+  loggerSettingsConfig settings;
+  bool haveSettings = (loggerSettingsLoad(&settings) == ESP_OK);
+
+  memset(out, 0, sizeof *out);
+
+  if (haveSettings)
+  {
+    snprintf(out->hostname, sizeof out->hostname, "%s",
+             (settings.hostname[0] != '\0') ? settings.hostname : LOGGER_HOSTNAME_DEFAULT);
+    out->rfsSyncIntervalMinutes = settings.rfsSyncIntervalMinutes;
+    out->mqttBrokerConfigured = (settings.mqttBroker[0] != '\0');
+  }
+
+  out->mqttConnected = loggerMqttIsConnected();
+  out->contractInstalled = loggerContractInstalled();
+
+  if (out->contractInstalled)
+  {
+    const loggerContract* model = NULL;
+    const loggerContractRevision* revision = NULL;
+
+    loggerContractLock();
+    model = loggerContractActive();
+
+    if (model != NULL)
+    {
+      revision = loggerContractActiveRevisionAt(model, time(NULL));
+
+      if (revision != NULL)
+      {
+        const char* const planRefs[3] = {revision->importPlan, revision->exportPlan,
+                                         revision->gasPlan};
+
+        for (int index = 0; index < 3; index++)
+        {
+          const loggerContractPlan* plan = loggerContractFindPlan(model, planRefs[index]);
+
+          if ((plan != NULL) && (plan->pricingMode == LOGGER_CONTRACT_MODE_DYNAMIC))
+          {
+            out->contractDynamic = true;
+            break;
+          }
+        }
+      }
+      else
+      {
+        for (uint8_t index = 0; index < model->planCount; index++)
+        {
+          if (model->plans[index].pricingMode == LOGGER_CONTRACT_MODE_DYNAMIC)
+          {
+            out->contractDynamic = true;
+            break;
+          }
+        }
+      }
+    }
+
+    loggerContractUnlock();
+  }
+}
+
+//-- MQTT facts provider of the SYSTEM INFO (MQTT) screen: the broker URL/IP,
+//-- the effective port (the settings default when the stored one is zero),
+//-- the broadcast interval in seconds, whether a broker is configured at
+//-- all, the client's connection state and the message counts since boot
+//-- (published telegram documents and complete messages received on the
+//-- tariff topic). The board never depends on the settings or MQTT
+//-- components, so the application wires them together here, exactly like
+//-- the device info provider above.
+static void tftMqttInfo(loggerBoardMqttInfo* out)
+{
+  memset(out, 0, sizeof *out);
+
+  loggerSettingsConfig settings;
+
+  if (loggerSettingsLoad(&settings) == ESP_OK)
+  {
+    out->configured = (settings.mqttBroker[0] != '\0');
+
+    //-- The broker text can outgrow the board's room (the screen clips a
+    //-- long value anyway): copy at most what fits.
+    snprintf(out->broker, sizeof out->broker, "%.*s", (int)sizeof out->broker - 1,
+             settings.mqttBroker);
+    out->port = (settings.mqttPort != 0u) ? settings.mqttPort : LOGGER_SETTINGS_MQTT_PORT_DEFAULT;
+    out->intervalSeconds = settings.mqttIntervalSeconds;
+  }
+
+  loggerMqttStatus mqttStatus;
+  loggerMqttGetStatus(&mqttStatus);
+  out->connected = mqttStatus.connected;
+  out->publishedCount = mqttStatus.publishedCount;
+  out->receivedCount = mqttStatus.receivedCount;
+}
+
 //-- --------------------------------------------------------------------------
 //-- Deferred receiver start (the boot must never wait on the P1 port)
 //-- --------------------------------------------------------------------------
@@ -1262,6 +1377,13 @@ static void receiverStartTask(void* argument)
   if (started != ESP_OK)
   {
     LOGGER_LOGE(tag, "receiver could not start with stored settings: %s", esp_err_to_name(started));
+    loggerBoardBootLog("p1 receiver failed");
+  }
+  else
+  {
+    //-- The last boot line before the first telegram takes the screen over:
+    //-- the panel keeps this log until then.
+    loggerBoardBootLog("p1 up, waiting telegram");
   }
 
   vTaskDelete(NULL);
@@ -1303,21 +1425,36 @@ void app_main(void)
 
   loggerBoardSetEnabled(true);
 
+  //-- The scrolling boot log starts with the firmware identity line; from
+  //-- here every boot step appends one line until the first telegram takes
+  //-- the screen over with the power screens.
+  char bootLine[48];
+  snprintf(bootLine, sizeof bootLine, "start %s", PROG_VERSION);
+  loggerBoardBootLog(bootLine);
+
   //-- The phase power price boxes ask this application for the active price
   //-- per kWh (the board itself never depends on the tariff or settings
   //-- components): dynamic prices with the manual fallback, installed after
   //-- the board state is prepared so the registration is never wiped.
   loggerBoardSetTariffGetter(tftTariffPrices);
 
+  //-- The SYSTEM INFO (Device) screen asks this application for the device
+  //-- facts the board does not own (hostname, rfs interval, energy contract
+  //-- state and MQTT broker state), wired the same way as the tariff getter.
+  loggerBoardSetDeviceInfoGetter(tftDeviceInfo);
+
+  //-- The SYSTEM INFO (MQTT) screen asks this application for the MQTT facts
+  //-- (broker, port, interval, connection state and message counts) the
+  //-- board does not own, wired the same way as the device info provider.
+  loggerBoardSetMqttInfoGetter(tftMqttInfo);
+
   if (!displayEnabled)
   {
     pendingDisplayOff = true;
   }
 
-  loggerBoardShowScreen("boot");
-
-  //-- The parser library version rides along on the boot debug lines so the
-  //-- panel shows which parser build is decoding the telegrams.
+  //-- The parser library version rides along on the boot log so the panel
+  //-- shows which parser build is decoding the telegrams.
   loggerBoardShowParserVersion(dsmrParserVersion());
 
   //-- The single-operator arbiter for the web and telnet control channels:
@@ -1361,21 +1498,27 @@ void app_main(void)
   //-- The meter store runs on its own task: it mounts the LittleFS storage
   //-- partition and keeps the last 49 hour, 32 day and 24 month records in
   //-- three buffered ring files, synchronized together at every hour change.
+  loggerBoardBootLog("store task starting");
+
   esp_err_t storeStarted = loggerStoreInit();
 
   if (storeStarted != ESP_OK)
   {
     LOGGER_LOGE(tag, "meter store could not start: %s", esp_err_to_name(storeStarted));
+    loggerBoardBootLog("store task failed");
   }
 
   //-- The dynamic electricity tariffs: shared ingestion for the MQTT
   //-- tariff topic and the API, with the accepted schedule persisted on the
   //-- meter store's volume (loaded lazily once that volume is mounted).
+  loggerBoardBootLog("tariffs task starting");
+
   esp_err_t tariffsStarted = loggerTariffsInit();
 
   if (tariffsStarted != ESP_OK)
   {
     LOGGER_LOGE(tag, "tariffs could not start: %s", esp_err_to_name(tariffsStarted));
+    loggerBoardBootLog("tariffs task failed");
   }
   else
   {
@@ -1402,6 +1545,8 @@ void app_main(void)
     }
   }
 
+  loggerBoardBootLog("wifi task starting");
+
   BaseType_t created =
       xTaskCreate(wifiTask, "wifiProvision", WIFI_TASK_STACK_BYTES, NULL, WIFI_TASK_PRIORITY, NULL);
 
@@ -1409,8 +1554,6 @@ void app_main(void)
   {
     LOGGER_LOGE(tag, "could not create the Wi-Fi provisioner task");
   }
-
-  loggerBoardShowScreen("ready");
 
   //-- The boot is complete: panel, store, tariffs and the Wi-Fi task are up.
   //-- Only now the receiver opens the P1 port. Starting it last and on a

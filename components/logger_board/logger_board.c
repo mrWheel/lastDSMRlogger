@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.c - on-device TFT debug lines and user screens
-//-- Date: 2026-12-10 · Build: 35
+//-- Date: 2026-12-10 · Build: 37
 //--
 //-- Everything is drawn through the documented API of the esp32_s3_piggyback
 //-- component: tft_ec11_init once, then filled rectangles and fixed-width
@@ -17,8 +17,10 @@
 //-- store the state and request a redraw, so the rasterizer never runs on
 //-- a foreign task stack.
 //--
-//-- Before the first accepted telegram the panel shows the four debug lines.
-//-- When the power screens become active the screen is fully cleared first.
+//-- Before the first accepted telegram the panel shows the scrolling boot
+//-- log: one line per boot step, the newest at the bottom, older ones
+//-- scrolling off the top. When the power screens become active the screen
+//-- is fully cleared first.
 //-- Every screen starts with one dark blue heading row carrying the screen
 //-- name left aligned and the screen function right aligned in the 17 px
 //-- face (the four power screens read IMPORT/EXPORT on the left and PHASE
@@ -30,7 +32,7 @@
 //-- unchanged system information lines stay untouched on the glass. All
 //-- screen text uses the component's FreeType pixel-height API
 //-- (tft_ec11_draw_text_px, requestable heights 12..30 px snapping up to
-//-- the exposed sizes 16..30 px). Nine screens exist: PHASE LOAD (one signed
+//-- the exposed sizes 16..30 px). Ten screens exist: PHASE LOAD (one signed
 //-- watt bar row per phase plus the total: the three phase rows carry the
 //-- channel label
 //-- left of the bar and the import or export watts under it, the total row
@@ -46,14 +48,17 @@
 //-- with the unit W behind them at the 30 px face on the same baseline,
 //-- and the running cost of that channel's own flow (its kilowatts times
 //-- the direction's price per kWh) as a plain frameless 19 px line above
-//-- the status row) and three SYSTEM INFO screens (the device facts grouped in
+//-- the status row) and four SYSTEM INFO screens (the device facts grouped in
 //-- logical sections, every line title case in the 18 px face with the
 //-- colons of a screen aligned on a shared label column; data never wraps
 //-- — a line too long for the panel is clipped with a trailing ellipsis.
 //-- The Reception screen shows the telegram counters plus the P1 country,
 //-- profile and RX and TX polarity, the Meter & net screen the meter date,
 //-- the meter time and the network SSID and IP, the Device screen the
-//-- uptime and the firmware version).
+//-- uptime, the firmware version, the hostname, the display and rfs
+//-- intervals, the energy contract state and the MQTT broker state, and
+//-- the MQTT screen the broker URL, port, broadcast interval, connection
+//-- state and the published and received message counts).
 //-- The rotary encoder is the only means to walk through all screens one by
 //-- one; the AUX button never switches a screen. Like every other physical
 //-- button action it restarts the idle time-out. After the configured
@@ -94,11 +99,9 @@ static const char* tag = "loggerBoard";
 #define BOARD_LEFT_X 4
 #define BOARD_LINE_PITCH (8 * BOARD_FONT_SCALE)
 
-#define BOARD_LINE_PARSER 1
-#define BOARD_LINE_SCREEN 2
-#define BOARD_LINE_P1 3
-#define BOARD_LINE_WIFI 4
-#define BOARD_LINE_IP 5
+//-- The scrolling boot log holds this many lines; the panel shows as many
+//-- of them as fit its height and the newest ones stay on the glass.
+#define BOARD_BOOT_LOG_LINES 15
 
 #define BOARD_TEXT_MAX 48
 
@@ -207,7 +210,7 @@ const uint16_t loggerPowerScales[LOGGER_POWER_SCALE_COUNT] = {100u,  200u,  400u
 
 //-- Screens after the first accepted telegram; the rotary encoder walks
 //-- through them in this order and nothing else: the bar screen, one power
-//-- screen per phase plus the total and three system information screens.
+//-- screen per phase plus the total and four system information screens.
 typedef enum
 {
   BOARD_SCREEN_PHASE_LOAD = 0,
@@ -218,6 +221,7 @@ typedef enum
   BOARD_SCREEN_SYSTEM_1,
   BOARD_SCREEN_SYSTEM_2,
   BOARD_SCREEN_SYSTEM_3,
+  BOARD_SCREEN_SYSTEM_4,
   BOARD_SCREEN_COUNT
 } BoardScreen;
 
@@ -273,11 +277,13 @@ typedef struct
   bool redrawRequested;
   uint16_t displayTimeoutMinutes;
   loggerPowerSnapshot panel;
-  char parserVersion[BOARD_TEXT_MAX];
-  char screen[BOARD_TEXT_MAX];
-  char p1Note[BOARD_TEXT_MAX];
-  char wifiStatus[BOARD_TEXT_MAX];
-  char wifiIp[BOARD_TEXT_MAX];
+
+  //-- The scrolling boot log: the newest line stands at the bottom, older
+  //-- ones scroll off the top once the array is full. Written under the
+  //-- mutex by every boot-step reporter, read by the drawing context.
+  char bootLog[BOARD_BOOT_LOG_LINES][BOARD_TEXT_MAX];
+  uint8_t bootLogCount;
+
   char ssid[BOARD_TEXT_MAX];
   char ip[BOARD_TEXT_MAX];
 
@@ -293,6 +299,14 @@ typedef struct
   //-- Provider of the active tariff prices per kWh for the phase power
   //-- price boxes (installed by the application; see logger_board.h).
   loggerBoardTariffGetter tariffGetter;
+
+  //-- Provider of the device facts for the SYSTEM INFO (Device) screen
+  //-- (installed by the application; see logger_board.h).
+  loggerBoardDeviceInfoGetter deviceInfoGetter;
+
+  //-- Provider of the MQTT facts for the SYSTEM INFO (MQTT) screen
+  //-- (installed by the application; see logger_board.h).
+  loggerBoardMqttInfoGetter mqttInfoGetter;
 } LoggerBoard;
 
 static LoggerBoard board;
@@ -305,21 +319,85 @@ static const char* const phaseLabels[PANEL_ROWS] = {"L1", "L2", "L3", "Total"};
 //-- Heading names of the four power screens (one per phase plus the total).
 static const char* const powerScreenNames[PANEL_ROWS] = {"PHASE 1", "PHASE 2", "PHASE 3", "TOTAL"};
 
-static void drawLine(uint8_t row, const char* label, const char* value)
+//-- One boot log line at its row, clipped to the characters the panel
+//-- width carries (the fixed 12 by 16 pixel cell at scale 2).
+static void drawLine(uint8_t row, const char* text)
 {
-  char line[BOARD_CHARS_PER_LINE + 1];
-  snprintf(line, sizeof line, "%s%s", label, value);
+  int chars = ((int)tft_ec11_width() - BOARD_LEFT_X) / (6 * BOARD_FONT_SCALE);
 
-  tft_ec11_draw_text(BOARD_LEFT_X, (int)(row * BOARD_LINE_PITCH), BOARD_CHARS_PER_LINE, line);
+  if (chars > BOARD_CHARS_PER_LINE)
+  {
+    chars = BOARD_CHARS_PER_LINE;
+  }
+
+  char line[BOARD_TEXT_MAX];
+  snprintf(line, sizeof line, "%.*s", chars, (text != NULL) ? text : "");
+
+  tft_ec11_draw_text(BOARD_LEFT_X, (int)(row * BOARD_LINE_PITCH), chars, line);
 }
 
+//-- Draws the scrolling boot log: as many of the newest lines as fit the
+//-- panel height, the newest at the bottom row. Every redraw repaints the
+//-- whole log (a scrolled line moved up one row, so only a full repaint
+//-- keeps the glass clean); the boot phase appends lines a few times per
+//-- minute at most, which is cheap at this size.
 static void refreshDebugLines(void)
 {
-  drawLine(BOARD_LINE_PARSER, "parser : ", board.parserVersion);
-  drawLine(BOARD_LINE_SCREEN, "screen : ", board.screen);
-  drawLine(BOARD_LINE_P1, "p1     : ", board.p1Note);
-  drawLine(BOARD_LINE_WIFI, "wifi   : ", board.wifiStatus);
-  drawLine(BOARD_LINE_IP, "ip     : ", board.wifiIp);
+  int rows = (int)tft_ec11_height() / BOARD_LINE_PITCH;
+
+  if (rows > BOARD_BOOT_LOG_LINES)
+  {
+    rows = BOARD_BOOT_LOG_LINES;
+  }
+
+  if ((int)board.bootLogCount > rows)
+  {
+    rows = (int)board.bootLogCount;
+  }
+
+  //-- The oldest line the panel still shows: everything above it has
+  //-- already scrolled off the top.
+  uint8_t first = (board.bootLogCount > (uint8_t)rows) ? (uint8_t)(board.bootLogCount - rows) : 0u;
+
+  for (uint8_t index = first; index < board.bootLogCount; index++)
+  {
+    drawLine((uint8_t)(index - first), board.bootLog[index]);
+  }
+}
+
+static bool boardEnsurePrepared(void);
+
+//-- Appends one line to the scrolling boot log under the drawing mutex:
+//-- the oldest line makes room when the log is full and the board task
+//-- renders the scrolled log on its own stack. While the power screens are
+//-- active (or no panel exists) the line is dropped: the boot log has no
+//-- screen anymore.
+static void bootLogAppend(const char* line)
+{
+  if ((line == NULL) || (line[0] == '\0') || !boardEnsurePrepared())
+  {
+    return;
+  }
+
+  xSemaphoreTake(board.mutex, portMAX_DELAY);
+
+  if (board.available && !board.panelActive)
+  {
+    if (board.bootLogCount >= BOARD_BOOT_LOG_LINES)
+    {
+      //-- Scroll: every stored line moves up one row and the oldest one
+      //-- leaves the log for good.
+      memmove(&board.bootLog[0], &board.bootLog[1],
+              (BOARD_BOOT_LOG_LINES - 1u) * sizeof board.bootLog[0]);
+      board.bootLogCount = (uint8_t)(BOARD_BOOT_LOG_LINES - 1u);
+    }
+
+    snprintf(board.bootLog[board.bootLogCount], sizeof board.bootLog[0], "%s", line);
+    board.bootLogCount++;
+    board.redrawRequested = true;
+  }
+
+  xSemaphoreGive(board.mutex);
 }
 
 //-- --------------------------------------------------------------------------
@@ -1045,19 +1123,32 @@ static void drawSystemNetworkView(void)
 
 //-- System information screen three: the device facts, every line title
 //-- case in the 18 px face; the colons sit on one shared label column (the
-//-- longest label is "Firmware"). The screen name itself is already in the
-//-- heading row, so it is not repeated as a body section.
+//-- longest labels are "Display Timeout" and "Energy Contract"). The
+//-- uptime and the firmware come from the frame and the application; the
+//-- hostname, the rfs interval, the energy contract state and the MQTT
+//-- broker state come from the device info provider the application
+//-- installed (see logger_board.h), the display timeout from the board's
+//-- own applied time-out. The screen name itself is already in the heading
+//-- row, so it is not repeated as a body section.
 static void drawSystemDeviceView(void)
 {
   const loggerPowerSnapshot* snapshot = &board.panel;
+  loggerBoardDeviceInfo info;
   int width = (int)tft_ec11_width();
   int height = (int)tft_ec11_height();
   char value[32];
   int y = PANEL_TITLE_H + 2;
-  const int labelColumn = 8;
+  const int labelColumn = 15;
 
   drawScreenTitle(width, "System Info", "Device");
   systemBodyFill(width, height);
+
+  memset(&info, 0, sizeof info);
+
+  if (board.deviceInfoGetter != NULL)
+  {
+    board.deviceInfoGetter(&info);
+  }
 
   snprintf(value, sizeof value, "%" PRIu32 "d %02" PRIu32 ":%02" PRIu32 ":%02" PRIu32,
            snapshot->uptimeSeconds / 86400u, (snapshot->uptimeSeconds / 3600u) % 24u,
@@ -1065,6 +1156,119 @@ static void drawSystemDeviceView(void)
   drawSystemKeyValue(&y, width, labelColumn, "Uptime", value);
 
   drawSystemKeyValue(&y, width, labelColumn, "Firmware", getAppVersion());
+
+  drawSystemKeyValue(&y, width, labelColumn, "Hostname",
+                     (info.hostname[0] != '\0') ? info.hostname : "none");
+
+  if (board.displayTimeoutMinutes > 0u)
+  {
+    snprintf(value, sizeof value, "%" PRIu16 " min", board.displayTimeoutMinutes);
+  }
+  else
+  {
+    snprintf(value, sizeof value, "always on");
+  }
+
+  drawSystemKeyValue(&y, width, labelColumn, "Display Timeout", value);
+
+  snprintf(value, sizeof value, "%" PRIu16 " min", info.rfsSyncIntervalMinutes);
+  drawSystemKeyValue(&y, width, labelColumn, "Rfs Interval", value);
+
+  if (!info.contractInstalled)
+  {
+    snprintf(value, sizeof value, "No");
+  }
+  else
+  {
+    snprintf(value, sizeof value, "Yes, %s", info.contractDynamic ? "Dynamic" : "Fixed");
+  }
+
+  drawSystemKeyValue(&y, width, labelColumn, "Energy Contract", value);
+
+  if (!info.mqttBrokerConfigured)
+  {
+    snprintf(value, sizeof value, "Off");
+  }
+  else
+  {
+    snprintf(value, sizeof value, "%s", info.mqttConnected ? "Connected" : "Not connected");
+  }
+
+  drawSystemKeyValue(&y, width, labelColumn, "MQTT", value);
+
+  drawStatusLine(width, height);
+}
+
+//-- System information screen four: the MQTT facts, every line title case
+//-- in the 18 px face; the colons sit on one shared label column (the
+//-- longest label is "Received"). The broker URL, port, broadcast interval,
+//-- connection state and the message counts come from the MQTT info
+//-- provider the application installed (see logger_board.h); without a
+//-- provider the screen reads them as unknown (no broker, off). The screen
+//-- name itself is already in the heading row, so it is not repeated as a
+//-- body section.
+static void drawSystemMqttView(void)
+{
+  loggerBoardMqttInfo info;
+  int width = (int)tft_ec11_width();
+  int height = (int)tft_ec11_height();
+  char value[48];
+  int y = PANEL_TITLE_H + 2;
+  const int labelColumn = 8;
+
+  drawScreenTitle(width, "System Info", "MQTT");
+  systemBodyFill(width, height);
+
+  memset(&info, 0, sizeof info);
+
+  if (board.mqttInfoGetter != NULL)
+  {
+    board.mqttInfoGetter(&info);
+  }
+
+  drawSystemKeyValue(&y, width, labelColumn, "Broker",
+                     (info.configured && (info.broker[0] != '\0')) ? info.broker : "none");
+
+  //-- The provider answers the effective port (the settings default when
+  //-- the stored one is zero); a zero here means "no port known".
+  if (info.port != 0u)
+  {
+    snprintf(value, sizeof value, "%u", info.port);
+  }
+  else
+  {
+    snprintf(value, sizeof value, "none");
+  }
+
+  drawSystemKeyValue(&y, width, labelColumn, "Port", value);
+
+  if (info.intervalSeconds > 0u)
+  {
+    snprintf(value, sizeof value, "%" PRIu32 " s", info.intervalSeconds);
+  }
+  else
+  {
+    snprintf(value, sizeof value, "off");
+  }
+
+  drawSystemKeyValue(&y, width, labelColumn, "Interval", value);
+
+  if (!info.configured)
+  {
+    snprintf(value, sizeof value, "Off");
+  }
+  else
+  {
+    snprintf(value, sizeof value, "%s", info.connected ? "Connected" : "Not connected");
+  }
+
+  drawSystemKeyValue(&y, width, labelColumn, "Status", value);
+
+  snprintf(value, sizeof value, "%" PRIu32, info.publishedCount);
+  drawSystemKeyValue(&y, width, labelColumn, "Sent", value);
+
+  snprintf(value, sizeof value, "%" PRIu32, info.receivedCount);
+  drawSystemKeyValue(&y, width, labelColumn, "Received", value);
 
   drawStatusLine(width, height);
 }
@@ -1093,6 +1297,12 @@ static void drawActiveView(void)
   if (board.currentScreen == BOARD_SCREEN_SYSTEM_3)
   {
     drawSystemDeviceView();
+    return;
+  }
+
+  if (board.currentScreen == BOARD_SCREEN_SYSTEM_4)
+  {
+    drawSystemMqttView();
     return;
   }
 
@@ -1265,27 +1475,6 @@ static void boardInputsTask(void* arg)
   vTaskDelete(NULL);
 }
 
-static void update(char* field, size_t fieldSize, const char* value)
-{
-  if (!board.available)
-  {
-    return;
-  }
-
-  xSemaphoreTake(board.mutex, portMAX_DELAY);
-  snprintf(field, fieldSize, "%s", (value != NULL) ? value : "");
-
-  //-- While the power panel is active nothing else is drawn on the screen;
-  //-- the strings stay stored for a future refresh. The board task renders
-  //-- the change on its own stack; external callers never draw.
-  if (!board.panelActive)
-  {
-    board.redrawRequested = true;
-  }
-
-  xSemaphoreGive(board.mutex);
-}
-
 //-- Prepares the board state once: the zeroed struct with its mutex and the
 //-- input-task exit handshake semaphore, plus the boot defaults. A runtime
 //-- re-enable must not redo this: it would drop the live mutex and reset
@@ -1310,9 +1499,6 @@ static bool boardEnsurePrepared(void)
   board.prepared = true;
   board.currentScreen = BOARD_SCREEN_PHASE_LOAD;
   board.displayTimeoutMinutes = BOARD_DISPLAY_TIMEOUT_DEFAULT_MINUTES;
-  snprintf(board.screen, sizeof board.screen, "boot");
-  snprintf(board.p1Note, sizeof board.p1Note, "waiting");
-  snprintf(board.wifiStatus, sizeof board.wifiStatus, "starting");
   return true;
 }
 
@@ -1520,30 +1706,59 @@ void loggerBoardSetTariffGetter(loggerBoardTariffGetter getter)
   board.tariffGetter = getter;
 }
 
+void loggerBoardSetDeviceInfoGetter(loggerBoardDeviceInfoGetter getter)
+{
+  if (!boardEnsurePrepared())
+  {
+    return;
+  }
+
+  board.deviceInfoGetter = getter;
+}
+
+void loggerBoardSetMqttInfoGetter(loggerBoardMqttInfoGetter getter)
+{
+  if (!boardEnsurePrepared())
+  {
+    return;
+  }
+
+  board.mqttInfoGetter = getter;
+}
+
+void loggerBoardBootLog(const char* line)
+{
+  bootLogAppend(line);
+}
+
 void loggerBoardShowScreen(const char* screen)
 {
-  update(board.screen, sizeof board.screen, screen);
+  char line[BOARD_TEXT_MAX];
+  snprintf(line, sizeof line, "screen : %s", (screen != NULL) ? screen : "");
+  bootLogAppend(line);
 }
 
 void loggerBoardShowParserVersion(const char* version)
 {
-  update(board.parserVersion, sizeof board.parserVersion, version);
+  char line[BOARD_TEXT_MAX];
+  snprintf(line, sizeof line, "parser : %s", (version != NULL) ? version : "");
+  bootLogAppend(line);
 }
 
 void loggerBoardNoteTelegram(uint32_t sequence)
 {
-  char note[BOARD_TEXT_MAX];
-  snprintf(note, sizeof note, "telegram %lu accepted", (unsigned long)sequence);
-  update(board.p1Note, sizeof board.p1Note, note);
+  char line[BOARD_TEXT_MAX];
+  snprintf(line, sizeof line, "p1     : telegram %lu accepted", (unsigned long)sequence);
+  bootLogAppend(line);
 }
 
 void loggerBoardWifiPortal(const char* url)
 {
-  update(board.wifiStatus, sizeof board.wifiStatus, "portal open");
+  bootLogAppend("wifi   : portal open");
 
   char ipLine[BOARD_TEXT_MAX];
-  snprintf(ipLine, sizeof ipLine, "%s", (url != NULL) ? url : "http://192.168.4.1/");
-  update(board.wifiIp, sizeof board.wifiIp, ipLine);
+  snprintf(ipLine, sizeof ipLine, "ip     : %s", (url != NULL) ? url : "http://192.168.4.1/");
+  bootLogAppend(ipLine);
 }
 
 void loggerBoardWifiConnected(const char* ssid, const char* ip)
@@ -1553,13 +1768,12 @@ void loggerBoardWifiConnected(const char* ssid, const char* ip)
     return;
   }
 
-  char status[BOARD_TEXT_MAX];
-  snprintf(status, sizeof status, "joined %s", (ssid != NULL) ? ssid : "?");
-  update(board.wifiStatus, sizeof board.wifiStatus, status);
+  char line[BOARD_TEXT_MAX];
+  snprintf(line, sizeof line, "wifi   : joined %s", (ssid != NULL) ? ssid : "?");
+  bootLogAppend(line);
 
-  char ipLine[BOARD_TEXT_MAX];
-  snprintf(ipLine, sizeof ipLine, "http://%s", (ip != NULL) ? ip : "?");
-  update(board.wifiIp, sizeof board.wifiIp, ipLine);
+  snprintf(line, sizeof line, "ip     : http://%s", (ip != NULL) ? ip : "?");
+  bootLogAppend(line);
 
   //-- Plain SSID and IP for the system information view.
   xSemaphoreTake(board.mutex, portMAX_DELAY);
