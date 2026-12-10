@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.c - on-device TFT debug lines and user screens
-//-- Date: 2026-12-08 · Build: 34
+//-- Date: 2026-12-10 · Build: 35
 //--
 //-- Everything is drawn through the documented API of the esp32_s3_piggyback
 //-- component: tft_ec11_init once, then filled rectangles and fixed-width
@@ -20,16 +20,19 @@
 //-- Before the first accepted telegram the panel shows the four debug lines.
 //-- When the power screens become active the screen is fully cleared first.
 //-- Every screen starts with one dark blue heading row carrying the screen
-//-- name left aligned and the screen function right aligned in the 16 px
+//-- name left aligned and the screen function right aligned in the 17 px
 //-- face (the four power screens read IMPORT/EXPORT on the left and PHASE
 //-- 1..3 or TOTAL on the right), and ends with a dark blue status row in
-//-- the 16 px face carrying the accepted telegram counter only (`Telgrms
+//-- the 17 px face carrying the accepted telegram counter only (`Telgrms
 //-- <n>`); the heading and status texts are white and the body of every
-//-- screen stays fully white with dark text. All screen text uses the
-//-- component's FreeType pixel-height API (tft_ec11_draw_text_px,
-//-- requestable heights 12..30 px snapping up to the exposed sizes
-//-- 16..30 px). Nine screens exist: PHASE LOAD (one signed watt bar row
-//-- per phase plus the total: the three phase rows carry the channel label
+//-- screen stays fully white with dark text. A redraw rewrites only the
+//-- positions whose content actually changed: the heading band and the
+//-- unchanged system information lines stay untouched on the glass. All
+//-- screen text uses the component's FreeType pixel-height API
+//-- (tft_ec11_draw_text_px, requestable heights 12..30 px snapping up to
+//-- the exposed sizes 16..30 px). Nine screens exist: PHASE LOAD (one signed
+//-- watt bar row per phase plus the total: the three phase rows carry the
+//-- channel label
 //-- left of the bar and the import or export watts under it, the total row
 //-- keeps its header band — row name left, absolute current and voltage
 //-- right — its bar scale labels beside the watt figure and the bars
@@ -44,7 +47,7 @@
 //-- and the running cost of that channel's own flow (its kilowatts times
 //-- the direction's price per kWh) as a plain frameless 19 px line above
 //-- the status row) and three SYSTEM INFO screens (the device facts grouped in
-//-- logical sections, every line title case in the 17 px face with the
+//-- logical sections, every line title case in the 18 px face with the
 //-- colons of a screen aligned on a shared label column; data never wraps
 //-- — a line too long for the panel is clipped with a trailing ellipsis.
 //-- The Reception screen shows the telegram counters plus the P1 country,
@@ -154,32 +157,32 @@ static const char* tag = "loggerBoard";
 //-- (including the spacing columns) comes from
 //-- tft_ec11_get_font_metrics_px(). No face below 16 px exists any more,
 //-- so every role sits on an exposed size: the heading row (screen name
-//-- and function) and the status row use the 16 px face, the body texts
-//-- (bar row headers, bar zero label, scale labels, watt figures, system
-//-- information lines) the 17 px face, the phase power direction word the
-//-- 20 px face and the phase power unit W the 30 px face — the largest
-//-- exposed size. The watt digits of the phase power value are three
-//-- times that size (90 px) and draw from the embedded digit bitmaps of
-//-- board_big_digits instead, because the text engine stops at 30 px. The
-//-- component's single face is DejaVu Sans Mono Bold (since v1.7.4); every
-//-- text draws in it.
-#define FONT_TITLE_PX 16
-#define FONT_STAMP_PX 16
+//-- and function), the status row and the body texts (bar row headers,
+//-- bar zero label, scale labels, watt figures) use the 17 px face, the
+//-- system information lines the 18 px face, the phase power direction
+//-- word the 20 px face and the phase power unit W the 30 px face — the
+//-- largest exposed size. The watt digits of the phase power value are
+//-- three times that size (90 px) and draw from the embedded digit
+//-- bitmaps of board_big_digits instead, because the text engine stops
+//-- at 30 px. The component's single face is DejaVu Sans Mono Bold
+//-- (since v1.7.4); every text draws in it.
+#define FONT_TITLE_PX 17
+#define FONT_STAMP_PX 17
 #define FONT_VALUE_PX 17
 #define FONT_HEADER_ROW_PX 17
 #define FONT_DIRECTION_PX 20
 #define FONT_UNIT_PX 30
 
 //-- The cost line of the phase power screens uses the 19 px face; the
-//-- system information screens keep the 17 px face. The FreeType Bold
+//-- system information screens keep the 18 px face. The FreeType Bold
 //-- face spells true lowercase at every exposed height, so "Cost kWh.
 //-- EUR ..." reads exactly as written.
 #define FONT_COST_PX 19
 
-//-- The body lines of the system information screens use the 17 px face,
+//-- The body lines of the system information screens use the 18 px face,
 //-- so the title-case texts read as written; the heading and status rows
-//-- stay the shared faces used on every screen.
-#define FONT_SYSTEM_PX 17
+//-- stay the shared 17 px faces used on every screen.
+#define FONT_SYSTEM_PX 18
 #define FONT_WATT_PX 17
 
 //-- Bar scale ladder: the smallest step that fits the largest absolute
@@ -233,6 +236,18 @@ extern const char* getAppVersion(void);
 #define BOARD_ROTATION_NORMAL 3u
 #define BOARD_ROTATION_UPSIDE_DOWN 1u
 
+//-- One cached body line of the system information screens: its row and
+//-- its last drawn text, so a redraw only touches the lines that changed.
+typedef struct
+{
+  int y;
+  char text[64];
+} SystemLineSlot;
+
+//-- The system information screens carry at most nine body lines; the
+//-- cache holds one slot per line with room to spare.
+#define SYSTEM_LINE_CACHE_MAX 12
+
 typedef struct
 {
   bool available;
@@ -265,6 +280,15 @@ typedef struct
   char wifiIp[BOARD_TEXT_MAX];
   char ssid[BOARD_TEXT_MAX];
   char ip[BOARD_TEXT_MAX];
+
+  //-- Change-only redraw state: the heading band and the system information
+  //-- body lines are only rewritten when their content actually changes;
+  //-- every panel clear invalidates them (invalidateScreenContent). Written
+  //-- and read only in the drawing context under the mutex.
+  bool headerDrawn;
+  bool systemBodyFilled;
+  uint8_t systemLineCount;
+  SystemLineSlot systemLines[SYSTEM_LINE_CACHE_MAX];
 
   //-- Provider of the active tariff prices per kWh for the phase power
   //-- price boxes (installed by the application; see logger_board.h).
@@ -421,11 +445,19 @@ static void drawRightAlignedText(int y, int panelWidth, const char* text, int ri
 
 //-- Every screen starts with one dark blue heading row: the screen name
 //-- left aligned and the screen function right aligned, both in white on
-//-- the dark blue bar. The heading row is identical on every screen: the
-//-- same 16 px face for the name and the function on the power screens and
-//-- on the system information screens alike.
+//-- the dark blue bar. The heading row uses the same 17 px face for the
+//-- name and the function on the power screens and on the system
+//-- information screens alike. The heading never changes within a screen:
+//-- while the band already carries it, a data redraw leaves it untouched
+//-- (the only-changed-positions agreement); a screen change or a panel
+//-- clear invalidates it first (invalidateScreenContent).
 static void drawScreenTitle(int panelWidth, const char* name, const char* rightText)
 {
+  if (board.headerDrawn)
+  {
+    return;
+  }
+
   tft_ec11_fill_rect(0, 0, panelWidth, PANEL_NAME_H, PANEL_HEADING_COLOR);
   tft_ec11_draw_text_px(PANEL_EDGE_MARGIN, (PANEL_NAME_H - FONT_TITLE_PX) / 2, name, FONT_TITLE_PX,
                         PANEL_HEADING_COLOR, TFT_EC11_WHITE);
@@ -435,6 +467,8 @@ static void drawScreenTitle(int panelWidth, const char* name, const char* rightT
     drawRightAlignedText((PANEL_NAME_H - FONT_TITLE_PX) / 2, panelWidth, rightText,
                          PANEL_EDGE_MARGIN, FONT_TITLE_PX, PANEL_HEADING_COLOR, TFT_EC11_WHITE);
   }
+
+  board.headerDrawn = true;
 }
 
 //-- Centre-zero bar of the given height starting at trackX and carrying
@@ -573,7 +607,7 @@ static void drawStatusLine(int panelWidth, int panelHeight)
   int textY = y + (PANEL_STATUS_H - FONT_STAMP_PX) / 2;
   char status[BOARD_TEXT_MAX + 24];
 
-  //-- The accepted-telegram label reads `Telgrms`; the 16 px face keeps the
+  //-- The accepted-telegram label reads `Telgrms`; the 17 px face keeps the
   //-- whole count at realistic digit counts.
   snprintf(status, sizeof status, "Telgrms %" PRIu32, board.panel.acceptedCount);
 
@@ -808,9 +842,9 @@ static void drawPhasePowerView(BoardScreen screen)
   drawStatusLine(width, height);
 }
 
-//-- Line pitch of the system information screens: the 17 px cell plus a
+//-- Line pitch of the system information screens: the 18 px cell plus a
 //-- small gap, so every line stays on its own row.
-#define SYSTEM_LINE_PITCH 20
+#define SYSTEM_LINE_PITCH 21
 
 //-- One group label of the system information screens: the section name in
 //-- the dark navy tone, its facts in black on the white body below it.
@@ -824,6 +858,14 @@ static void drawSystemSection(int* y, const char* label)
 //-- wraps. A line too long for the panel is clipped to the last whole cell
 //-- and marked with a trailing ellipsis, so the cut stays visible and every
 //-- fact keeps its own row.
+//--
+//-- Only-changed-positions redraw: every body line keeps its last drawn
+//-- text in the line cache (keyed by its row, unique within a screen). A
+//-- line whose text is unchanged already stands on the glass and is left
+//-- untouched; a changed line first wipes its previous cells, because the
+//-- text engine clears only the cells the new text occupies and a shorter
+//-- new text would otherwise leave the tail of the old one behind. The
+//-- cache is emptied by every panel clear (invalidateScreenContent).
 static void drawSystemLine(int* y, const char* text, int panelWidth)
 {
   char clipped[64];
@@ -835,7 +877,47 @@ static void drawSystemLine(int* y, const char* text, int panelWidth)
     text = clipped;
   }
 
+  SystemLineSlot* slot = NULL;
+
+  for (uint8_t index = 0; index < board.systemLineCount; index++)
+  {
+    if (board.systemLines[index].y == *y)
+    {
+      slot = &board.systemLines[index];
+      break;
+    }
+  }
+
+  if (slot == NULL)
+  {
+    if (board.systemLineCount < SYSTEM_LINE_CACHE_MAX)
+    {
+      slot = &board.systemLines[board.systemLineCount];
+      slot->y = *y;
+      board.systemLineCount++;
+    }
+  }
+  else if (strcmp(slot->text, text) == 0)
+  {
+    //-- Unchanged: the line already stands on the glass at this row.
+    *y += SYSTEM_LINE_PITCH;
+    return;
+  }
+  else
+  {
+    //-- Changed: wipe the previous cells first so the tail of a longer old
+    //-- text cannot survive under a shorter new one.
+    int oldWidth = (int)strlen(slot->text) * fontAdvancePx(FONT_SYSTEM_PX);
+    tft_ec11_fill_rect(PANEL_EDGE_MARGIN, *y, oldWidth, FONT_SYSTEM_PX, TFT_EC11_WHITE);
+  }
+
   drawLeftText(*y, text, FONT_SYSTEM_PX, TFT_EC11_WHITE, TFT_EC11_BLACK);
+
+  if (slot != NULL)
+  {
+    snprintf(slot->text, sizeof slot->text, "%s", text);
+  }
+
   *y += SYSTEM_LINE_PITCH;
 }
 
@@ -852,9 +934,35 @@ static void drawSystemKeyValue(int* y, int panelWidth, int labelColumn, const ch
   drawSystemLine(y, line, panelWidth);
 }
 
+//-- The heading band, the white body fill and the cached system lines only
+//-- describe what is currently on the glass; every panel clear invalidates
+//-- them, so the next draw presents them in full again. Called under the
+//-- drawing mutex, right after every tft_ec11_clear().
+static void invalidateScreenContent(void)
+{
+  board.headerDrawn = false;
+  board.systemBodyFilled = false;
+  board.systemLineCount = 0;
+}
+
+//-- The white body of the system information screens is only repainted when
+//-- the glass was cleared: the change-only line redraw leaves the unchanged
+//-- lines standing on the existing white instead of wiping the whole body.
+static void systemBodyFill(int panelWidth, int panelHeight)
+{
+  if (board.systemBodyFilled)
+  {
+    return;
+  }
+
+  tft_ec11_fill_rect(0, PANEL_TITLE_H, panelWidth, panelHeight - PANEL_TITLE_H - PANEL_STATUS_H,
+                     TFT_EC11_WHITE);
+  board.systemBodyFilled = true;
+}
+
 //-- System information screen one: the telegram counters and the P1 input
 //-- facts (country, profile and both polarities), every line title case in
-//-- the 17 px face; the colons sit on one shared label column (the longest
+//-- the 18 px face; the colons sit on one shared label column (the longest
 //-- label is "Rx Polarity").
 static void drawSystemTelegramView(void)
 {
@@ -866,8 +974,7 @@ static void drawSystemTelegramView(void)
   const int labelColumn = 11;
 
   drawScreenTitle(width, "System Info", "Reception");
-  tft_ec11_fill_rect(0, PANEL_TITLE_H, width, height - PANEL_TITLE_H - PANEL_STATUS_H,
-                     TFT_EC11_WHITE);
+  systemBodyFill(width, height);
 
   drawSystemSection(&y, "Telegrams");
 
@@ -895,11 +1002,11 @@ static void drawSystemTelegramView(void)
 }
 
 //-- System information screen two: the meter date and time as their own
-//-- facts and the network, every line title case in the 17 px face; the
+//-- facts and the network, every line title case in the 18 px face; the
 //-- colons sit on one shared label column (the longest label is "Meter
 //-- Date"). The panel's meter time arrives as "DD-MM-YYYY HH:MM" and is
 //-- split at the space into the date and the clock, so neither value ever
-//-- wraps.
+//-- wraps. The two network acronyms stay fully upper case: SSID and IP.
 static void drawSystemNetworkView(void)
 {
   const loggerPowerSnapshot* snapshot = &board.panel;
@@ -911,8 +1018,7 @@ static void drawSystemNetworkView(void)
   const int labelColumn = 10;
 
   drawScreenTitle(width, "System Info", "Meter & Net");
-  tft_ec11_fill_rect(0, PANEL_TITLE_H, width, height - PANEL_TITLE_H - PANEL_STATUS_H,
-                     TFT_EC11_WHITE);
+  systemBodyFill(width, height);
 
   snprintf(meterDate, sizeof meterDate, "%s",
            (snapshot->meterTime[0] != '\0') ? snapshot->meterTime : "none");
@@ -930,15 +1036,15 @@ static void drawSystemNetworkView(void)
 
   drawSystemSection(&y, "Network");
 
-  drawSystemKeyValue(&y, width, labelColumn, "Ssid", (board.ssid[0] != '\0') ? board.ssid : "none");
+  drawSystemKeyValue(&y, width, labelColumn, "SSID", (board.ssid[0] != '\0') ? board.ssid : "none");
 
-  drawSystemKeyValue(&y, width, labelColumn, "Ip", (board.ip[0] != '\0') ? board.ip : "none");
+  drawSystemKeyValue(&y, width, labelColumn, "IP", (board.ip[0] != '\0') ? board.ip : "none");
 
   drawStatusLine(width, height);
 }
 
 //-- System information screen three: the device facts, every line title
-//-- case in the 17 px face; the colons sit on one shared label column (the
+//-- case in the 18 px face; the colons sit on one shared label column (the
 //-- longest label is "Firmware"). The screen name itself is already in the
 //-- heading row, so it is not repeated as a body section.
 static void drawSystemDeviceView(void)
@@ -951,8 +1057,7 @@ static void drawSystemDeviceView(void)
   const int labelColumn = 8;
 
   drawScreenTitle(width, "System Info", "Device");
-  tft_ec11_fill_rect(0, PANEL_TITLE_H, width, height - PANEL_TITLE_H - PANEL_STATUS_H,
-                     TFT_EC11_WHITE);
+  systemBodyFill(width, height);
 
   snprintf(value, sizeof value, "%" PRIu32 "d %02" PRIu32 ":%02" PRIu32 ":%02" PRIu32,
            snapshot->uptimeSeconds / 86400u, (snapshot->uptimeSeconds / 3600u) % 24u,
@@ -997,6 +1102,7 @@ static void drawActiveView(void)
 static void drawActiveViewCleared(void)
 {
   tft_ec11_clear();
+  invalidateScreenContent();
   drawActiveView();
 }
 
@@ -1235,6 +1341,7 @@ static esp_err_t boardBringUp(void)
   tft_ec11_set_background(TFT_EC11_BLACK);
   tft_ec11_set_text_style(TFT_EC11_WHITE, BOARD_FONT_SCALE);
   tft_ec11_clear();
+  invalidateScreenContent();
 
   //-- The panel follows the rotation the settings carry even when it was
   //-- stored while the panel was down (boot with "No Display", re-enabled
@@ -1378,6 +1485,7 @@ void loggerBoardSetRotation(bool upsideDown)
   //-- the board task renders the full redraw for the new orientation on its
   //-- own stack.
   tft_ec11_clear();
+  invalidateScreenContent();
   board.redrawRequested = true;
   xSemaphoreGive(board.mutex);
 
@@ -1475,6 +1583,7 @@ void loggerBoardShowPower(const loggerPowerSnapshot* snapshot)
   if (!board.panelActive)
   {
     tft_ec11_clear();
+    invalidateScreenContent();
   }
 
   board.panelActive = true;

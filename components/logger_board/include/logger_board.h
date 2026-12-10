@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.h - on-device TFT debug lines and user screens
-//-- Date: 2026-12-08 · Build: 24
+//-- Date: 2026-12-10 · Build: 25
 //--
 //-- Before the first telegram the TFT shows debug lines describing what the
 //-- device is doing: the active browser screen name, telegram reception on
@@ -16,7 +16,7 @@
 //-- the active direction of its channel: the direction word, the watts of
 //-- that direction as 90 px digit bitmaps with the unit W behind them and
 //-- the running cost line) and three SYSTEM INFO screens (the device
-//-- facts grouped in logical sections, every line title case in the 17 px
+//-- facts grouped in logical sections, every line title case in the 18 px
 //-- face with the colons of a screen aligned on one shared label column and
 //-- no data ever wrapping). Every screen has a dark blue heading row with
 //-- the screen name left and its function right in white, a dark blue
@@ -24,7 +24,10 @@
 //-- (`Telgrms <n>`, in white) and a fully
 //-- white body; every text is drawn through the component's FreeType
 //-- pixel-height API (Bold face), all
-//-- texts are English and no line wraps. The rotary encoder is the only
+//-- texts are English and no line wraps. A redraw rewrites only the
+//-- positions whose content actually changed: the heading band and the
+//-- unchanged system information lines stay untouched on the glass.
+//-- The rotary encoder is the only
 //-- means to browse the screens; the AUX button never switches a screen, it
 //-- only lights a dark panel, and every event on any button restarts the
 //-- idle time-out, the idle time-out being a setting of the SPA Display
@@ -179,8 +182,8 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 
 //-- Clears the screen and takes it over completely with the power screens:
 //-- every screen starts with one dark blue heading row (white screen name
-//-- left aligned, screen function right aligned, both in the 16 px face)
-//-- and ends with a dark blue status row in the 16 px face carrying the
+//-- left aligned, screen function right aligned, both in the 17 px face)
+//-- and ends with a dark blue status row in the 17 px face carrying the
 //-- accepted telegram counter only (`Telgrms <n>`, in white); the body
 //-- stays fully white. Every text on every screen is drawn through the
 //-- component's FreeType pixel-height API (tft_ec11_draw_text_px, Bold
@@ -206,12 +209,13 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- the status row.
 //-- The three
 //-- SYSTEM INFO screens group the device facts into sections, every line
-//-- title case in the 17 px face with the colons of a screen aligned on
+//-- title case in the 18 px face with the colons of a screen aligned on
 //-- one shared label column;
 //-- data never wraps and a value too long for the panel is clipped with a
 //-- trailing ellipsis.
 //-- No debug lines are drawn while the power screens are active, and new
-//-- telegrams refresh the screen currently on view.
+//-- telegrams refresh the screen currently on view — rewriting only the
+//-- positions whose content actually changed.
 void loggerBoardShowPower(const loggerPowerSnapshot* snapshot);
 
 //-- --------------------------------------------------------------------------
