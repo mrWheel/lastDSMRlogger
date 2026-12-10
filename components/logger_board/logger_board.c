@@ -52,13 +52,12 @@
 //-- the meter time and the network SSID and IP, the Device screen the
 //-- uptime and the firmware version).
 //-- The rotary encoder is the only means to walk through all screens one by
-//-- one; the AUX button never switches a screen. It wakes a dark panel and,
-//-- like every other physical button action, restarts the idle time-out.
-//-- After the configured
+//-- one; the AUX button never switches a screen. Like every other physical
+//-- button action it restarts the idle time-out. After the configured
 //-- idle time (loggerBoardSetDisplayTimeoutMinutes, mirrored by the SPA
-//-- display settings) the backlight goes off; an AUX press lights the panel
-//-- again and restarts the timer. Every event on any button restarts the
-//-- timer, whether the panel is lit or dark.
+//-- display settings) the backlight goes off; any event on any button — an
+//-- encoder turn, the encoder button or the AUX button — lights the panel
+//-- again and restarts the timer, whether it is lit or dark.
 //--
 //-- The stored display mode (the settings view's "Piggyback board" /
 //-- "No Display" toggle, applied through loggerBoardSetEnabled) decides
@@ -1043,10 +1042,11 @@ static void wakeScreen(void)
 
 //-- Input handling: the rotary encoder is the only means to walk through
 //-- all screens one by one. The AUX button never switches a screen (it is
-//-- reserved for leaving a future menu) and only wakes a dark panel. Every
-//-- event on any button — encoder turns, the encoder button and the AUX
-//-- button, lit or dark — restarts the idle time-out. Events only act once
-//-- the power screens have taken the display over.
+//-- reserved for leaving a future menu). While the panel is dark every
+//-- event — an encoder turn, the encoder button and the AUX button —
+//-- lights it again. Every event on any button, lit or dark, restarts the
+//-- idle time-out. Events only act once the power screens have taken the
+//-- display over.
 static void handleBoardEvent(const tft_ec11_event_t* event)
 {
   if (!board.panelActive)
@@ -1060,15 +1060,20 @@ static void handleBoardEvent(const tft_ec11_event_t* event)
   //-- panel is lit or already dark.
   board.lastActivityTick = xTaskGetTickCount();
 
+  //-- Dark panel: every event — an encoder turn, a press of the encoder
+  //-- button or a press of the AUX button — lights it again; the event
+  //-- that wakes the panel is spent (it does not also navigate).
+  if (!board.screenOn)
+  {
+    wakeScreen();
+
+    xSemaphoreGive(board.mutex);
+    return;
+  }
+
   if (event->type == TFT_EC11_EVENT_AUX_BUTTON)
   {
-    //-- Dark panel: any press of the AUX button lights it again. While the
-    //-- panel is lit the AUX button does nothing on the screens.
-    if (!board.screenOn)
-    {
-      wakeScreen();
-    }
-
+    //-- While the panel is lit the AUX button does nothing on the screens.
     xSemaphoreGive(board.mutex);
     return;
   }
@@ -1127,8 +1132,8 @@ static void boardInputsTask(void* arg)
     xSemaphoreGive(board.mutex);
 
     //-- Idle time-out: the backlight goes off the configured number of
-    //-- minutes after the last physical button action; the AUX button
-    //-- lights the panel again.
+    //-- minutes after the last physical button action; any event on any
+    //-- button lights the panel again.
     if (board.available && board.panelActive)
     {
       xSemaphoreTake(board.mutex, portMAX_DELAY);

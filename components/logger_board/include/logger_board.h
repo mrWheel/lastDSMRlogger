@@ -72,8 +72,9 @@ void loggerBoardSetRotation(bool upsideDown);
 //-- Applies the idle display time-out in minutes: the backlight goes off
 //-- this many minutes after the last physical button action (an encoder
 //-- turn or a button press). Every physical action while the panel is on
-//-- restarts the timer; when the panel is dark only the AUX button lights
-//-- it again and restarts the timer from that moment. A value of 0 keeps
+//-- restarts the timer; when the panel is dark any event on any button —
+//-- an encoder turn, the encoder button or the AUX button — lights it
+//-- again and restarts the timer from that moment. A value of 0 keeps
 //-- the panel permanently on. Without a usable panel the call is a no-op.
 void loggerBoardSetDisplayTimeoutMinutes(uint16_t minutes);
 
