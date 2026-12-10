@@ -14,7 +14,7 @@ import os
 import urllib.request
 from pathlib import Path
 
-scriptVersion = "v2.9 (2026-11-05)"
+scriptVersion = "v2.10 (2026-12-10)"
 configFilePath = Path("~/.ssh/createProjectStructure.json").expanduser()
 defaultsMarkerName = ".createProjectStructure-defaults.json"
 
@@ -1099,17 +1099,35 @@ def addOptionalEspIdfFilesystem(
     logLines: list[str],
 ) -> None:
     candidates: list[Path] = []
+    labelOffsets: dict[str, str] = {}
     for pattern in ("*littlefs*.bin", "*spiffs*.bin", "*fatfs*.bin"):
         candidates.extend(sorted(buildDir.rglob(pattern)))
+    # An image built without FLASH_IN_PROJECT never reaches flasher_args.json,
+    # and ESP-IDF names such images after the partition label (for example
+    # storage.bin). Look them up through the partition subtypes instead.
+    for partName, part in partitions.items():
+        subtype = (part.get("subtype") or "").lower()
+        if subtype in {"littlefs", "spiffs", "fatfs"}:
+            candidate = buildDir / f"{partName}.bin"
+            if candidate.is_file():
+                candidates.append(candidate)
+                if part.get("offset"):
+                    labelOffsets[str(candidate.resolve())] = part["offset"]
     for source in candidates:
         resolved = source.resolve()
         if resolved in copiedSources or not source.is_file():
             continue
-        offset = detectFilesystemOffset(partitions)
+        offset = labelOffsets.get(str(resolved)) or detectFilesystemOffset(partitions)
         if not offset:
             logLines.append(f"WARN: filesystem image found but no partition offset: {source}")
             return
         destinationName = classifyEspIdfFlashFile(source)
+        # A label-named image (storage.bin) classifies as firmware.bin by
+        # name alone; map it through the partition subtype instead.
+        if not any(token in destinationName.lower() for token in ("littlefs", "spiffs", "fatfs")):
+            partitionFsName = classifyEspIdfFilesystemByPartition(source, partitions)
+            if partitionFsName:
+                destinationName = partitionFsName
         shutil.copy2(source, targetVersionDir / destinationName)
         flashFiles.append({"offset": offset, "file": destinationName})
         logLines.append(f"Optional filesystem included: {source}")

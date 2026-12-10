@@ -9,7 +9,7 @@ Last update-date: 2026-12-10
 
 lastDSMRlogger is een complete, zelfstandige P1-slimmemeterlogger voor de
 ESP32-S3, gebouwd voor het TFT LCD Display EC11 en het 
-<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/">Piggyback Board</a>. De logger
+<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/" target="_blank" rel="noopener">Piggyback Board</a>. De logger
 leest de telegrammen die Slimme Meter's op hun
 P1-poort uitstuurt, valideert en decodeert ze met de parserDSMR-bibliotheek
 (framering, CRC-controle, land- en protocolprofielen, OBIS-veld decoding en
@@ -61,20 +61,20 @@ het EC11-piggybackboard (ST7789 TFT, roterende encoder, knoppen). De meter
 hangt aan de vaste UART0-pinnen (RX GPIO44, TX GPIO43); de polariteit van beide lijnen is in te stellen in "Non-Inverting" of "Inverting". De
 meterstore bewaart drie ringbestanden (49 uur, 32 dagen, 25 maanden).
 
-De firmware draait op elk ESP32-S3 N8R8-bord. Voor de beste gebruikservaring gebruik je het <a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/">Piggyback Board</a> met een TFT-lcd met draaiknop (rotary encoder).
+De firmware draait op elk ESP32-S3 N8R8-bord. Voor de beste gebruikservaring gebruik je het <a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/" target="_blank" rel="noopener">Piggyback Board</a> met een TFT-lcd met draaiknop (rotary encoder).
 
 ## Kenmerken
 
-- P1-ontvangst via <a href="https://github.com/mrWheel/parserDSMR">parserDSMR</a> met CRC- en profielvalidatie per frame, eerlijke tellers en UART0-TX-forwarding
+- P1-ontvangst via <a href="https://github.com/mrWheel/parserDSMR" target="_blank" rel="noopener">parserDSMR</a> met CRC- en profielvalidatie per frame, eerlijke tellers en UART0-TX-forwarding
 - Single-page webapp waarmee van alles opgevraagd en ingesteld kan worden, inclusief transactionele historieditor
 - Meter-rings op LittleFS (49 uur / 32 dagen / 25 maanden) met csv-import/-export en SMB-share
 - Dynamische tarieven via MQTT (retained QoS 1) of HTTP POST, met tijdsgewogen uur-/dag-/maandgemiddelden
 - Live vermogen op het TFT-paneel, bediend met de roterende encoder, en in de browser
-- Telnetconsole met ini-export/-import, migratie van <a href="https://willem.aandewiel.nl/index.php/2024/09/24/slimme-meter-uitlezer-nieuwe-functionaliteit/">DSMRlogger32</a> bestanden en verschillende opvraag commando's
+- Telnetconsole met ini-export/-import, migratie van <a href="https://willem.aandewiel.nl/index.php/2024/09/24/slimme-meter-uitlezer-nieuwe-functionaliteit/" target="_blank" rel="noopener">DSMRlogger32</a> bestanden en verschillende opvraag commando's
 
 ## Installatie
 
-De installatie gebeurt via de flasher-website [flasher.aandewiel.nl](https://flasher.aandewiel.nl): sluit het board aan op de USB-poort van je computer, open de site en flash de software naar het bord. Flash bij de eerste keer zowel de firmware als het bestandsysteem; flash bij latere firmware-updates alleen de firmware, want het opnieuw flashen van het bestandsysteem wist de bewaarde historie.
+sluit het board aan op de USB-poort van je computer, open de site en flash de software naar het bord. Flash bij de eerste keer zowel de firmware als het bestandsysteem; flash bij latere firmware-updates alleen de firmware, want het opnieuw flashen van het bestandsysteem wist de bewaarde historie.
 
 ## Gebruik
 

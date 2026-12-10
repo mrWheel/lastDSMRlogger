@@ -9,7 +9,7 @@ Last update-date: 2026-12-10
 
 lastDSMRlogger is a complete, self-contained P1 smart-meter logger for the
 ESP32-S3, built for the TFT LCD Display EC11 and the
-<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/">Piggyback Board</a>. The logger
+<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/" target="_blank" rel="noopener">Piggyback Board</a>. The logger
 reads the telegrams that smart meters send out on their
 P1 port, validates and decodes them with the parserDSMR library
 (framing, CRC check, country and protocol profiles, OBIS field decoding and
@@ -63,21 +63,21 @@ lines can be set to "Non-Inverting" or "Inverting". The
 meter store keeps three ring files (49 hours, 32 days, 25 months).
 
 The firmware runs on any ESP32-S3 N8R8 board. For the best experience, use the
-<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/">Piggyback Board</a> with a TFT LCD and a rotary encoder.
+<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/" target="_blank" rel="noopener">Piggyback Board</a> with a TFT LCD and a rotary encoder.
 
 ## Features
 
-- P1 reception via <a href="https://github.com/mrWheel/parserDSMR">parserDSMR</a> with per-frame CRC and profile validation, honest counters and UART0 TX forwarding
+- P1 reception via <a href="https://github.com/mrWheel/parserDSMR" target="_blank" rel="noopener">parserDSMR</a> with per-frame CRC and profile validation, honest counters and UART0 TX forwarding
 - Single-page web app with which everything can be queried and configured, including a transactional history editor
 - Meter rings on LittleFS (49 hours / 32 days / 25 months) with csv import/export and SMB share
 - Dynamic tariffs via MQTT (retained QoS 1) or HTTP POST, with time-weighted hour/day/month averages
 - Live power on the TFT panel, operated with the rotary encoder, and in the browser
-- Telnet console with ini export/import, migration of <a href="https://willem.aandewiel.nl/index.php/2024/09/24/slimme-meter-uitlezer-nieuwe-functionaliteit/">DSMRlogger32</a> files and various query commands
+- Telnet console with ini export/import, migration of <a href="https://willem.aandewiel.nl/index.php/2024/09/24/slimme-meter-uitlezer-nieuwe-functionaliteit/" target="_blank" rel="noopener">DSMRlogger32</a> files and various query commands
 
 ## Installation
 
-Installation happens through the flasher website [flasher.aandewiel.nl](https://flasher.aandewiel.nl): connect the board to the USB port of your
-computer, open the site and flash the software to the board. Flash both the
+Connect the board to the USB port of your computer, open the site and flash the software to the board.
+Flash both the
 firmware and the file system the first time; flash only the firmware for later
 firmware updates, because re-flashing the file system erases the stored
 history.
