@@ -1,5 +1,6 @@
 {
     "idf.currentSetup": "/Users/willema/.espressif/v6.0.2/esp-idf",
     "idf.port": "/dev/tty.usbmodem202401",
-    "idf.flashType": "UART"
+    "idf.flashType": "UART",
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json"
 }
