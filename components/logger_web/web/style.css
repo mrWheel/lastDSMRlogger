@@ -1897,6 +1897,17 @@ footer
    URI, whose result opens in a new browser tab, with the description
    beside it. POST buttons are listed greyed out: a browser tab cannot
    send them. */
+
+/* The parameter radios seated between the URI button and the description
+   of a radio-parameterised endpoint row (see renderApiList): the same
+   pills as the ring pickers of the ring views; the toolbar margin of
+   .ringRadioGroup is neutralised inside the row. */
+.apiRow .ringRadioGroup
+{
+  margin-right: 0;
+  flex: 0 0 auto;
+}
+
 .apiRow
 {
   display: flex;

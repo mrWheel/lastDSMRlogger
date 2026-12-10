@@ -982,10 +982,13 @@
            with a blue button carrying its URI and the description beside
            it. Pressing a GET button opens the endpoint result in a new
            browser tab as a readable page (JSON indented and coloured,
-           plain-text and csv answers kept verbatim); templated URIs open
-           with the device defaults (the newest telegram, the hours ring).
-           POST buttons are listed greyed out: a browser tab cannot send
-           them. Rows are built by app.js. -->
+           plain-text and csv answers kept verbatim). Endpoints whose URI
+           carries a choice list (?ring=, ?doc=) seat their radio buttons
+           between the URI and the description: the selection feeds the
+           composed call of the button (the device default starts checked).
+           Other templated URIs open with the device defaults (the newest
+           telegram). POST buttons are listed greyed out: a browser tab
+           cannot send them. Rows are built by app.js. -->
       <div id="apiList"></div>
     </section>
   </main>

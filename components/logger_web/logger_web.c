@@ -2342,21 +2342,6 @@ static esp_err_t handleConfigSave(httpd_req_t* req)
   return sendJson(req, "{\"ok\":true}");
 }
 
-static esp_err_t handleTelegramsGet(httpd_req_t* req)
-{
-  char buffer[WEB_LIST_JSON_BYTES];
-  stringBuilder sb;
-  sbInit(&sb, buffer, sizeof buffer);
-  appendTelegramListJson(&sb);
-
-  if (sb.overflow)
-  {
-    LOGGER_LOGE(tag, "telegram list json overflow");
-  }
-
-  return sendJson(req, buffer);
-}
-
 //-- Serves the exact accepted bytes of one retained record as plain text
 //-- (original line endings and trailer preserved, so nothing can be
 //-- interpreted as HTML). Used by the v3 raw endpoint; an aged-out sequence
@@ -3399,7 +3384,6 @@ static const ApiV3Entry apiV3Entries[] = {
      "firmware, parser, ESP-IDF and compiler versions plus the managed component versions"},
     {"GET", "/api/v3/device",
      "device state block: identity, versions, memory, chip and flash facts"},
-    {"GET", "/api/v3/telegrams", "metadata of the retained telegram records, newest first"},
     {"GET", "/api/v3/telegram", "decoded fields of the most recently accepted telegram"},
     {"GET", "/api/v3/raw", "exact bytes of the most recently accepted telegram (text/plain)"},
     {"GET", "/api/v3/power", "realtime power frame of the newest telegram with its sample history"},
@@ -5048,7 +5032,6 @@ esp_err_t loggerWebStart(void)
   registerUri(server, "/api/v3/status", HTTP_GET, false, handleApiV3StatusGet);
   registerUri(server, "/api/v3/version", HTTP_GET, false, handleApiV3VersionGet);
   registerUri(server, "/api/v3/device", HTTP_GET, false, handleApiV3DeviceGet);
-  registerUri(server, "/api/v3/telegrams", HTTP_GET, false, handleTelegramsGet);
   registerUri(server, "/api/v3/telegram", HTTP_GET, false, handleApiV3TelegramGet);
   registerUri(server, "/api/v3/raw", HTTP_GET, false, handleApiV3RawGet);
   registerUri(server, "/api/v3/power", HTTP_GET, false, handlePowerGet);

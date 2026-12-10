@@ -6815,10 +6815,78 @@ function openApiResult(url)
     });
 }
 
+// The query parameters the API view turns into radio buttons: the device
+// publishes each choice list inside the endpoint URI (ring=<hours|days|
+// months>, doc=contractHelp_en|contractHelp_nl), wrapped in angle brackets
+// or bare. The radios sit between the URI button and the row's description;
+// their selection feeds the composed call of the GET button, so every
+// parameterised endpoint opens with a concrete value (the device refuses
+// an empty one). options lists the radio buttons in display order as
+// [value, label] pairs; default is the device's own documented default and
+// starts checked.
+const API_RADIO_PARAMS =
+{
+  ring: {options: [["hours", "Hours"], ["days", "Days"], ["months", "Months"]],
+         default: "hours"},
+  doc: {options: [["contractHelp_nl", "Dutch"], ["contractHelp_en", "English"]],
+        default: "contractHelp_en"},
+};
+
+// Finds the radio parameter of one published endpoint URI: a query
+// parameter listed in API_RADIO_PARAMS whose pipe-separated choice list
+// carries exactly the configured options. Returns the exact placeholder
+// text inside the URI, the option list and the default, or null when the
+// URI carries no radio parameter (such entries keep dropping their
+// placeholders with the whole query, see apiOpenUrl).
+function apiRadioParam(uri)
+{
+  const text = String(uri);
+  const queryStart = text.indexOf("?");
+
+  if (queryStart < 0)
+  {
+    return null;
+  }
+
+  const pairs = text.slice(queryStart + 1).split("&");
+
+  for (let index = 0; index < pairs.length; index++)
+  {
+    const eq = pairs[index].indexOf("=");
+
+    if (eq < 0)
+    {
+      continue;
+    }
+
+    const config = API_RADIO_PARAMS[pairs[index].slice(0, eq)];
+
+    if (config === undefined)
+    {
+      continue;
+    }
+
+    const placeholder = pairs[index].slice(eq + 1);
+    const bare = placeholder.replace(/^</, "").replace(/>$/, "");
+    const values = bare.split("|");
+    const expected = config.options.map((option) => option[0]);
+
+    if ((values.length === expected.length) &&
+        expected.every((value) => values.includes(value)))
+    {
+      return {placeholder: placeholder, options: config.options, default: config.default};
+    }
+  }
+
+  return null;
+}
+
 // Turns a listed endpoint URI into one a browser tab can actually open:
-// templated entries drop their placeholders, and the device then answers
-// with its documented defaults (the newest accepted telegram, the hours
-// ring), so every GET row is openable as listed.
+// templated entries drop their placeholders and the whole query, and the
+// device then answers with its documented defaults (the newest accepted
+// telegram), so every GET row without radio parameters is openable as
+// listed. Radio-parameterised endpoints never reach this path: their call
+// is composed from the checked radio (see renderApiList).
 function apiOpenUrl(uri)
 {
   let url = String(uri);
@@ -6872,11 +6940,48 @@ function refreshApiList()
     });
 }
 
+// Builds the radio group of one parameterised endpoint row: one button per
+// configured option in display order, the device's own default checked.
+// Each row keeps its own group (a unique radio name per row), so picking
+// an option never changes another row; the click reads the checked radio
+// and composes the call from it (see renderApiList).
+function buildApiParamRadios(radio, groupName)
+{
+  const group = document.createElement("div");
+  group.className = "ringRadioGroup";
+
+  radio.options.forEach((option) =>
+  {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = groupName;
+    input.value = option[0];
+    input.checked = (option[0] === radio.default);
+    label.appendChild(input);
+    label.appendChild(document.createTextNode(" " + option[1]));
+    group.appendChild(label);
+  });
+
+  // Safety net: a default outside the option list would leave the group
+  // unchecked and the composed call valueless — check the first option.
+  if ((group.querySelector("input:checked") === null) && (group.firstChild !== null))
+  {
+    group.firstChild.querySelector("input").checked = true;
+  }
+
+  return group;
+}
+
 // Builds one row per endpoint, mirroring the classic API documentation
 // page: a blue button with the URI on the left and the description beside
 // it. A GET button opens its result in a new browser tab; POST entries
 // cannot be opened that way, so their button is greyed out and the
 // description names the method. All text goes in through textContent.
+// Endpoints whose URI carries a choice list (ring, doc) show the URI with
+// the choice list stripped — the radios between the button and the
+// description carry the value — and their button composes the call from
+// the checked radio. Every other row opens as listed.
 function renderApiList(data)
 {
   // The endpoint index has landed: retire the loading popup of the screen.
@@ -6892,24 +6997,68 @@ function renderApiList(data)
     return;
   }
 
-  endpoints.forEach((endpoint) =>
+  let hasRadioRow = false;
+
+  endpoints.forEach((endpoint, rowIndex) =>
   {
     const row = document.createElement("div");
     row.className = "apiRow";
 
+    // A radio-parameterised row shows its URI with the choice list
+    // stripped (the radios carry the value); every other row shows the
+    // URI as published.
+    const radio = apiRadioParam(endpoint.uri);
+    const shownUri = (radio !== null)
+      ? endpoint.uri.replace(radio.placeholder, "")
+      : endpoint.uri;
+
     const button = document.createElement("button");
     button.type = "button";
     button.className = "apiButton";
-    button.textContent = endpoint.uri;
+    button.textContent = shownUri;
+
+    row.appendChild(button);
 
     if (endpoint.method === "GET")
     {
-      const openUrl = apiOpenUrl(endpoint.uri);
-      button.title = "Open " + openUrl + " in a new browser tab";
-      button.addEventListener("click", () =>
+      if (radio !== null)
       {
-        openApiResult(openUrl);
-      });
+        hasRadioRow = true;
+
+        const group = buildApiParamRadios(radio, "apiParam" + rowIndex);
+
+        // The click reads the checked radio, so the call always carries
+        // the selection the row shows; the tooltip follows the pick.
+        const composeUrl = () =>
+          endpoint.uri.replace(radio.placeholder, group.querySelector("input:checked").value);
+
+        const refreshTitle = () =>
+        {
+          button.title = "Open " + composeUrl() + " in a new browser tab";
+        };
+
+        group.querySelectorAll("input").forEach((input) =>
+        {
+          input.addEventListener("change", refreshTitle);
+        });
+
+        button.addEventListener("click", () =>
+        {
+          openApiResult(composeUrl());
+        });
+
+        refreshTitle();
+        row.appendChild(group);
+      }
+      else
+      {
+        const openUrl = apiOpenUrl(endpoint.uri);
+        button.title = "Open " + openUrl + " in a new browser tab";
+        button.addEventListener("click", () =>
+        {
+          openApiResult(openUrl);
+        });
+      }
     }
     else
     {
@@ -6923,13 +7072,14 @@ function renderApiList(data)
       ? endpoint.description
       : "[" + endpoint.method + "] " + endpoint.description;
 
-    row.appendChild(button);
     row.appendChild(description);
     el.apiList.appendChild(row);
   });
 
   setApiState(endpoints.length + " endpoints published under /api/v3: a GET button " +
-              "opens its result in a new browser tab.");
+              "opens its result in a new browser tab." +
+              (hasRadioRow ? " The radio buttons between a URI and its description " +
+                           "pick the parameters of the composed call." : ""));
 }
 
 //-- --------------------------------------------------------------------------

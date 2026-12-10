@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [92] - 09-12-2026 - 22:03
+fileVersion: [93] - 10-12-2026 - 18:48
 
-Buildnumber: 63
-Last update-date: 2026-12-09
+Buildnumber: 64
+Last update-date: 2026-12-10
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -714,7 +714,6 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/status`                        |Reception state, counters, last diagnostic, uptime **plus** the console's extra facts: `wifiSsid`, `wifiIp`, `wifiConnected`, `controlWebClaimed`, `controlTelnetClaimed`, the RX/TX polarity (`rxInverted`, `txInverted`), the `sentCount`, the boot statistics (`bootCount`, `lastResetReason`, `lastResetReasonText`) and the MQTT publication side (`mqttIntervalSeconds`, `mqttConnected`, `mqttPublishedCount`) — together the facts the SPA's **Status** view shows |
 |GET    |`/api/v3/version`                       |Console version line as JSON: firmware, parserDSMR, ESP-IDF and gcc versions, compile stamp **and** the component versions (the table also names the vendored `esp32_s3_piggyback` board component) |
 |GET    |`/api/v3/device`                        |Console state block as JSON: copyright, hostname, versions, chip, heap, PSRAM, image and flash facts |
-|GET    |`/api/v3/telegrams`                     |Metadata of retained records (incl. `meterTimeText` from OBIS `0-0:1.0.0`), newest first |
 |GET    |`/api/v3/telegram`                      |Decoded fields of the most recently accepted telegram         |
 |GET    |`/api/v3/raw`                           |Exact bytes of the most recently accepted telegram (`text/plain`) |
 |GET    |`/api/v3/power`                         |Realtime power frame of the newest accepted telegram (phases and total watts/amps/volts, meter time, scale ladder step, history of the newest 100 accepted total watts) |
