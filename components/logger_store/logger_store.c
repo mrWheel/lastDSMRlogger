@@ -31,9 +31,10 @@
 //-- partition image built from the project's storageImage/ folder), keyed
 //-- by period and columned by OBIS code, is edited into one ring: missing
 //-- counter values become 0.0, while a missing or blank ti, te, tg or nc
-//-- value is computed from the stored settings (the three average tariffs
-//-- from the manual tariff 1 prices and the prorated network and transport
-//-- month amount). A mode picks what happens to the records
+//-- value is computed from the stored settings (the three tariff amounts
+//-- priced with the mean of the manual tariff 1 and tariff 2 prices per
+//-- direction, and the prorated network and transport month amount). A mode
+//-- picks what happens to the records
 //-- the ring already holds: merge (default) backfills, overwrite clears the
 //-- ring before importing and update only revises stored periods. The
 //-- console's ring2csv command writes one ring back to the volume root as
@@ -2793,19 +2794,14 @@ typedef struct
 
 //-- Values the blank period amounts of a freshly parsed line from its
 //-- neighbour in the file: when the two name directly consecutive periods,
-//-- the pair's per-register counter differences are the period's usage. In
-//-- the fixed mode each blank amounts to every register delta times its
-//-- own configured rate (an imported line names no tariff indicator, so
-//-- each register prices with its own rate — a dual-register meter's T2
-//-- energy never rides the T1 rate). In the dynamic mode the blanks stay
-//-- unknown: rebuilding an interval price needs the interval readings and
-//-- the historical tariff table, and a period counter pair cannot tell how
-//-- the energy spread over the priced intervals — the current manual rates
-//-- never stand in for them (minutes of the past are not repriced here:
-//-- every minute the logger saw live was already valued by the pricing
-//-- engine the instant it arrived, and its amounts travel with the CSV).
-//-- A blank that stays unknown keeps no figure: the history simply does
-//-- not carry one.
+//-- the pair's per-register counter differences are the period's usage.
+//-- The file carries no tariff prices and the line names no tariff
+//-- indicator, so each blank amounts to the direction's usage times the
+//-- mean of that direction's two configured manual rates (gas carries a
+//-- single rate) — the fixed prices stand in for the prices the file
+//-- never carried, in both tariff modes. A blank that stays unknown (the
+//-- file does not carry the directly consecutive neighbour) keeps no
+//-- figure: the history simply does not carry one.
 static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending,
                                bool* currentMissingImport, bool* currentMissingExport,
                                bool* currentMissingGas, loggerMeterRecord* current,
@@ -2830,13 +2826,6 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
 
   const loggerMeterRecord* newer = pendingIsNewer ? &pending->record : current;
   const loggerMeterRecord* older = pendingIsNewer ? current : &pending->record;
-
-  //-- The dynamic mode leaves the blanks unknown (see above): the pair
-  //-- cannot rebuild an interval price without interval readings.
-  if (settings->dynamicTariffsEnabled)
-  {
-    return;
-  }
 
   //-- The per-register counter differences of the pair, each clamped at
   //-- zero: counters never fall, so a negative difference is not use (a
@@ -2872,11 +2861,15 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
     gasM3 = 0.0f;
   }
 
-  //-- The fixed-mode amounts: every register delta times its own rate.
-  float importEuro =
-      (usedT1 * settings->tariff1ImportPricePerKwh) + (usedT2 * settings->tariff2ImportPricePerKwh);
-  float exportEuro = (returnedT1 * settings->tariff1ExportPricePerKwh) +
-                     (returnedT2 * settings->tariff2ExportPricePerKwh);
+  //-- The amounts: each direction's usage times the mean of its two
+  //-- configured manual rates (gas carries a single rate) — the fixed
+  //-- prices stand in for the prices the file never carried.
+  float importRate =
+      (settings->tariff1ImportPricePerKwh + settings->tariff2ImportPricePerKwh) / 2.0f;
+  float exportRate =
+      (settings->tariff1ExportPricePerKwh + settings->tariff2ExportPricePerKwh) / 2.0f;
+  float importEuro = (usedT1 + usedT2) * importRate;
+  float exportEuro = (returnedT1 + returnedT2) * exportRate;
   float gasEuro = gasM3 * settings->tariffGasPricePerM3;
 
   if (pendingIsNewer)
@@ -3049,11 +3042,11 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
 
   //-- The stored settings name the tariffs and the network amount that
   //-- value every line whose ti, te, tg or nc value is blank or missing:
-  //-- the blank tariff amounts become the period's usage times the manual
-  //-- tariff 1 prices (the way a meter that names no active tariff prices;
-  //-- the usage comes from the counters of the line beside it in the file,
-  //-- see completeImportPair), and the blank network amount the month
-  //-- amount prorated to the ring's period. Read once for the whole import.
+  //-- the blank tariff amounts become the period's usage times the mean of
+  //-- the manual tariff 1 and tariff 2 prices of that direction (the usage
+  //-- comes from the counters of the line beside it in the file, see
+  //-- completeImportPair), and the blank network amount the month amount
+  //-- prorated to the ring's period. Read once for the whole import.
   loggerSettingsConfig settings;
   bool haveSettings = (loggerSettingsLoad(&settings) == ESP_OK);
 
@@ -3200,8 +3193,9 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     //-- The four amount columns the line may leave blank: a blank (or a
     //-- header without the column) is not a value. The network amount is
     //-- filled from the settings right away; the three tariff amounts wait
-    //-- for the pair valuation (usage times the manual tariff 1 price,
-    //-- which needs the counters of the line beside this one in the file).
+    //-- for the pair valuation (usage times the mean of the manual tariff
+    //-- 1 and tariff 2 prices, which needs the counters of the line beside
+    //-- this one in the file).
     //-- The three waiting figures travel as missing flags: completeImportPair
     //-- clears a flag when it values that amount, and the row landing below
     //-- keeps the flag as its own missing marker (an inverted polarity here

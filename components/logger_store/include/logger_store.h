@@ -385,9 +385,9 @@ typedef struct
 //-- the period key and carries its values in header order; a blank or
 //-- missing counter value becomes 0.0. A missing or blank ti, te, tg or nc
 //-- is not imported as 0.0: the three tariff amounts are filled with the
-//-- average tariffs of the stored manual prices (the tariff 1 prices, the
-//-- way a meter that names no active tariff prices) and nc with the stored
-//-- network and transport month amount prorated to the ring's period. The mode picks how the ring's
+//-- mean of the stored manual tariff 1 and tariff 2 prices per direction
+//-- (gas carries its single rate) and nc with the stored network and
+//-- transport month amount prorated to the ring's period. The mode picks how the ring's
 // current records are
 //-- treated: MERGE backfills the retained window through ringFileEdit()
 //-- (periods older than the ring capacity are refused and counted),

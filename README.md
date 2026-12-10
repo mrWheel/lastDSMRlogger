@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [91] - 09-12-2026 - 12:31
+fileVersion: [92] - 09-12-2026 - 22:03
 
-Buildnumber: 62
+Buildnumber: 63
 Last update-date: 2026-12-09
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -1209,9 +1209,11 @@ period key (8, 6 or 4 digits) and carries its values in header order; **a
 blank or missing counter value becomes 0**. A blank or missing `ti`, `te`,
 `tg` or `nc` is stored anyway: the tariff amounts become the period's usage
 (counter difference with the directly consecutive line in the file) times
-the manual **Tariff 1** prices — an imported line names no tariff
-indicator, so it prices like tariff 1, and a line whose consecutive period
-the file does not carry keeps 0.00 — and `nc` becomes the Settings
+the mean of the manual **Tariff 1** and **Tariff 2** prices of that
+direction (gas times its single manual rate) — the file names no prices and
+an imported line no tariff indicator, so the fixed prices stand in, and a
+line whose consecutive period the file does not carry keeps 0.00 — and `nc`
+becomes the Settings
 **Network & transport costs (month)** amount prorated to the ring's period
 (days a thirtieth of the month, hours a thirtieth of a day). Several lines
 of one period update the

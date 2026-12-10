@@ -1,7 +1,7 @@
 # Dynamic pricing with lastDSMRlogger
 
-fileVersion: [8] - 02-12-2026 - 17:26
-Buildnumber: 7 - Last update-date: 2026-12-02
+fileVersion: [9] - 09-12-2026 - 22:03
+Buildnumber: 8 - Last update-date: 2026-12-09
 
 Who is this for: users who want the logger to show real energy costs (and the
 current kWh price) instead of fixed manual prices, and who are comfortable
@@ -86,8 +86,9 @@ flash volume and uses it to price the energy your meter reports.
   export price is the net compensation received per delivered-back kWh,
   which the tables net as a credit. A `populate` import whose file carries no `ti`, `te`, `tg`
   or `nc` column (or leaves those values blank) stores them anyway: the
-  tariff amounts as the period's usage times the manual **Tariff 1**
-  prices (the usage is the counter difference with the directly
+  tariff amounts as the period's usage times the mean of the manual
+  **Tariff 1** and **Tariff 2** prices of that direction (gas times its
+  single manual rate; the usage is the counter difference with the directly
   consecutive line in the file; a line without such a neighbour keeps
   0.00) and the network costs prorated from the Settings month amount.
 
