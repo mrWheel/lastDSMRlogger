@@ -204,7 +204,8 @@ function bindElements()
                "contractBuild", "contractIni", "contractValidate",
                "contractDownload", "contractSeed", "contractMessage",
                "contractHelp", "contractHelpModal", "contractHelpClose",
-               "contractHelpBody", "contractHelpMessage"];
+               "contractHelpBody", "contractHelpMessage",
+               "waitingModal"];
 
   ids.forEach((id) =>
   {
@@ -253,6 +254,51 @@ function requestCurrentView()
   }
 }
 
+//-- Retires the waiting-for-data popup: it rides from the page load until
+// the first data frame lands, or until the link drops (so the status strip
+// can report the connection problem instead). Hiding it more than once is
+// harmless (the user ruling of 10-12-2026).
+function hideWaitingOverlay()
+{
+  if ((el.waitingModal !== null) && (el.waitingModal.hidden === false))
+  {
+    el.waitingModal.hidden = true;
+
+    // The screen request is over: restore the popup's own wording so the
+    // [Retry] button of the load-failure popup (see the loader in index.html)
+    // can never ride into the next screen.
+    el.waitingModal.querySelector("h2").textContent = "Waiting for data…";
+    el.waitingModal.querySelector("p").textContent = "Waiting for the first data from the logger…";
+  }
+}
+
+//-- The "Loading data..." popup of a screen in transition. Every view that
+// reads its content from the device (a WebSocket command, an HTTP fetch or a
+// load button) shows this popup the moment its request goes out, and hides it
+// again when the answer lands (see the per-view request sites). The state
+// line of the view carries the same message underneath; the popup keeps the
+// loading visible while a slow screen (a ring walk of 1-3 s) paints nothing.
+function showScreenLoading(text)
+{
+  if (el.waitingModal === null)
+  {
+    return;
+  }
+
+  el.waitingModal.hidden = false;
+  el.waitingModal.querySelector("h2").textContent = "Loading data...";
+  el.waitingModal.querySelector("p").textContent = text;
+
+  // The [Retry] button only rides the load-failure popup (see the loader in
+  // index.html): a screen request never fails on its own.
+  const retry = document.getElementById("waitingRetry");
+
+  if (retry !== null)
+  {
+    retry.hidden = true;
+  }
+}
+
 function wsConnect()
 {
   const proto = (location.protocol === "https:") ? "wss:" : "ws:";
@@ -272,6 +318,10 @@ function wsConnect()
 
   socket.onclose = () =>
   {
+    //-- The link dropped: retire the waiting popup so the status strip can
+    // report the connection problem instead (the user ruling of 10-12-2026).
+    hideWaitingOverlay();
+
     state.wsReady = false;
     state.ws = null;
 
@@ -546,6 +596,10 @@ function handleRawFrame(buffer)
 
 function handleServerError(message)
 {
+  // A device error ends the screen's request too: retire the loading popup
+  // so the state line underneath can report the reason.
+  hideWaitingOverlay();
+
   if (message.request === "telegram")
   {
     // The last shown detail stays on screen: a failed refresh must never
@@ -881,6 +935,10 @@ function contractUpdateModeHints()
 //-- summary of one /api/v3/contract frame.
 function contractRender(data)
 {
+  // The contract document has landed: retire the loading popup of the
+  // Settings screen.
+  hideWaitingOverlay();
+
   contract.generation = data.generation || 0;
 
   el.contractInstalled.textContent = data.installed ? "yes (pricing runs on it)" : "no";
@@ -931,6 +989,7 @@ function loadContract()
 
   contract.loading = true;
   contractMessage("Loading the contract...");
+  showScreenLoading("Loading the energy contract...");
 
   fetch("/api/v3/contract", {cache: "no-store"})
     .then((response) =>
@@ -965,6 +1024,7 @@ function loadContract()
     {
       contract.loading = false;
       contractMessage("The contract could not be loaded: " + error.message);
+      hideWaitingOverlay();
     });
 }
 
@@ -1870,6 +1930,9 @@ function renderSettings(message)
 {
   state.config = message;
 
+  // The settings screen has loaded (the config frame landed).
+  hideWaitingOverlay();
+
   const choices = message.choices;
   const settings = message.settings;
 
@@ -2246,6 +2309,10 @@ function setTelegramState(message)
 // shown record again.
 function renderTelegramList(telegrams)
 {
+  // The telegram list has landed: retire the loading popup of the screen
+  // (the decoded record itself lands with the telegram frame).
+  hideWaitingOverlay();
+
   if (telegrams.length === 0)
   {
     // Only a never-filled pane is hidden: a shown detail survives an empty
@@ -2307,6 +2374,9 @@ function renderDetail(detail)
   {
     return;
   }
+
+  // The decoded record has landed: retire the loading popup of the screen.
+  hideWaitingOverlay();
 
   el.recordMeta.textContent = "#" + meta.sequence + " · meter time " + (meta.meterTimeText || "unavailable") +
                               " · captured " + formatUptime(meta.receivedUptimeMs) +
@@ -2534,6 +2604,10 @@ function formatWatt(watts)
 
 function renderPower(message)
 {
+  // The realtime frame has landed (valid or not): retire the loading popup
+  // of the Phase Load screen.
+  hideWaitingOverlay();
+
   if (state.screen !== "power")
   {
     return;
@@ -2878,6 +2952,9 @@ function formatRingKey(key, digits)
 
 function renderRingFileList(message)
 {
+  // The ring table has landed: retire the loading popup of the screen.
+  hideWaitingOverlay();
+
   const tbody = el.ringFileTable.tBodies[0];
   tbody.textContent = "";
 
@@ -4930,6 +5007,9 @@ function handleGraphMessage(message)
 
 function renderPeriodGraph(viewId, message)
 {
+  // The ring records have landed: retire the loading popup of the screen.
+  hideWaitingOverlay();
+
   const graph = periodGraphs[viewId];
   graph.records = Array.isArray(message.records) ? message.records : [];
   graph.available = Boolean(message.available);
@@ -6237,6 +6317,9 @@ function setActualGraphState(message)
 
 function renderActualGraph(message)
 {
+  // The rolling table has landed: retire the loading popup of the screen.
+  hideWaitingOverlay();
+
   actualGraph.records = Array.isArray(message.records) ? message.records : [];
 
   //-- The device reports the real size of its rolling table (twice the
@@ -6785,6 +6868,7 @@ function refreshApiList()
     .catch((error) =>
     {
       setApiState("Could not load the endpoint index: " + error.message + ".");
+      hideWaitingOverlay();
     });
 }
 
@@ -6795,6 +6879,9 @@ function refreshApiList()
 // description names the method. All text goes in through textContent.
 function renderApiList(data)
 {
+  // The endpoint index has landed: retire the loading popup of the screen.
+  hideWaitingOverlay();
+
   el.apiList.textContent = "";
 
   const endpoints = (data && Array.isArray(data.endpoints)) ? data.endpoints : [];
@@ -6887,6 +6974,7 @@ function refreshStatusView()
     .catch((error) =>
     {
       setStatusState("Could not load the device status: " + error.message + ".");
+      hideWaitingOverlay();
     });
 }
 
@@ -6944,6 +7032,9 @@ function addStatusRow(tbody, label, value)
 //-- long" form adds, separated by the copyright line like the console.
 function renderStatusView(status, device)
 {
+  // The status report has landed: retire the loading popup of the screen.
+  hideWaitingOverlay();
+
   const tbody = el.statusTable.tBodies[0];
 
   tbody.textContent = "";
@@ -7171,31 +7262,16 @@ function refreshTariffs()
     .catch((error) =>
     {
       setTariffsState("Could not read the tariff schedule: " + error.message + ".");
+      hideWaitingOverlay();
     });
 }
 
-// Puts the view in the presentation its radio group selects: the table rows
-// or the graph canvas, both drawn from the cached schedule. The view empties
-// (both presentations) when no dynamic price is stored at all or the present
-// lies at or past the last interval's end — the same empty screen the view
-// showed before the expired records came back.
-function showTariffsView()
+// The schedule's last boundary: the newest finite end across all intervals
+// and its ISO text. The present at or past it means the dynamic prices are
+// over and the fixed manual prices take over — the graph then rides them
+// alone. Returns -Infinity and "" when no interval carries a parsable end.
+function tariffsLastEnd(intervals)
 {
-  const graphMode = (tariffsView.mode === "graph");
-
-  //-- The sticky head (title, status line and presentation toolbar) only
-  // rides in Table mode, where the row list is the long part of the card
-  // (the user ruling of 07-12-2026); the graph stays at its natural place.
-  el.viewTariffs.classList.toggle("isTableMode", !graphMode);
-
-  el.tariffsTableWrap.hidden = graphMode;
-  el.tariffsGraphCanvasWrap.hidden = !graphMode;
-
-  const intervals = tariffsView.intervals;
-  const nowMs = Date.now();
-
-  //-- The schedule's last boundary (the newest finite end): the present at
-  // or past it means the dynamic prices are over and the view empties.
   let lastEndMs = -Infinity;
   let lastEndIso = "";
 
@@ -7210,14 +7286,57 @@ function showTariffsView()
     }
   });
 
-  if ((intervals.length === 0) || !Number.isFinite(lastEndMs) || (nowMs >= lastEndMs))
+  return {lastEndMs: lastEndMs, lastEndIso: lastEndIso};
+}
+
+// Puts the view in the presentation its radio group selects: the table rows
+// or the graph canvas, both drawn from the cached schedule. The table empties
+// when no dynamic price is stored at all or the present lies at or past the
+// last interval's end; in that ended state the graph keeps the fixed manual
+// prices as its only lines instead of vanishing (the user ruling of
+// 10-12-2026), while the table has no fixed-price rows to show.
+function showTariffsView()
+{
+  // The tariff schedule (or the refreshed config frame) has landed: retire
+  // the loading popup of the screen.
+  hideWaitingOverlay();
+
+  const graphMode = (tariffsView.mode === "graph");
+
+  //-- The sticky head (title, status line and presentation toolbar) only
+  // rides in Table mode, where the row list is the long part of the card
+  // (the user ruling of 07-12-2026); the graph stays at its natural place.
+  el.viewTariffs.classList.toggle("isTableMode", !graphMode);
+
+  el.tariffsTableWrap.hidden = graphMode;
+  el.tariffsGraphCanvasWrap.hidden = !graphMode;
+
+  const intervals = tariffsView.intervals;
+  const nowMs = Date.now();
+
+  //-- The schedule's last boundary (the newest finite end): the present at
+  // or past it means the dynamic prices are over.
+  const lastEnd = tariffsLastEnd(intervals);
+  const scheduleOver = (intervals.length > 0) &&
+                       (!Number.isFinite(lastEnd.lastEndMs) || (nowMs >= lastEnd.lastEndMs));
+
+  if ((intervals.length === 0) || scheduleOver)
   {
     el.tariffsTable.tBodies[0].textContent = "";
 
     setTariffsState((intervals.length === 0)
                       ? "No dynamic tariff prices are stored on the device."
-                      : "The dynamic price schedule ended at " + formatTariffDateTime(lastEndIso) +
+                      : "The dynamic price schedule ended at " + formatTariffDateTime(lastEnd.lastEndIso) +
                         " — the fixed prices are used from now on.");
+
+    //-- Once the dynamic schedule is over the graph keeps the fixed manual
+    // prices as its only lines (the user ruling of 10-12-2026): the expired
+    // dynamic step lines must not ride along, and this redraw clears any
+    // canvas left over from before the schedule ended.
+    if (graphMode && scheduleOver)
+    {
+      drawTariffsGraph();
+    }
 
     return;
   }
@@ -7595,6 +7714,14 @@ function drawTariffsGraph()
   const records = tariffIntervalsWithTimes(tariffsView.intervals)
                     .filter((record) => Number.isFinite(record.startMs) && Number.isFinite(record.endMs));
 
+  //-- Once the dynamic schedule is over (the present at or past the newest
+  // stored end) the graph rides the fixed manual prices alone: the expired
+  // dynamic step lines are left out and the y scale and the legend follow
+  // (the user ruling of 10-12-2026).
+  const lastEnd = tariffsLastEnd(tariffsView.intervals);
+  const fixedOnly = (tariffsView.intervals.length > 0) &&
+                    (!Number.isFinite(lastEnd.lastEndMs) || (Date.now() >= lastEnd.lastEndMs));
+
   //-- The export line is dashed: a supplier may publish one price for both
   // directions (import == export on every interval), and a solid green line
   // drawn over the solid red one would hide the import line completely —
@@ -7611,13 +7738,16 @@ function drawTariffsGraph()
   // least once, every fixed price that arrived with the config frame.
   const legendEntries = [];
 
-  dynamicEntries.forEach((entry) =>
+  if (!fixedOnly)
   {
-    if (records.some((record) => Number.isFinite(entry.pick(record))))
+    dynamicEntries.forEach((entry) =>
     {
-      legendEntries.push({color: entry.color, label: entry.label, dash: entry.dash});
-    }
-  });
+      if (records.some((record) => Number.isFinite(entry.pick(record))))
+      {
+        legendEntries.push({color: entry.color, label: entry.label, dash: entry.dash});
+      }
+    });
+  }
 
   fixedEntries.forEach((entry) =>
   {
@@ -7691,19 +7821,22 @@ function drawTariffsGraph()
   let lo = 0;
   let hi = 0;
 
-  dynamicEntries.forEach((entry) =>
+  if (!fixedOnly)
   {
-    records.forEach((record) =>
+    dynamicEntries.forEach((entry) =>
     {
-      const value = entry.pick(record);
-
-      if (Number.isFinite(value))
+      records.forEach((record) =>
       {
-        lo = Math.min(lo, value);
-        hi = Math.max(hi, value);
-      }
+        const value = entry.pick(record);
+
+        if (Number.isFinite(value))
+        {
+          lo = Math.min(lo, value);
+          hi = Math.max(hi, value);
+        }
+      });
     });
-  });
+  }
 
   fixedEntries.forEach((entry) =>
   {
@@ -7751,7 +7884,7 @@ function drawTariffsGraph()
   tariffsView.layout = {t0: t0, t1: t1, plotLeft: plotLeft, plotWidth: plotWidth,
                         panelY: panel.y, panelHeight: panel.height,
                         cssWidth: cssWidth, cssHeight: cssHeight,
-                        records: records, fixed: fixedEntries};
+                        records: records, fixed: fixedEntries, fixedOnly: fixedOnly};
 
   const gridColor = cssVar("--separator", "rgba(60, 60, 67, 0.12)");
   const axisColor = cssVar("--hairline", "rgba(60, 60, 67, 0.29)");
@@ -7868,11 +8001,14 @@ function drawTariffsGraph()
 
   ctx.setLineDash([]);
 
-  dynamicEntries.forEach((entry) =>
+  if (!fixedOnly)
   {
-    ctx.setLineDash(entry.dash ? [6, 4] : []);
-    drawTariffStepLine(ctx, tariffSeriesPoints(records, entry.pick), xOf, yOf, entry.color);
-  });
+    dynamicEntries.forEach((entry) =>
+    {
+      ctx.setLineDash(entry.dash ? [6, 4] : []);
+      drawTariffStepLine(ctx, tariffSeriesPoints(records, entry.pick), xOf, yOf, entry.color);
+    });
+  }
 
   ctx.setLineDash([]);
 
@@ -7970,20 +8106,28 @@ function updateTariffsTooltip(hoverX, hoverY)
 
   tip.textContent = "";
 
-  const period = document.createElement("div");
-  period.className = "tipPeriod";
-  period.textContent = formatTariffDateTime(record.startMs) + " – " +
-                      formatTariffDateTime(record.endMs);
-  tip.appendChild(period);
+  //-- The period header and the three dynamic prices describe the schedule's
+  // interval; once the schedule is over the graph rides the fixed prices
+  // alone, so the card carries only those (the user ruling of 10-12-2026).
+  const rows = [];
 
-  const rows = [
-    {color: TARIFF_GRAPH_COLORS.import, name: "Import",
-     value: graphCellNumber(record.import, 4) + " " + tariffsView.currency + "/kWh"},
-    {color: TARIFF_GRAPH_COLORS.export, name: "Export",
-     value: graphCellNumber(record.export, 4) + " " + tariffsView.currency + "/kWh"},
-    {color: TARIFF_GRAPH_COLORS.gas, name: "Gas",
-     value: graphCellNumber(record.gas, 4) + " " + tariffsView.currency + "/m³"},
-  ];
+  if (!layout.fixedOnly)
+  {
+    const period = document.createElement("div");
+    period.className = "tipPeriod";
+    period.textContent = formatTariffDateTime(record.startMs) + " – " +
+                        formatTariffDateTime(record.endMs);
+    tip.appendChild(period);
+
+    rows.push(
+      {color: TARIFF_GRAPH_COLORS.import, name: "Import",
+       value: graphCellNumber(record.import, 4) + " " + tariffsView.currency + "/kWh"},
+      {color: TARIFF_GRAPH_COLORS.export, name: "Export",
+       value: graphCellNumber(record.export, 4) + " " + tariffsView.currency + "/kWh"},
+      {color: TARIFF_GRAPH_COLORS.gas, name: "Gas",
+       value: graphCellNumber(record.gas, 4) + " " + tariffsView.currency + "/m³"},
+    );
+  }
 
   layout.fixed.forEach((entry) =>
   {
@@ -8168,6 +8312,19 @@ function showScreen(name)
     view.refresh();
   }
 
+  // The popup covers the transition while the view's request is in flight
+  // (the HTTP-refresh views set their own state line to the same message).
+  // The Edit view loads its ring on demand ([Load] only), so it never blocks
+  // the screen.
+  if ((view.command !== null) || (typeof view.refresh === "function"))
+  {
+    showScreenLoading("Loading " + view.label + " from the logger...");
+  }
+  else
+  {
+    hideWaitingOverlay();
+  }
+
   reportActiveScreen();
   updatePowerPolling();
   updateActualGraphPolling();
@@ -8192,6 +8349,12 @@ function boot()
   bindElements();
   buildTabBar();
   syncAppHeaderHeight();
+
+  // The page opens with the waiting popup visible ("Waiting for data...")
+  // until the first frame lands; the screen's own "Loading data..." popup
+  // then takes over from boot's showScreen("power") below.
+  showScreenLoading("Loading the Phase Load view from the logger...");
+
   el.settingsForm.addEventListener("submit", saveSettings);
 
   // The device never sends the stored MQTT password: the save only carries
@@ -8563,4 +8726,16 @@ function boot()
   showScreen("power");
 }
 
-document.addEventListener("DOMContentLoaded", boot);
+//-- boot() runs when the DOM is ready. The SPA script is normally parsed at
+//-- the end of the body (DOMContentLoaded still pending), but the page also
+//-- loads it through the bounded-retry script element in index.html, which can
+//-- finish after the DOM is already interactive — so boot immediately in that
+//-- case instead of waiting for a DOMContentLoaded event that already fired.
+if (document.readyState === "loading")
+{
+  document.addEventListener("DOMContentLoaded", boot);
+}
+else
+{
+  boot();
+}

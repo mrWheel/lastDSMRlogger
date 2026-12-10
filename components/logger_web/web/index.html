@@ -996,6 +996,20 @@
        view (see the fixed .status style in style.css). -->
   <div id="statusStrip" class="status">Connecting to the logger...</div>
 
+  <!-- Waiting-for-data popup: visible from the moment the page loads until
+       the first data frame arrives over the WebSocket (app.js hides it), or
+       until the link drops — then the status strip reports the connection
+       problem instead. It tells the operator the SPA is alive and waiting
+       rather than leaving a blank screen during a slow load or a noisy link
+       (the user ruling of 10-12-2026). -->
+  <div id="waitingModal" class="modal">
+    <div class="modalCard">
+      <h2>Waiting for data…</h2>
+      <p>Waiting for the first data from the logger…</p>
+      <button id="waitingRetry" type="button" hidden>Retry</button>
+    </div>
+  </div>
+
   <!-- Control-takeover popup: shown when another browser tab claims the
        web control slot from this page (the telnet console has its own
        slot and never displaces this page; see the "takenover" message in
@@ -1043,6 +1057,62 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <script>
+    //-- Bounded retry for the SPA script. On a lossy WiFi link the app.js
+    //-- download can stall mid-transfer; the web server then abandons the
+    //-- response and closes the connection (one failed chunk aborts the whole
+    //-- transfer). Every attempt below is a fresh request on a fresh connection,
+    //-- so a retry never mixes bytes with a stalled one. After the last failed
+    //-- attempt the waiting popup reports the failure instead of waiting for
+    //-- data that will never arrive.
+    (function ()
+    {
+      var maxAttempts = 3;
+      var attempt = 0;
+
+      function showLoadFailure()
+      {
+        var modal = document.getElementById("waitingModal");
+
+        if (modal !== null)
+        {
+          modal.hidden = false;
+          modal.querySelector("h2").textContent = "Lost connection to the server";
+          modal.querySelector("p").textContent = "The console script could not be loaded. Check the WiFi link to the logger and try again.";
+          var retry = document.getElementById("waitingRetry");
+
+          if (retry !== null)
+          {
+            retry.hidden = false;
+            retry.onclick = function ()
+            {
+              window.location.reload();
+            };
+          }
+        }
+      }
+
+      function loadAppScript()
+      {
+        attempt++;
+        var script = document.createElement("script");
+        script.src = "app.js";
+        script.onerror = function ()
+        {
+          if (attempt < maxAttempts)
+          {
+            window.setTimeout(loadAppScript, 750);
+          }
+          else
+          {
+            showLoadFailure();
+          }
+        };
+        document.head.appendChild(script);
+      }
+
+      loadAppScript();
+    })();
+  </script>
 </body>
 </html>

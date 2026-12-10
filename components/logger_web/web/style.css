@@ -1652,11 +1652,12 @@ footer
   margin: 0 0 18px;
 }
 
-/* The popup action buttons: the takeover popup's [Take back control] and
-   the restart popup's [Are you sure] share this look (see #takeoverModal
-   and #restartModal in index.html). */
+/* The popup action buttons: the takeover popup's [Take back control], the
+   restart popup's [Are you sure] and the waiting popup's [Retry] share this
+   look (see #takeoverModal, #restartModal and #waitingModal in index.html). */
 #takeoverTakeBack,
-#restartConfirm
+#restartConfirm,
+#waitingRetry
 {
   padding: 10px 22px;
   background: var(--accent);
@@ -1673,13 +1674,15 @@ footer
 }
 
 #takeoverTakeBack:hover,
-#restartConfirm:hover:not(:disabled)
+#restartConfirm:hover:not(:disabled),
+#waitingRetry:hover
 {
   background: var(--accentPressed);
 }
 
 #takeoverTakeBack:active,
-#restartConfirm:active:not(:disabled)
+#restartConfirm:active:not(:disabled),
+#waitingRetry:active
 {
   transform: scale(0.97);
 }
