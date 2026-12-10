@@ -1,5 +1,5 @@
 <!--
-fileVersion: [2] - 10-12-2026 - 13:54
+fileVersion: [3] - 10-12-2026 - 15:00
 Buildnumber: 1
 Last update-date: 2026-12-10
 -->
@@ -9,7 +9,7 @@ Last update-date: 2026-12-10
 
 lastDSMRlogger is een complete, zelfstandige P1-slimmemeterlogger voor de
 ESP32-S3, gebouwd voor het TFT LCD Display EC11 en het 
-<a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/" target="_blank" rel="noopener">Piggyback Board</a>. De logger
+[Piggyback Board](https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/). De logger
 leest de telegrammen die Slimme Meter's op hun
 P1-poort uitstuurt, valideert en decodeert ze met de parserDSMR-bibliotheek
 (framering, CRC-controle, land- en protocolprofielen, OBIS-veld decoding en
@@ -61,16 +61,16 @@ het EC11-piggybackboard (ST7789 TFT, roterende encoder, knoppen). De meter
 hangt aan de vaste UART0-pinnen (RX GPIO44, TX GPIO43); de polariteit van beide lijnen is in te stellen in "Non-Inverting" of "Inverting". De
 meterstore bewaart drie ringbestanden (49 uur, 32 dagen, 25 maanden).
 
-De firmware draait op elk ESP32-S3 N8R8-bord. Voor de beste gebruikservaring gebruik je het <a href="https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/" target="_blank" rel="noopener">Piggyback Board</a> met een TFT-lcd met draaiknop (rotary encoder).
+De firmware draait op elk ESP32-S3 N8R8-bord. Voor de beste gebruikservaring gebruik je het [Piggyback Board](https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/) met een TFT-lcd met draaiknop (rotary encoder).
 
 ## Kenmerken
 
-- P1-ontvangst via <a href="https://github.com/mrWheel/parserDSMR" target="_blank" rel="noopener">parserDSMR</a> met CRC- en profielvalidatie per frame, eerlijke tellers en UART0-TX-forwarding
+- P1-ontvangst via [parserDSMR](https://github.com/mrWheel/parserDSMR) met CRC- en profielvalidatie per frame, eerlijke tellers en UART0-TX-forwarding
 - Single-page webapp waarmee van alles opgevraagd en ingesteld kan worden, inclusief transactionele historieditor
 - Meter-rings op LittleFS (49 uur / 32 dagen / 25 maanden) met csv-import/-export en SMB-share
 - Dynamische tarieven via MQTT (retained QoS 1) of HTTP POST, met tijdsgewogen uur-/dag-/maandgemiddelden
 - Live vermogen op het TFT-paneel, bediend met de roterende encoder, en in de browser
-- Telnetconsole met ini-export/-import, migratie van <a href="https://willem.aandewiel.nl/index.php/2024/09/24/slimme-meter-uitlezer-nieuwe-functionaliteit/" target="_blank" rel="noopener">DSMRlogger32</a> bestanden en verschillende opvraag commando's
+- Telnetconsole met ini-export/-import, migratie van [DSMRlogger32](https://willem.aandewiel.nl/index.php/2024/09/24/slimme-meter-uitlezer-nieuwe-functionaliteit/) bestanden en verschillende opvraag commando's
 
 ## Installatie
 
