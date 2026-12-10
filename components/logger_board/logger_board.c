@@ -92,16 +92,26 @@
 
 static const char* tag = "loggerBoard";
 
-//-- Scale 2 gives a 12 by 16 pixel cell: 25 characters fit on the 320 pixel
-//-- wide panel with a small left margin.
+//-- The scrolling boot log draws on the 18 px FreeType face (2 px above the
+//-- old 16 px fixed cell) with a 2 px gap, so 12 rows fit the 240 pixel
+//-- landscape panel; 25 characters fit the 320 pixel width with a small
+//-- left margin. The legacy fixed face stays configured as the board
+//-- default (white, scale 2) but no boot line draws with it any more.
 #define BOARD_FONT_SCALE 2
+#define BOARD_BOOT_LOG_FONT_PX 18
 #define BOARD_CHARS_PER_LINE 25
 #define BOARD_LEFT_X 4
-#define BOARD_LINE_PITCH (8 * BOARD_FONT_SCALE)
+#define BOARD_LINE_PITCH (BOARD_BOOT_LOG_FONT_PX + 2)
 
 //-- The scrolling boot log holds this many lines; the panel shows as many
 //-- of them as fit its height and the newest ones stay on the glass.
 #define BOARD_BOOT_LOG_LINES 15
+
+//-- The pause before the power screens take over: the first accepted
+//-- telegram arms it so the boot lines can be read; the first telegram
+//-- after the pause clears the log and shows PHASE LOAD. Telegram lines
+//-- stay out of the log while the pause runs.
+#define BOARD_BOOT_PAUSE_MS 5000
 
 #define BOARD_TEXT_MAX 48
 
@@ -284,6 +294,12 @@ typedef struct
   char bootLog[BOARD_BOOT_LOG_LINES][BOARD_TEXT_MAX];
   uint8_t bootLogCount;
 
+  //-- The pre-takeover pause: the first power frame that finds the boot
+  //-- log still on the glass arms BOARD_BOOT_PAUSE_MS before the power
+  //-- screens take over. Written and read under the mutex.
+  bool bootPauseArmed;
+  TickType_t bootPauseUntilTick;
+
   char ssid[BOARD_TEXT_MAX];
   char ip[BOARD_TEXT_MAX];
 
@@ -319,11 +335,13 @@ static const char* const phaseLabels[PANEL_ROWS] = {"L1", "L2", "L3", "Total"};
 //-- Heading names of the four power screens (one per phase plus the total).
 static const char* const powerScreenNames[PANEL_ROWS] = {"PHASE 1", "PHASE 2", "PHASE 3", "TOTAL"};
 
+static int fontAdvancePx(int height_px);
+
 //-- One boot log line at its row, clipped to the characters the panel
-//-- width carries (the fixed 12 by 16 pixel cell at scale 2).
+//-- width carries (the 18 px FreeType cell).
 static void drawLine(uint8_t row, const char* text)
 {
-  int chars = ((int)tft_ec11_width() - BOARD_LEFT_X) / (6 * BOARD_FONT_SCALE);
+  int chars = ((int)tft_ec11_width() - BOARD_LEFT_X) / fontAdvancePx(BOARD_BOOT_LOG_FONT_PX);
 
   if (chars > BOARD_CHARS_PER_LINE)
   {
@@ -333,7 +351,8 @@ static void drawLine(uint8_t row, const char* text)
   char line[BOARD_TEXT_MAX];
   snprintf(line, sizeof line, "%.*s", chars, (text != NULL) ? text : "");
 
-  tft_ec11_draw_text(BOARD_LEFT_X, (int)(row * BOARD_LINE_PITCH), chars, line);
+  tft_ec11_draw_text_px(BOARD_LEFT_X, (int)(row * BOARD_LINE_PITCH), line, BOARD_BOOT_LOG_FONT_PX,
+                        TFT_EC11_BLACK, TFT_EC11_WHITE);
 }
 
 //-- Draws the scrolling boot log: as many of the newest lines as fit the
@@ -371,8 +390,10 @@ static bool boardEnsurePrepared(void);
 //-- the oldest line makes room when the log is full and the board task
 //-- renders the scrolled log on its own stack. While the power screens are
 //-- active (or no panel exists) the line is dropped: the boot log has no
-//-- screen anymore.
-static void bootLogAppend(const char* line)
+//-- screen anymore. Telegram lines (telegramLine true) also stay out while
+//-- the pre-takeover pause runs: the pause exists to read the boot lines
+//-- and a telegram per second would scroll them off the glass.
+static void bootLogAppend(const char* line, bool telegramLine)
 {
   if ((line == NULL) || (line[0] == '\0') || !boardEnsurePrepared())
   {
@@ -383,6 +404,13 @@ static void bootLogAppend(const char* line)
 
   if (board.available && !board.panelActive)
   {
+    if (telegramLine && board.bootPauseArmed &&
+        ((int32_t)(xTaskGetTickCount() - board.bootPauseUntilTick) < 0))
+    {
+      xSemaphoreGive(board.mutex);
+      return;
+    }
+
     if (board.bootLogCount >= BOARD_BOOT_LOG_LINES)
     {
       //-- Scroll: every stored line moves up one row and the oldest one
@@ -1728,37 +1756,37 @@ void loggerBoardSetMqttInfoGetter(loggerBoardMqttInfoGetter getter)
 
 void loggerBoardBootLog(const char* line)
 {
-  bootLogAppend(line);
+  bootLogAppend(line, false);
 }
 
 void loggerBoardShowScreen(const char* screen)
 {
   char line[BOARD_TEXT_MAX];
   snprintf(line, sizeof line, "screen : %s", (screen != NULL) ? screen : "");
-  bootLogAppend(line);
+  bootLogAppend(line, false);
 }
 
 void loggerBoardShowParserVersion(const char* version)
 {
   char line[BOARD_TEXT_MAX];
   snprintf(line, sizeof line, "parser : %s", (version != NULL) ? version : "");
-  bootLogAppend(line);
+  bootLogAppend(line, false);
 }
 
 void loggerBoardNoteTelegram(uint32_t sequence)
 {
   char line[BOARD_TEXT_MAX];
   snprintf(line, sizeof line, "p1     : telegram %lu accepted", (unsigned long)sequence);
-  bootLogAppend(line);
+  bootLogAppend(line, true);
 }
 
 void loggerBoardWifiPortal(const char* url)
 {
-  bootLogAppend("wifi   : portal open");
+  bootLogAppend("wifi   : portal open", false);
 
   char ipLine[BOARD_TEXT_MAX];
   snprintf(ipLine, sizeof ipLine, "ip     : %s", (url != NULL) ? url : "http://192.168.4.1/");
-  bootLogAppend(ipLine);
+  bootLogAppend(ipLine, false);
 }
 
 void loggerBoardWifiConnected(const char* ssid, const char* ip)
@@ -1770,10 +1798,10 @@ void loggerBoardWifiConnected(const char* ssid, const char* ip)
 
   char line[BOARD_TEXT_MAX];
   snprintf(line, sizeof line, "wifi   : joined %s", (ssid != NULL) ? ssid : "?");
-  bootLogAppend(line);
+  bootLogAppend(line, false);
 
   snprintf(line, sizeof line, "ip     : http://%s", (ip != NULL) ? ip : "?");
-  bootLogAppend(line);
+  bootLogAppend(line, false);
 
   //-- Plain SSID and IP for the system information view.
   xSemaphoreTake(board.mutex, portMAX_DELAY);
@@ -1793,9 +1821,26 @@ void loggerBoardShowPower(const loggerPowerSnapshot* snapshot)
   board.panel = *snapshot;
 
   //-- The first power frame takes over the whole screen: the boot debug
-  //-- lines are wiped before the panel is drawn.
+  //-- lines are wiped before the panel is drawn. The first frame instead
+  //-- arms a short pause so the boot lines can be read; the first frame
+  //-- after that pause takes the screen over.
   if (!board.panelActive)
   {
+    if (!board.bootPauseArmed)
+    {
+      board.bootPauseArmed = true;
+      board.bootPauseUntilTick = xTaskGetTickCount() + pdMS_TO_TICKS(BOARD_BOOT_PAUSE_MS);
+      xSemaphoreGive(board.mutex);
+      return;
+    }
+
+    if ((int32_t)(xTaskGetTickCount() - board.bootPauseUntilTick) < 0)
+    {
+      //-- The pause still runs: the boot log stays on the glass.
+      xSemaphoreGive(board.mutex);
+      return;
+    }
+
     tft_ec11_clear();
     invalidateScreenContent();
   }
