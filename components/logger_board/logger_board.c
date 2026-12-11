@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.c - on-device TFT debug lines and user screens
-//-- Date: 2026-12-10 · Build: 37
+//-- Date: 2026-12-11 · Build: 39
 //--
 //-- Everything is drawn through the documented API of the esp32_s3_piggyback
 //-- component: tft_ec11_init once, then filled rectangles and fixed-width
@@ -39,7 +39,13 @@
 //-- keeps its header band — row name left, absolute current and voltage
 //-- right — its bar scale labels beside the watt figure and the bars
 //-- starting right of the label column, their scale following the ladder
-//-- 100..18000 W), one PHASE POWER screen per phase plus a TOTAL screen
+//-- 100..18000 W), ACTUAL (the last 60 minutes as one bar column per minute:
+//-- the average delivered watts of a minute as a red bar above the zero line
+//-- and its average returned watts as a green bar below it — the total
+//-- channel without phase distinction, like the SPA Actual Graph — the
+//-- minute in progress growing in the right-most column while the closed
+//-- minutes scroll one column to the left and the oldest leaves the screen),
+//-- one PHASE POWER screen per phase plus a TOTAL screen
 //-- (each showing only the active direction of its channel: the word
 //-- Import or Export — Total in black on the total screen — in the 20 px
 //-- face left aligned just under the heading row, the watts of that
@@ -198,6 +204,11 @@ static const char* tag = "loggerBoard";
 #define FONT_SYSTEM_PX 18
 #define FONT_WATT_PX 17
 
+//-- The scale labels of the [Actual] minute bars use the 16 px face, the
+//-- smallest exposed size, so the five-digit top step (18000) still fits
+//-- the narrow label column beside the plot.
+#define FONT_ACTUAL_LABEL_PX 16
+
 //-- Bar scale ladder: the smallest step that fits the largest absolute
 //-- watt of the frame. The steps roughly double and stay on round numbers,
 //-- from 100 W up to 18000 W, so the top step covers the theoretical
@@ -219,11 +230,13 @@ const uint16_t loggerPowerScales[LOGGER_POWER_SCALE_COUNT] = {100u,  200u,  400u
 #define PANEL_PRODUCE_COLOR TFT_EC11_RGB565(34, 160, 60)
 
 //-- Screens after the first accepted telegram; the rotary encoder walks
-//-- through them in this order and nothing else: the bar screen, one power
-//-- screen per phase plus the total and four system information screens.
+//-- through them in this order and nothing else: the bar screen, the actual
+//-- screen, one power screen per phase plus the total and four system
+//-- information screens.
 typedef enum
 {
   BOARD_SCREEN_PHASE_LOAD = 0,
+  BOARD_SCREEN_ACTUAL,
   BOARD_SCREEN_PHASE_POWER_1,
   BOARD_SCREEN_PHASE_POWER_2,
   BOARD_SCREEN_PHASE_POWER_3,
@@ -262,6 +275,22 @@ typedef struct
 //-- cache holds one slot per line with room to spare.
 #define SYSTEM_LINE_CACHE_MAX 12
 
+//-- The [Actual] screen history: one column per minute of the last 60
+//-- minutes. minuteRing holds the closed minutes oldest first (at most
+//-- BOARD_MINUTE_SLOTS - 1 of them — the right-most column always belongs to
+//-- the minute in progress, whose running averages are kept separately), so
+//-- closing a minute makes the oldest one leave the screen on the left.
+#define BOARD_MINUTE_SLOTS 60
+
+typedef struct
+{
+  //-- Average delivered watts of the minute (red bar above the zero line).
+  float importW;
+
+  //-- Average returned watts of the minute (green bar below the zero line).
+  float exportW;
+} MinuteSlot;
+
 typedef struct
 {
   bool available;
@@ -299,6 +328,20 @@ typedef struct
   //-- screens take over. Written and read under the mutex.
   bool bootPauseArmed;
   TickType_t bootPauseUntilTick;
+
+  //-- The [Actual] minute history: the closed minute bars oldest first (see
+  //-- MinuteSlot) and the running sums of the minute in progress, so its bar
+  //-- shows the average of the samples that arrived within the minute.
+  //-- minuteStartTick anchors the 60 s minute clock, armed by the snapshot
+  //-- that takes the screens over. Written by the receive side
+  //-- (loggerBoardShowPower) and by the minute tick in the board task, read
+  //-- by the drawing context, all under the mutex.
+  MinuteSlot minuteRing[BOARD_MINUTE_SLOTS];
+  uint8_t minuteCount;
+  float minuteImportSumW;
+  float minuteExportSumW;
+  uint16_t minuteSampleCount;
+  TickType_t minuteStartTick;
 
   char ssid[BOARD_TEXT_MAX];
   char ip[BOARD_TEXT_MAX];
@@ -751,6 +794,291 @@ static void drawPanel(void)
     float volts = (row < 3) ? snapshot->phaseVolts[row] : snapshot->totalVolts;
 
     drawPowerRow(row, watts, amps, volts, y, rowHeight, width, scale, (row == PANEL_ROWS - 1));
+  }
+
+  drawStatusLine(width, height);
+}
+
+//-- --------------------------------------------------------------------------
+//-- [Actual] screen: the last 60 minutes as one bar column per minute
+//-- --------------------------------------------------------------------------
+
+//-- Scale of the [Actual] bars: the smallest ladder step that fits the
+//-- largest average watt of the window — the shared power ladder, so the
+//-- screen scales like PHASE LOAD and the SPA realtime view.
+static uint16_t minuteScaleFor(float maxWatts)
+{
+  for (size_t step = 0u; step < LOGGER_POWER_SCALE_COUNT; step++)
+  {
+    if (maxWatts <= (float)loggerPowerScales[step])
+    {
+      return loggerPowerScales[step];
+    }
+  }
+
+  return loggerPowerScales[LOGGER_POWER_SCALE_COUNT - 1u];
+}
+
+//-- Closes the minute in progress into the ring (called under the drawing
+//-- mutex): its bar carries the average delivered and returned watts of the
+//-- samples that arrived within the minute; a minute without a single
+//-- telegram closes as an empty bar. The ring keeps at most
+//-- BOARD_MINUTE_SLOTS - 1 closed minutes — the right-most column always
+//-- belongs to the minute in progress — so closing makes the oldest one
+//-- leave the screen on the left.
+static void minuteCloseCurrent(void)
+{
+  float averageImport = 0.0f;
+  float averageExport = 0.0f;
+
+  if (board.minuteSampleCount > 0u)
+  {
+    averageImport = board.minuteImportSumW / (float)board.minuteSampleCount;
+    averageExport = board.minuteExportSumW / (float)board.minuteSampleCount;
+  }
+
+  if (board.minuteCount >= (BOARD_MINUTE_SLOTS - 1u))
+  {
+    memmove(&board.minuteRing[0], &board.minuteRing[1],
+            (BOARD_MINUTE_SLOTS - 2u) * sizeof board.minuteRing[0]);
+    board.minuteCount = (uint8_t)(BOARD_MINUTE_SLOTS - 2u);
+  }
+
+  board.minuteRing[board.minuteCount].importW = averageImport;
+  board.minuteRing[board.minuteCount].exportW = averageExport;
+  board.minuteCount++;
+
+  board.minuteImportSumW = 0.0f;
+  board.minuteExportSumW = 0.0f;
+  board.minuteSampleCount = 0u;
+}
+
+//-- Advances the [Actual] minute clock (called from the board task under
+//-- the drawing mutex, lit or dark): every 60 s the minute in progress
+//-- closes into the ring and a new one starts in the right-most column. A
+//-- gap far longer than the whole window resynchronises the clock instead
+//-- of replaying empty minutes; the bounded loop keeps one call cheap.
+static void minuteTickAdvance(void)
+{
+  if (!board.available || !board.panelActive)
+  {
+    return;
+  }
+
+  const TickType_t minuteTicks = pdMS_TO_TICKS(60000u);
+  uint8_t closed = 0u;
+
+  while (((int32_t)(xTaskGetTickCount() - board.minuteStartTick) >= (int32_t)minuteTicks) &&
+         (closed < BOARD_MINUTE_SLOTS))
+  {
+    minuteCloseCurrent();
+    board.minuteStartTick += minuteTicks;
+    board.redrawRequested = true;
+    closed++;
+  }
+
+  if ((int32_t)(xTaskGetTickCount() - board.minuteStartTick) >= (int32_t)minuteTicks)
+  {
+    board.minuteStartTick = xTaskGetTickCount();
+  }
+}
+
+//-- One scale label of the [Actual] plot, right-aligned in the narrow left
+//-- column beside the plot, in the 16 px face.
+static void drawMinuteLabel(int plotLeft, int y, const char* text)
+{
+  int x = plotLeft - 4 - (int)strlen(text) * fontAdvancePx(FONT_ACTUAL_LABEL_PX);
+
+  tft_ec11_draw_text_px(x, y, text, FONT_ACTUAL_LABEL_PX, TFT_EC11_WHITE, PANEL_TICK_COLOR);
+}
+
+//-- The [Actual] screen: the last 60 minutes as one bar column per minute,
+//-- newest at the right edge. Every column carries the average delivered
+//-- watts of its minute as a red bar above the zero line and the average
+//-- returned watts as a green bar below it — the total channel without
+//-- phase distinction, like the SPA Actual Graph. The right-most column is
+//-- the minute in progress: its bar carries the average of the samples that
+//-- arrived within the minute and grows with every accepted telegram; when
+//-- the minute closes its bar joins the ring and the whole window scrolls
+//-- one column to the left, the oldest column leaving the screen. The scale
+//-- follows the shared power ladder on the largest average watt of the
+//-- window; the step labels sit in a narrow left column beside the plot and
+//-- the zero line carries its 0 label.
+static void drawActualView(void)
+{
+  int width = (int)tft_ec11_width();
+  int height = (int)tft_ec11_height();
+  int labelAdvance = fontAdvancePx(FONT_ACTUAL_LABEL_PX);
+  int labelColumn = 5 * labelAdvance + 6;
+  int plotLeft = PANEL_EDGE_MARGIN + labelColumn;
+  int plotWidth = width - PANEL_EDGE_MARGIN - plotLeft;
+  int plotTop = PANEL_TITLE_H;
+  int plotBottom = height - PANEL_STATUS_H;
+  int plotHeight = plotBottom - plotTop;
+  int lastColumn = BOARD_MINUTE_SLOTS - 1;
+  float maxImport = 0.0f;
+  float maxExport = 0.0f;
+  float currentImport = 0.0f;
+  float currentExport = 0.0f;
+  char text[16];
+
+  drawScreenTitle(width, "ACTUAL", "W per minute");
+
+  //-- The plot body stays white.
+  tft_ec11_fill_rect(0, PANEL_TITLE_H, width, plotBottom - PANEL_TITLE_H, TFT_EC11_WHITE);
+
+  //-- The window: the closed minutes of the ring and the running averages of
+  //-- the minute in progress; the scale follows the largest of them.
+  for (uint8_t index = 0u; index < board.minuteCount; index++)
+  {
+    if (board.minuteRing[index].importW > maxImport)
+    {
+      maxImport = board.minuteRing[index].importW;
+    }
+
+    if (board.minuteRing[index].exportW > maxExport)
+    {
+      maxExport = board.minuteRing[index].exportW;
+    }
+  }
+
+  if (board.minuteSampleCount > 0u)
+  {
+    currentImport = board.minuteImportSumW / (float)board.minuteSampleCount;
+    currentExport = board.minuteExportSumW / (float)board.minuteSampleCount;
+  }
+
+  if (currentImport > maxImport)
+  {
+    maxImport = currentImport;
+  }
+
+  if (currentExport > maxExport)
+  {
+    maxExport = currentExport;
+  }
+
+  uint16_t step = minuteScaleFor((maxImport > maxExport) ? maxImport : maxExport);
+  float scaleTop = (maxImport > 0.0f) ? (float)step : 0.0f;
+  float scaleBottom = (maxExport > 0.0f) ? (float)step : 0.0f;
+  float scaleSpan = scaleTop + scaleBottom;
+
+  //-- The zero line sits where the two directions need their space, like the
+  //-- SPA Actual Graph: a window without export data puts it on the bottom
+  //-- edge, a window without import data on the top edge — the import scale
+  //-- is the share of the span above the line, so the line follows scaleTop.
+  //-- It stays one row clear of the status band so the status fill cannot
+  //-- cover it.
+  int zeroY = plotBottom;
+
+  if (scaleSpan > 0.0f)
+  {
+    zeroY = plotTop + (int)((float)plotHeight * scaleTop / scaleSpan);
+  }
+
+  if (zeroY > plotBottom - 1)
+  {
+    zeroY = plotBottom - 1;
+  }
+
+  tft_ec11_fill_rect(plotLeft, zeroY, plotWidth, 1, PANEL_TICK_COLOR);
+
+  //-- The scale labels: the step at the top and the bottom edge of the
+  //-- directions that carry data, and the zero at the line itself.
+  if (scaleTop > 0.0f)
+  {
+    snprintf(text, sizeof text, "%u", (unsigned)step);
+    drawMinuteLabel(plotLeft, plotTop, text);
+  }
+
+  if (scaleBottom > 0.0f)
+  {
+    snprintf(text, sizeof text, "%u", (unsigned)step);
+    drawMinuteLabel(plotLeft, plotBottom - FONT_ACTUAL_LABEL_PX, text);
+  }
+
+  int zeroLabelY = zeroY - FONT_ACTUAL_LABEL_PX / 2;
+
+  if (zeroLabelY < plotTop)
+  {
+    zeroLabelY = plotTop;
+  }
+
+  if (zeroLabelY > plotBottom - FONT_ACTUAL_LABEL_PX)
+  {
+    zeroLabelY = plotBottom - FONT_ACTUAL_LABEL_PX;
+  }
+
+  drawMinuteLabel(plotLeft, zeroLabelY, "0");
+
+  //-- The columns: the minute in progress in the right-most column, the
+  //-- closed minutes of the ring left of it, the newest closed minute
+  //-- closest to it. Empty columns stay white.
+  for (int offset = 0; offset <= (int)board.minuteCount; offset++)
+  {
+    int column = lastColumn - offset;
+    float importW;
+    float exportW;
+
+    if (offset == 0)
+    {
+      importW = currentImport;
+      exportW = currentExport;
+    }
+    else
+    {
+      importW = board.minuteRing[board.minuteCount - (uint8_t)offset].importW;
+      exportW = board.minuteRing[board.minuteCount - (uint8_t)offset].exportW;
+    }
+
+    if ((importW <= 0.0f) && (exportW <= 0.0f))
+    {
+      continue;
+    }
+
+    int slotStart = plotLeft + (column * plotWidth) / BOARD_MINUTE_SLOTS;
+    int slotEnd = plotLeft + ((column + 1) * plotWidth) / BOARD_MINUTE_SLOTS;
+    int slotWidth = slotEnd - slotStart;
+    int barWidth = slotWidth - 1;
+
+    if (barWidth < 2)
+    {
+      barWidth = 2;
+    }
+
+    int barX = slotStart + (slotWidth - barWidth) / 2;
+
+    if (importW > 0.0f)
+    {
+      int barHeight = (int)(importW * (float)plotHeight / scaleSpan);
+      int importLimit = zeroY - plotTop;
+
+      if (barHeight > importLimit)
+      {
+        barHeight = importLimit;
+      }
+
+      if (barHeight > 0)
+      {
+        tft_ec11_fill_rect(barX, zeroY - barHeight, barWidth, barHeight, PANEL_CONSUME_COLOR);
+      }
+    }
+
+    if (exportW > 0.0f)
+    {
+      int barHeight = (int)(exportW * (float)plotHeight / scaleSpan);
+      int exportLimit = plotBottom - zeroY - 1;
+
+      if (barHeight > exportLimit)
+      {
+        barHeight = exportLimit;
+      }
+
+      if (barHeight > 0)
+      {
+        tft_ec11_fill_rect(barX, zeroY + 1, barWidth, barHeight, PANEL_PRODUCE_COLOR);
+      }
+    }
   }
 
   drawStatusLine(width, height);
@@ -1303,6 +1631,12 @@ static void drawSystemMqttView(void)
 
 static void drawActiveView(void)
 {
+  if (board.currentScreen == BOARD_SCREEN_ACTUAL)
+  {
+    drawActualView();
+    return;
+  }
+
   if ((board.currentScreen >= BOARD_SCREEN_PHASE_POWER_1) &&
       (board.currentScreen <= BOARD_SCREEN_PHASE_POWER_TOTAL))
   {
@@ -1467,6 +1801,11 @@ static void boardInputsTask(void* arg)
     //-- presents the newest state.
     xSemaphoreTake(board.mutex, portMAX_DELAY);
 
+    //-- The [Actual] minute clock runs here too, lit or dark: every 60 s the
+    //-- minute in progress closes into its ring, so the screen presents the
+    //-- newest window the moment it is looked at.
+    minuteTickAdvance();
+
     if (board.redrawRequested && board.available && board.screenOn)
     {
       board.redrawRequested = false;
@@ -1567,6 +1906,15 @@ static esp_err_t boardBringUp(void)
   board.screenOn = true;
   board.lastActivityTick = xTaskGetTickCount();
   board.redrawRequested = true;
+
+  //-- The [Actual] minute history starts fresh with this bring-up: snapshots
+  //-- were dropped while the panel was down, so a frozen window would tell a
+  //-- stale story; the minute clock re-arms with the next snapshot.
+  board.minuteCount = 0u;
+  board.minuteImportSumW = 0.0f;
+  board.minuteExportSumW = 0.0f;
+  board.minuteSampleCount = 0u;
+
   xSemaphoreGive(board.mutex);
 
   //-- The encoder browses the panel views and the AUX button wakes a dark
@@ -1824,6 +2172,8 @@ void loggerBoardShowPower(const loggerPowerSnapshot* snapshot)
   //-- lines are wiped before the panel is drawn. The first frame instead
   //-- arms a short pause so the boot lines can be read; the first frame
   //-- after that pause takes the screen over.
+  bool takeover = !board.panelActive;
+
   if (!board.panelActive)
   {
     if (!board.bootPauseArmed)
@@ -1846,6 +2196,20 @@ void loggerBoardShowPower(const loggerPowerSnapshot* snapshot)
   }
 
   board.panelActive = true;
+
+  //-- The [Actual] minute history: the snapshot that takes the screens over
+  //-- arms the minute clock and counts as the first sample of the minute in
+  //-- progress; every accepted telegram adds its total delivered and
+  //-- returned watts to that minute, and the minute tick in the board task
+  //-- closes it into the ring every 60 s.
+  if (takeover)
+  {
+    board.minuteStartTick = xTaskGetTickCount();
+  }
+
+  board.minuteImportSumW += snapshot->totalDeliveredWatts;
+  board.minuteExportSumW += snapshot->totalReturnedWatts;
+  board.minuteSampleCount++;
 
   //-- The board task renders the fresh frame on its own stack; while the
   //-- panel is dark nothing is drawn and the wake redraw presents it.

@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [93] - 10-12-2026 - 18:48
+fileVersion: [94] - 11-12-2026 - 08:04
 
-Buildnumber: 64
-Last update-date: 2026-12-10
+Buildnumber: 65
+Last update-date: 2026-12-11
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -61,8 +61,9 @@ What the logger offers, in short — every topic is covered in its own section:
   months) with `ring2csv` export and `populate` import, plus an in-browser
   editor that repairs keys and consumption in one durable transaction
   (section 6);
-- **On-device TFT panel** — nine user screens (watt bars, per-phase
-  import/export with live price boxes, system info) browsed with the rotary
+- **On-device TFT panel** — ten user screens (watt bars, per-minute
+  import/export history, per-phase import/export with live price boxes,
+  system info) browsed with the rotary
   encoder; piggyback-board mode only (section 6);
 - **OTA firmware upload** — push a fresh build over the local network, no
   screwdriver needed (section 2);
@@ -587,10 +588,10 @@ restart, with the popup saying so.
 On-device TFT debug lines show the parserDSMR version, the active browser
 screen, the P1 input note, and the Wi-Fi portal/connected state with the
 assigned IP address. With the first accepted
-telegram the screen is cleared and fully taken over by the **nine user
+telegram the screen is cleared and fully taken over by the **ten user
 screens** (no debug lines remain). Every screen opens with a light blue
 **heading row** carrying the screen name left aligned in black text —
-`PHASE LOAD`, `PHASE 1`/`PHASE 2`/`PHASE 3`/`TOTAL` or `SYSTEM INFO` — and
+`PHASE LOAD`, `ACTUAL`, `PHASE 1`/`PHASE 2`/`PHASE 3`/`TOTAL` or `SYSTEM INFO` — and
 the screen function right aligned, and closes with a light blue **status
 row** carrying only the reception counters, left aligned, as
 `Telegrms <n> | Err. <n>` (no date/time, no button hints); the body of
@@ -615,7 +616,18 @@ absolute watt of the frame: the smallest step of
 100/200/400/800/1500/3000/6000/12000/18000 W that fits it (a frame above
 18000 W stays on the 18000 W step, covering the theoretical maximum of a
 three-phase 25 A / 230 V connection). The SPA realtime view shares this
-ladder, so both presentations scale identically. The four **PHASE POWER**
+ladder, so both presentations scale identically. The [ACTUAL] screen
+(heading function `W per minute`) shows the last 60 minutes as one bar
+column per minute, newest at the right edge: every column carries the
+average delivered watts of its minute as a **red** bar above the zero line
+and the average returned watts as a **green** bar below it — the total
+channel without phase distinction, like the SPA Actual Graph. The minute
+in progress grows in the right-most column with every accepted telegram;
+when the minute closes its bar joins the window and the whole chart
+scrolls one column to the left, the oldest column leaving the screen. The
+bar scale follows the same watt ladder on the largest average watt of the
+window, with the step labels in a narrow left column beside the plot. The
+four **PHASE POWER**
 screens — `PHASE 1`, `PHASE 2`, `PHASE 3` and `TOTAL` (heading function
 `Import / export`) — each show their channel's delivered and returned
 watts as two large values stacked on the white body: **Delivered
@@ -651,10 +663,11 @@ telnet settings ini carries it as `board = piggyback|none` in the
 `[display]` section.
 
 The board inputs are driven through the component's event queue. The
-**rotary encoder** is the only means to browse: it walks through all nine
-screens one by one and wraps — `PHASE LOAD` → `PHASE 1` → `PHASE 2` →
+**rotary encoder** is the only means to browse: it walks through all ten
+screens one by one and wraps — `PHASE LOAD` → `ACTUAL` → `PHASE 1` →
+`PHASE 2` →
 `PHASE 3` → `TOTAL` → `SYSTEM INFO (Reception)` → `SYSTEM INFO (Meter &
-net)` → `SYSTEM INFO (Device)` and back. The **AUX button** never
+net)` → `SYSTEM INFO (Device)` → `SYSTEM INFO (Mqtt)` and back. The **AUX button** never
 switches a screen: it only lights a panel the idle timeout has darkened.
 After the idle display timeout — the *Display timeout (minutes)* field
 (1..60) of the Display section of the Settings view — with no physical
@@ -1332,9 +1345,10 @@ effect on UART reception.
    interval is read into the Telegrams view; console and reception operate
    together. The TFT switches to the power screens with the first accepted
    telegram and shows the four watt-bar rows of `PHASE LOAD`. The rotary
-   encoder walks the nine screens (`PHASE LOAD` → `PHASE 1..3`/`TOTAL`
+   encoder walks the ten screens (`PHASE LOAD` → `ACTUAL` with its
+   per-minute bars → `PHASE 1..3`/`TOTAL`
    with their red/green delivered/returned values and price boxes → the
-   three `SYSTEM INFO` screens); the AUX button only lights a panel the
+   four `SYSTEM INFO` screens); the AUX button only lights a panel the
    idle timeout has darkened. The meter date/time is shown on the
    `SYSTEM INFO (Meter & net)` screen.
 4. Power-cycle the device: the configuration survives and reception restarts.

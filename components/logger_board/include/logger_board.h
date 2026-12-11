@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.h - on-device TFT debug lines and user screens
-//-- Date: 2026-12-10 · Build: 27
+//-- Date: 2026-12-11 · Build: 28
 //--
 //-- Before the first telegram the TFT shows a scrolling boot log: the
 //-- application appends one line per boot step (the tasks it starts, the
@@ -12,7 +12,12 @@
 //-- bars per phase plus the total, consumption red and feed-in green, the
 //-- channel label left of every bar and the import or export watts under
 //-- it, the bar track a few pixels away from both panel edges on a fully
-//-- white body, the bar scale following the ladder 100..18000 W), one
+//-- white body, the bar scale following the ladder 100..18000 W), ACTUAL
+//-- (the last 60 minutes as one bar column per minute — the average
+//-- delivered watts of a minute above the zero line in red, its average
+//-- returned watts below in green, the total channel without phase
+//-- distinction, the minute in progress growing in the right-most column
+//-- while the closed minutes scroll to the left), one
 //-- PHASE POWER screen per phase plus a TOTAL screen (each showing only
 //-- the active direction of its channel: the direction word, the watts of
 //-- that direction as 90 px digit bitmaps with the unit W behind them and
@@ -281,6 +286,13 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- column and keeps a few pixels from both panel edges, and the scale
 //-- follows the largest absolute watt on the smallest of the steps
 //-- 100/200/400/800/1500/3000/6000/12000/18000 W. The
+//-- ACTUAL screen shows the last 60 minutes as one bar column per minute:
+//-- the average delivered watts of a minute as a red bar above the zero
+//-- line and its average returned watts as a green bar below it, the total
+//-- channel without phase distinction, like the SPA Actual Graph; the
+//-- minute in progress grows in the right-most column and closes into the
+//-- ring every 60 s, scrolling the window one column to the left while the
+//-- oldest column leaves the screen. The
 //-- PHASE POWER screens are four
 //-- separate screens — one per phase plus the total — each showing only
 //-- the active direction of its channel: the word Import (red) or Export
@@ -298,17 +310,20 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- trailing ellipsis.
 //-- No debug lines are drawn while the power screens are active, and new
 //-- telegrams refresh the screen currently on view — rewriting only the
-//-- positions whose content actually changed.
+//-- positions whose content actually changed. Every accepted telegram also
+//-- adds its total delivered and returned watts to the minute in progress
+//-- of the ACTUAL screen, which the board task closes into its 60-minute
+//-- ring every 60 s.
 void loggerBoardShowPower(const loggerPowerSnapshot* snapshot);
 
 //-- --------------------------------------------------------------------------
 //-- Screen navigation (driven by the board component input events)
 //-- --------------------------------------------------------------------------
 //-- The rotary encoder is the only means to browse: it walks through all
-//-- screens one by one, PHASE LOAD -> PHASE 1 -> PHASE 2 -> PHASE 3 ->
-//-- TOTAL -> SYSTEM INFO (reception) -> SYSTEM INFO (meter & net) ->
-//-- SYSTEM INFO (device) -> SYSTEM INFO (mqtt) and back. The AUX button
-//-- never switches a screen
+//-- screens one by one, PHASE LOAD -> ACTUAL -> PHASE 1 -> PHASE 2 ->
+//-- PHASE 3 -> TOTAL -> SYSTEM INFO (reception) -> SYSTEM INFO (meter &
+//-- net) -> SYSTEM INFO (device) -> SYSTEM INFO (mqtt) and back. The AUX
+//-- button never switches a screen
 //-- (it is reserved for leaving a future menu); while the idle time-out has
 //-- the panel dark, any AUX press lights it again. Every event on any
 //-- button — encoder turns, the encoder button and the AUX button —
