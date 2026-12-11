@@ -415,6 +415,26 @@ esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFiel
 //-- applied; they apply after a restart.
 esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFields);
 
+//-- Serialises the complete stored configuration into a caller buffer: the
+//-- same plain ascii ini loggerSettingsExportToFile() writes, NUL-terminated
+//-- on success. includePassword false omits the mqtt password key entirely
+//-- (the HTTP rule: no settings frame over HTTP carries the password, and an
+//-- import of the result keeps the stored password). Returns ESP_ERR_NOT_FOUND
+//-- without a valid stored configuration and ESP_ERR_INVALID_SIZE when the
+//-- buffer cannot carry the ini; outFields counts the fields written.
+esp_err_t loggerSettingsExportToBuffer(char* buffer, size_t bufferSize, bool includePassword,
+                                       uint32_t* outFields);
+
+//-- Parses plain ascii ini text into a caller-seeded candidate configuration:
+//-- the text is split in place while it is parsed, and a key the text omits
+//-- keeps the value the candidate was seeded with. Nothing is validated or
+//-- stored here — the caller validates, activates and persists the candidate
+//-- (the web settings POST does exactly that with an ini body). Returns the
+//-- parse result; outFields counts the fields applied and outLine reports the
+//-- line the parse stopped at.
+esp_err_t loggerSettingsParseIni(char* text, loggerSettingsConfig* candidate, uint32_t* outFields,
+                                 uint32_t* outLine);
+
 //-- Copies the expected M-Bus device declarations (explicit selections only)
 //-- into outDevices and returns the number of entries written.
 uint8_t loggerSettingsBuildMbusDevices(const loggerSettingsConfig* config,

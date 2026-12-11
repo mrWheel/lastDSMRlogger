@@ -6817,19 +6817,21 @@ function openApiResult(url)
 
 // The query parameters the API view turns into radio buttons: the device
 // publishes each choice list inside the endpoint URI (ring=<hours|days|
-// months>, doc=contractHelp_en|contractHelp_nl), wrapped in angle brackets
-// or bare. The radios sit between the URI button and the row's description;
-// their selection feeds the composed call of the GET button, so every
-// parameterised endpoint opens with a concrete value (the device refuses
-// an empty one). options lists the radio buttons in display order as
-// [value, label] pairs; default is the device's own documented default and
-// starts checked.
+// months>, doc=contractHelp_en|contractHelp_nl, ini=<off|on>), wrapped in
+// angle brackets or bare. The radios sit between the URI button and the
+// row's description; their selection feeds the composed call of the GET
+// button, so every parameterised endpoint opens with a concrete value (the
+// device refuses an empty one). options lists the radio buttons in display
+// order as [value, label] pairs; default is the device's own documented
+// default and starts checked.
 const API_RADIO_PARAMS =
 {
   ring: {options: [["hours", "Hours"], ["days", "Days"], ["months", "Months"]],
          default: "hours"},
   doc: {options: [["contractHelp_nl", "Dutch"], ["contractHelp_en", "English"]],
         default: "contractHelp_en"},
+  ini: {options: [["off", "Off"], ["on", "On"]],
+        default: "off"},
 };
 
 // Finds the radio parameter of one published endpoint URI: a query
@@ -6978,8 +6980,8 @@ function buildApiParamRadios(radio, groupName)
 // it. A GET button opens its result in a new browser tab; POST entries
 // cannot be opened that way, so their button is greyed out and the
 // description names the method. All text goes in through textContent.
-// Endpoints whose URI carries a choice list (ring, doc) show the URI with
-// the choice list stripped — the radios between the button and the
+// Endpoints whose URI carries a choice list (ring, doc, ini) show the URI
+// with the choice list stripped — the radios between the button and the
 // description carry the value — and their button composes the call from
 // the checked radio. Every other row opens as listed.
 function renderApiList(data)

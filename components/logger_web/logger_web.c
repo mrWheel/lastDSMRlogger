@@ -109,6 +109,12 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 #define WEB_STATUS_JSON_BYTES 1024
 #define WEB_LIST_JSON_BYTES 2048
 #define WEB_CONFIG_JSON_BYTES 6144
+//-- The settings POST body carries either the SPA's form-urlencoded save or
+//-- a whole deviceConfig.ini file (the GET ?ini export, a few kB at most):
+//-- one heap buffer sized for the larger of the two. The ?ini download
+//-- buffer carries the exported ini with the same headroom.
+#define WEB_CONFIG_BODY_MAX (8u * 1024u)
+#define WEB_CONFIG_INI_BYTES (8u * 1024u)
 //-- The power JSON also carries the bar history of the newest 90 accepted
 //-- samples (watts plus their "HH:MM:SS" time text), so it is sized for the
 //-- frame plus that array with headroom.
@@ -738,6 +744,61 @@ static bool formGet(const char* body, const char* key, char* out, size_t outSize
   return false;
 }
 
+//-- True when the query string carries the named option as a flag, with or
+//-- without a value: "?ini" and "?ini=1" both select it, "?ring=hours" and
+//-- "?initial=1" never do. The one exception is the value "off", which
+//-- explicitly deselects the flag: the API view of the SPA always carries
+//-- the parameter ("?ini=off" is the plain answer, "?ini=on" selects the
+//-- option). Used by the ?ini options of the config and the contract GETs.
+static bool queryHasFlag(const char* query, const char* key)
+{
+  size_t keyLength = strlen(key);
+  const char* cursor = query;
+
+  while (cursor != NULL)
+  {
+    const char* separator = strchr(cursor, '&');
+    size_t tokenLength = (separator != NULL) ? (size_t)(separator - cursor) : strlen(cursor);
+
+    if ((tokenLength >= keyLength) && (strncmp(cursor, key, keyLength) == 0) &&
+        ((cursor[keyLength] == '=') || (cursor[keyLength] == '\0')))
+    {
+      //-- "?key=off" deselects the flag on purpose; a bare "?key" and every
+      //-- other value select it.
+      if ((cursor[keyLength] == '=') && ((tokenLength - keyLength - 1) == 3) &&
+          (strncmp(cursor + keyLength + 1, "off", 3) == 0))
+      {
+        cursor = (separator != NULL) ? (separator + 1) : NULL;
+        continue;
+      }
+
+      return true;
+    }
+
+    cursor = (separator != NULL) ? (separator + 1) : NULL;
+  }
+
+  return false;
+}
+
+//-- True when the body text starts like an ini file: its first non-blank
+//-- character is a comment (';' or '#') or a [section] header. The
+//-- form-urlencoded save always starts with a field name, so the payload
+//-- itself decides between the ini import and the current form path of the
+//-- settings POST.
+static bool bodyLooksLikeIni(const char* body)
+{
+  for (const char* cursor = body; *cursor != '\0'; cursor++)
+  {
+    if (!isspace((unsigned char)*cursor))
+    {
+      return ((*cursor == ';') || (*cursor == '#') || (*cursor == '['));
+    }
+  }
+
+  return false;
+}
+
 //-- --------------------------------------------------------------------------
 //-- Settings JSON
 //-- --------------------------------------------------------------------------
@@ -1206,6 +1267,76 @@ static void lowercaseText(char* text)
   }
 }
 
+//-- Activates and persists one complete candidate configuration: the
+//-- receiver takes it over (the previous configuration rolls back on a
+//-- failure), the versioned blob is stored (the previous configuration is
+//-- restored when persistence fails), a tariff schedule whose instant has
+//-- arrived swaps into its live price, the board display settings apply and
+//-- the application's callback adopts the network identity and MQTT. NULL on
+//-- success, otherwise the failure reason. Shared by the form save and the
+//-- ini import of the settings POST.
+static const char* applySettingsCandidate(loggerSettingsConfig* candidate,
+                                          const char* mqttPasswordOutcome)
+{
+  //-- Keep the configuration the receiver is running with so a persistence
+  //-- failure can be rolled back completely.
+  loggerSettingsConfig previous;
+  bool hadPrevious = loggerReceiverGetActiveConfig(&previous);
+
+  esp_err_t applied = loggerReceiverApplyConfig(candidate);
+
+  if (applied != ESP_OK)
+  {
+    //-- The receiver already restored the previous configuration on failure.
+    return (applied == ESP_ERR_INVALID_ARG) ? "invalid configuration" : "activation failed";
+  }
+
+  esp_err_t saved = loggerSettingsSave(candidate);
+
+  if (saved != ESP_OK)
+  {
+    if (hadPrevious)
+    {
+      loggerReceiverApplyConfig(&previous);
+    }
+
+    return "persistence failed";
+  }
+
+  //-- A scheduled tariff change whose effective instant has already arrived
+  //-- takes over its live price right away, so the fresh configuration the
+  //-- SPA reads back after the save already shows the swapped prices.
+  (void)loggerSettingsApplyDueTariffSchedules();
+
+  //-- The persisted configuration owns the board display mode, the panel
+  //-- orientation and the idle display time-out too: apply them only now,
+  //-- after activation and persistence both succeeded. The mode goes first:
+  //-- a save that re-enables the display brings the panel up before the
+  //-- orientation and time-out are laid over it; a save that selects
+  //-- "No Display" tears the board down (both calls then no-op).
+  loggerBoardSetEnabled(candidate->displayEnabled);
+  loggerBoardSetRotation(candidate->displayFlipped);
+  loggerBoardSetDisplayTimeoutMinutes(candidate->displayTimeoutMinutes);
+
+  //-- Services outside the receive path (network identity, MQTT) adopt the
+  //-- stored values through the application's notification callback.
+  if (settingsSavedCallback != NULL)
+  {
+    settingsSavedCallback(candidate);
+  }
+
+  //-- The password itself is never logged: only what happened to it.
+  LOGGER_LOGI(
+      tag,
+      "configuration applied and stored: gpio %d, profile %s, rx polarity %s, tx polarity %s, "
+      "display %s, board %s, mqtt password %s",
+      candidate->rxGpio, candidate->profileId, candidate->rxInverted ? "inverted" : "normal",
+      candidate->txInverted ? "inverted" : "normal",
+      candidate->displayFlipped ? "upside down" : "normal",
+      candidate->displayEnabled ? "piggyback" : "none", mqttPasswordOutcome);
+  return NULL;
+}
+
 //-- The caller owns errText: a scheduled-tariff rejection writes its detailed
 //-- reason there (the other failure paths return static literals), so the
 //-- returned pointer always outlives the call.
@@ -1526,63 +1657,55 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
     }
   }
 
-  //-- Keep the configuration the receiver is running with so a persistence
-  //-- failure can be rolled back completely.
-  loggerSettingsConfig previous;
-  bool hadPrevious = loggerReceiverGetActiveConfig(&previous);
+  return applySettingsCandidate(&candidate, mqttPasswordOutcome);
+}
 
-  esp_err_t applied = loggerReceiverApplyConfig(&candidate);
+//-- The settings POST fed a deviceConfig.ini file (the GET ?ini export or
+//-- the telnet "settings save" file): the stored configuration seeds the
+//-- candidate — keys the file omits keep their stored value, the mqtt
+//-- password included, which the HTTP export never carries — and the
+//-- complete candidate is then validated, activated and persisted like any
+//-- form save. The text is parsed in place (the parse splits it line by
+//-- line), so the body buffer must stay writable for the whole call.
+static const char* applySettingsFromIni(char* body, char* errText, size_t errSize)
+{
+  loggerSettingsConfig candidate;
+  bool hadStored = (loggerSettingsLoad(&candidate) == ESP_OK);
 
-  if (applied != ESP_OK)
+  if (!hadStored)
   {
-    //-- The receiver already restored the previous configuration on failure.
-    return (applied == ESP_ERR_INVALID_ARG) ? "invalid configuration" : "activation failed";
+    memset(&candidate, 0, sizeof candidate);
   }
 
-  esp_err_t saved = loggerSettingsSave(&candidate);
+  //-- The password outcome: "kept" when the file carried no password of its
+  //-- own (the HTTP export never does), "updated" when it did.
+  char storedPassword[LOGGER_MQTT_PASSWORD_MAX];
+  snprintf(storedPassword, sizeof storedPassword, "%s", candidate.mqttPassword);
 
-  if (saved != ESP_OK)
+  uint32_t fields = 0u;
+  uint32_t line = 0u;
+  esp_err_t parsed = loggerSettingsParseIni(body, &candidate, &fields, &line);
+
+  if (parsed != ESP_OK)
   {
-    if (hadPrevious)
-    {
-      loggerReceiverApplyConfig(&previous);
-    }
-
-    return "persistence failed";
+    snprintf(errText, errSize, "the settings ini stops at line %" PRIu32 ": %s", line,
+             esp_err_to_name(parsed));
+    return errText;
   }
 
-  //-- A scheduled tariff change whose effective instant has already arrived
-  //-- takes over its live price right away, so the fresh configuration the
-  //-- SPA reads back after the save already shows the swapped prices.
-  (void)loggerSettingsApplyDueTariffSchedules();
+  candidate.structVersion = LOGGER_SETTINGS_VERSION;
 
-  //-- The persisted configuration owns the board display mode, the panel
-  //-- orientation and the idle display time-out too: apply them only now,
-  //-- after activation and persistence both succeeded. The mode goes first:
-  //-- a save that re-enables the display brings the panel up before the
-  //-- orientation and time-out are laid over it; a save that selects
-  //-- "No Display" tears the board down (both calls then no-op).
-  loggerBoardSetEnabled(candidate.displayEnabled);
-  loggerBoardSetRotation(candidate.displayFlipped);
-  loggerBoardSetDisplayTimeoutMinutes(candidate.displayTimeoutMinutes);
-
-  //-- Services outside the receive path (network identity, MQTT) adopt the
-  //-- stored values through the application's notification callback.
-  if (settingsSavedCallback != NULL)
+  if (!loggerSettingsValidate(&candidate))
   {
-    settingsSavedCallback(&candidate);
+    snprintf(errText, errSize, "the settings ini leaves an invalid configuration");
+    return errText;
   }
 
-  //-- The password itself is never logged: only what happened to it.
-  LOGGER_LOGI(
-      tag,
-      "configuration applied and stored: gpio %d, profile %s, rx polarity %s, tx polarity %s, "
-      "display %s, board %s, mqtt password %s",
-      candidate.rxGpio, candidate.profileId, candidate.rxInverted ? "inverted" : "normal",
-      candidate.txInverted ? "inverted" : "normal",
-      candidate.displayFlipped ? "upside down" : "normal",
-      candidate.displayEnabled ? "piggyback" : "none", mqttPasswordOutcome);
-  return NULL;
+  const char* passwordOutcome =
+      (strcmp(storedPassword, candidate.mqttPassword) == 0) ? "kept" : "updated";
+
+  LOGGER_LOGI(tag, "settings ini import parsed %" PRIu32 " field(s) from the POST body", fields);
+  return applySettingsCandidate(&candidate, passwordOutcome);
 }
 
 //-- --------------------------------------------------------------------------
@@ -2291,8 +2414,58 @@ static esp_err_t handleFavicon(httpd_req_t* req)
 //-- API handlers
 //-- --------------------------------------------------------------------------
 
+//-- Builds and serves the deviceConfig.ini download of the GET ?ini option:
+//-- the complete stored configuration as the plain ascii ini of the telnet
+//-- export, without the mqtt password (the HTTP rule: no settings frame
+//-- carries it). An import of the downloaded file keeps the stored
+//-- password, like the SPA's omitted-field rule.
+static esp_err_t sendConfigIniDownload(httpd_req_t* req)
+{
+  char* ini = webAllocate(WEB_CONFIG_INI_BYTES);
+
+  if (ini == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  uint32_t fields = 0u;
+  esp_err_t result = loggerSettingsExportToBuffer(ini, WEB_CONFIG_INI_BYTES, false, &fields);
+
+  if (result == ESP_ERR_NOT_FOUND)
+  {
+    free(ini);
+    return sendError(req, 404, "no valid stored settings to export");
+  }
+
+  if (result != ESP_OK)
+  {
+    free(ini);
+    return sendError(req, 500, "the settings ini could not be built");
+  }
+
+  httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"deviceConfig.ini\"");
+  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+
+  LOGGER_LOGI(tag, "v3 config served %" PRIu32 " setting(s) as the deviceConfig.ini download",
+              fields);
+
+  esp_err_t sent = httpd_resp_send(req, ini, HTTPD_RESP_USE_STRLEN);
+  free(ini);
+  return sent;
+}
+
 static esp_err_t handleConfigGet(httpd_req_t* req)
 {
+  //-- The optional ?ini option serves the stored configuration as the
+  //-- deviceConfig.ini download; without it the endpoint answers the
+  //-- settings JSON as before.
+  const char* query = strchr(req->uri, '?');
+
+  if ((query != NULL) && queryHasFlag(query + 1, "ini"))
+  {
+    return sendConfigIniDownload(req);
+  }
+
   char* buffer = webAllocate(WEB_CONFIG_JSON_BYTES);
 
   if (buffer == NULL)
@@ -2314,17 +2487,38 @@ static esp_err_t handleConfigGet(httpd_req_t* req)
   return result;
 }
 
+//-- Reads the complete request body into the buffer (defined with the
+//-- contract handlers below): the settings POST needs it because an ini body
+//-- outgrows the form buffer's single-read pattern.
+static bool readBodyWhole(httpd_req_t* req, char* buffer, size_t bufferSize);
+
 static esp_err_t handleConfigSave(httpd_req_t* req)
 {
-  char body[WEB_BODY_MAX];
+  //-- The body carries either the SPA's form-urlencoded save or a whole
+  //-- deviceConfig.ini file (the GET ?ini export, or the telnet "settings
+  //-- save" file): both land in one heap buffer and the payload's first
+  //-- non-blank character decides which path runs — an ini file is parsed
+  //-- into the stored configuration and applied at once, anything else is
+  //-- the current form implementation.
+  char* body = webAllocate(WEB_CONFIG_BODY_MAX);
 
-  if (readBody(req, body, sizeof body) < 0)
+  if (body == NULL)
   {
+    return sendError(req, 500, "out of memory");
+  }
+
+  if (!readBodyWhole(req, body, WEB_CONFIG_BODY_MAX))
+  {
+    free(body);
     return sendError(req, 400, "cannot read body");
   }
 
   char settingsError[96];
-  const char* failure = applySettingsFromForm(body, settingsError, sizeof settingsError);
+  const char* failure = bodyLooksLikeIni(body)
+                            ? applySettingsFromIni(body, settingsError, sizeof settingsError)
+                            : applySettingsFromForm(body, settingsError, sizeof settingsError);
+
+  free(body);
 
   if (failure != NULL)
   {
@@ -3375,9 +3569,12 @@ typedef struct
 //-- The published v3 surface, listed verbatim by the index endpoint.
 static const ApiV3Entry apiV3Entries[] = {
     {"GET", "/api/v3", "this index of the v3 endpoints"},
-    {"GET", "/api/v3/config", "stored settings with the active state and valid choices"},
+    {"GET", "/api/v3/config?ini=<off|on>",
+     "stored settings with the active state and valid choices; ?ini=on serves the same data as the "
+     "deviceConfig.ini download (the mqtt password never leaves the device)"},
     {"POST", "/api/v3/config",
-     "save form-urlencoded settings; omitting mqttPassword keeps the stored password"},
+     "save form-urlencoded settings; omitting mqttPassword keeps the stored password; a body fed "
+     "as a deviceConfig.ini file is imported and applied instead"},
     {"GET", "/api/v3/status",
      "reception state, counters, boot statistics, MQTT, clock, Wi-Fi and control owners"},
     {"GET", "/api/v3/version",
@@ -3408,10 +3605,12 @@ static const ApiV3Entry apiV3Entries[] = {
      "stored intervals or time-weighted price averages for the UTC range"},
     {"POST", "/api/v3/newTariffs",
      "accept the shared newTariff schedule JSON document (same format as the MQTT topic)"},
-    {"GET", "/api/v3/contract",
-     "the stored energy contract with its parse verdict and activation state"},
+    {"GET", "/api/v3/contract?ini=<off|on>",
+     "the stored energy contract with its parse verdict and activation state; ?ini=on serves the "
+     "document as the energyContract.ini download"},
     {"POST", "/api/v3/contract",
-     "validate a candidate document (?validateOnly=1) or save it (?generation=N)"},
+     "validate a candidate document (?validateOnly=1) or save it (?generation=N); the body is "
+     "the energyContract.ini document itself"},
     {"POST", "/api/v3/contract/seed",
      "build the contract from the legacy tariff settings and save it (?generation=N)"},
     {"GET", "/api/v3/help?doc=contractHelp_en|contractHelp_nl",
@@ -4474,13 +4673,53 @@ static void appendContractRevisionJson(stringBuilder* sb, const loggerContractRe
               scheduled ? "true" : "false", past ? "true" : "false");
 }
 
+//-- Builds and serves the energyContract.ini download of the contract GET
+//-- ?ini option: the stored document itself, the very bytes the POST
+//-- consumes, under the file name it carries on the volume.
+static esp_err_t sendContractIniDownload(httpd_req_t* req)
+{
+  char* ini = webAllocate(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+
+  if (ini == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  size_t iniLength = 0u;
+
+  if (!loggerContractReadRaw(ini, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &iniLength) ||
+      (iniLength == 0u))
+  {
+    free(ini);
+    return sendError(req, 404, "no contract document is stored on the volume");
+  }
+
+  httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"energyContract.ini\"");
+  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+
+  LOGGER_LOGI(tag, "v3 contract served %u byte(s) as the energyContract.ini download",
+              (unsigned)iniLength);
+
+  esp_err_t result = httpd_resp_send(req, ini, (int)iniLength);
+  free(ini);
+  return result;
+}
+
 //-- The GET: the stored document raw, its parse verdict, the activation
 //-- state and the revision summary. A document edited on the volume behind
 //-- the firmware's back is reported as it stands on the volume (the verdict
 //-- of this very parse), while "installed" names the model the pricing
-//-- runs on.
+//-- runs on. The optional ?ini option serves the stored document itself as
+//-- the energyContract.ini download instead of the JSON frame.
 static esp_err_t handleApiV3ContractGet(httpd_req_t* req)
 {
+  const char* query = strchr(req->uri, '?');
+
+  if ((query != NULL) && queryHasFlag(query + 1, "ini"))
+  {
+    return sendContractIniDownload(req);
+  }
+
   char* json = webAllocate(WEB_CONTRACT_JSON_BYTES);
 
   if (json == NULL)

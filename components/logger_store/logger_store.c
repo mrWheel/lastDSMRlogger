@@ -825,9 +825,121 @@ static void storeReleaseAccess(void)
 //-- runs before any ring opens. Defined with the editor section below.
 static void recoverPendingRingEdits(void);
 
-//-- Mounts LittleFS, clears the retired minute ring file and opens the
-//-- three meter rings. False when the volume or any ring could not be
-//-- opened; already opened rings are closed again so a retry starts clean.
+//-- --------------------------------------------------------------------------
+//-- Startup sweep of the dot files SMB uploads leave behind
+//-- --------------------------------------------------------------------------
+
+//-- Upper bound for one volume path while the sweep walks: the mount point
+//-- plus the longest file name the volume can carry, with room for the
+//-- separator and the terminator.
+#define STORE_DOT_PATH_MAX 320
+
+//-- How deep the sweep follows a dot directory before it gives up on the
+//-- branch (a warning names what stayed): the store task stack bounds the
+//-- recursion, and no real macOS metadata nests deeper than a couple of
+//-- levels.
+#define STORE_DOT_MAX_DEPTH 12
+
+//-- Recursively deletes one path on the volume: a file is unlinked, a
+//-- directory is emptied child by child and then removed, so a dot
+//-- directory like a macOS .Trashes folder leaves nothing behind. Only
+//-- ever called on paths whose name starts with a dot.
+static void removeDotPath(const char* path, int depth)
+{
+  if (depth > STORE_DOT_MAX_DEPTH)
+  {
+    LOGGER_LOGW(tag, "dot directory %s nests deeper than %d: left in place", path,
+                STORE_DOT_MAX_DEPTH);
+    return;
+  }
+
+  DIR* dir = opendir(path);
+
+  if (dir == NULL)
+  {
+    //-- Not a directory (or not openable): a file, unlinked.
+    if (unlink(path) != 0)
+    {
+      LOGGER_LOGW(tag, "dot file %s could not be deleted: errno %d", path, errno);
+    }
+    else
+    {
+      LOGGER_LOGI(tag, "dot file %s deleted", path);
+    }
+
+    return;
+  }
+
+  struct dirent* child;
+
+  while ((child = readdir(dir)) != NULL)
+  {
+    if (strcmp(child->d_name, ".") == 0 || strcmp(child->d_name, "..") == 0)
+    {
+      continue;
+    }
+
+    char childPath[STORE_DOT_PATH_MAX];
+    snprintf(childPath, sizeof childPath, "%s/%s", path, child->d_name);
+    removeDotPath(childPath, depth + 1);
+  }
+
+  closedir(dir);
+
+  if (rmdir(path) != 0)
+  {
+    LOGGER_LOGW(tag, "dot directory %s could not be removed: errno %d", path, errno);
+  }
+  else
+  {
+    LOGGER_LOGI(tag, "dot directory %s removed", path);
+  }
+}
+
+//-- Deletes every file and directory whose name starts with a dot from the
+//-- mounted volume, recursively: the macOS metadata an SMB upload drags
+//-- along (.DS_Store, the ._-prefixed AppleDouble files, .Trashes and
+//-- friends) is noise on a 256 KiB volume. Runs once per boot, right after
+//-- the mount and before any ring opens.
+static void sweepVolumeDotFiles(void)
+{
+  DIR* dir = opendir(STORE_MOUNT_POINT);
+
+  if (dir == NULL)
+  {
+    LOGGER_LOGW(tag, "dot file sweep could not open %s: errno %d", STORE_MOUNT_POINT, errno);
+    return;
+  }
+
+  uint32_t removed = 0u;
+  struct dirent* entry;
+
+  while ((entry = readdir(dir)) != NULL)
+  {
+    if (entry->d_name[0] != '.')
+    {
+      continue;
+    }
+
+    char path[STORE_DOT_PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, entry->d_name);
+    removeDotPath(path, 1);
+    removed++;
+  }
+
+  closedir(dir);
+
+  if (removed > 0u)
+  {
+    LOGGER_LOGI(tag, "startup sweep removed %" PRIu32 " dot file(s)/director(ies) from the volume",
+                removed);
+  }
+}
+
+//-- Mounts LittleFS, sweeps the dot files, clears the retired minute ring
+//-- file and opens the three meter rings. False when the volume or any ring
+//-- could not be opened; already opened rings are closed again so a retry
+//-- starts clean.
 static bool openMeterRings(void)
 {
   esp_vfs_littlefs_conf_t mountConfig;
@@ -847,6 +959,11 @@ static bool openMeterRings(void)
 
   LOGGER_LOGI(tag, "mounted LittleFS partition '%s' at %s", STORE_PARTITION_LABEL,
               STORE_MOUNT_POINT);
+
+  //-- Every boot starts by clearing the dot files an SMB upload left on the
+  //-- volume (the macOS metadata: .DS_Store, ._-files, .Trashes and
+  //-- friends), before any ring or csv file is touched.
+  sweepVolumeDotFiles();
 
   //-- The temporary per-minute store is retired: its ring file and a lock
   //-- it may have left behind no longer belong on the volume.

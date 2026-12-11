@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1123,54 +1124,81 @@ static bool iniChannelNumber(const char* key, uint8_t* outChannel)
 }
 
 //-- Ini writer: counts the key lines written and remembers the first write
-//-- failure, so a half-written export can be dropped.
+//-- failure, so a half-written export can be dropped. The sink is either a
+//-- file (the telnet export) or a caller buffer (the HTTP ?ini download);
+//-- iniWrite formats one piece into whichever sink the writer carries.
 typedef struct
 {
-  FILE* file;
+  FILE* file;   //-- file sink; NULL when the writer carries a buffer
+  char* buffer; //-- buffer sink; NULL when the writer carries a file
+  size_t capacity;
+  size_t length;
   bool failed;
   uint32_t fields;
 } IniWriter;
 
-static void iniWriteSection(IniWriter* writer, const char* section)
+//-- Formats one piece into the writer's sink and reports whether it landed.
+static bool iniWrite(IniWriter* writer, const char* format, ...)
 {
-  if (fprintf(writer->file, "\r\n[%s]\r\n", section) < 0)
+  va_list arguments;
+  va_start(arguments, format);
+
+  bool landed;
+
+  if (writer->file != NULL)
+  {
+    landed = (vfprintf(writer->file, format, arguments) >= 0);
+  }
+  else
+  {
+    size_t remaining = writer->capacity - writer->length;
+    int written = vsnprintf(writer->buffer + writer->length, remaining, format, arguments);
+    landed = ((written >= 0) && ((size_t)written < remaining));
+
+    if (landed)
+    {
+      writer->length += (size_t)written;
+    }
+  }
+
+  va_end(arguments);
+
+  if (!landed)
   {
     writer->failed = true;
   }
+
+  return landed;
+}
+
+static void iniWriteSection(IniWriter* writer, const char* section)
+{
+  (void)iniWrite(writer, "\r\n[%s]\r\n", section);
 }
 
 //-- One plain ascii field: text values quoted, numbers unquoted.
 static void iniWriteText(IniWriter* writer, const char* key, const char* value)
 {
-  if (fprintf(writer->file, "%s = \"%s\"\r\n", key, value) < 0)
+  if (iniWrite(writer, "%s = \"%s\"\r\n", key, value))
   {
-    writer->failed = true;
-    return;
+    writer->fields++;
   }
-
-  writer->fields++;
 }
 
 static void iniWriteNumber(IniWriter* writer, const char* key, unsigned long value)
 {
-  if (fprintf(writer->file, "%s = %lu\r\n", key, value) < 0)
+  if (iniWrite(writer, "%s = %lu\r\n", key, value))
   {
-    writer->failed = true;
-    return;
+    writer->fields++;
   }
-
-  writer->fields++;
 }
 
 static void iniWritePrice(IniWriter* writer, const char* key, double value)
 {
-  if (fprintf(writer->file, "%s = %.5f\r\n", key, value) < 0)
+  if (iniWrite(writer, "%s = %.5f\r\n", key, value))
   {
-    writer->failed = true;
-    return;
+    writer->fields++;
   }
-
-  writer->fields++;
 }
 
 //-- Writes the "From" text of one scheduled tariff change: the effective
@@ -1195,6 +1223,108 @@ static void iniWriteScheduleFrom(IniWriter* writer, const char* key, int64_t eff
   }
 
   iniWriteText(writer, key, text);
+}
+
+//-- Writes the complete ini of one configuration into the writer's sink: the
+//-- header comment, then one section per settings group with one
+//-- "key = value" line per settings field (text quoted, numbers plain). The
+//-- mqtt password is only written when includePassword is true: the HTTP
+//-- ?ini download must never carry it (no settings frame over HTTP carries
+//-- the password), and an import of that result keeps the stored password.
+static void writeSettingsIni(IniWriter* writer, const loggerSettingsConfig* config,
+                             bool includePassword)
+{
+  (void)iniWrite(writer, "; lastDSMRlogger settings (plain ascii ini)\r\n"
+                         "; every field mutated through the settings view of the SPA\r\n"
+                         "; load it back with the telnet command \"settings load\"\r\n");
+
+  iniWriteSection(writer, "p1port");
+  iniWriteText(writer, "dataSource", loggerSettingsIsTestGpio(config->rxGpio) ? "test" : "live");
+  iniWriteText(writer, "P1RXPolarity", config->rxInverted ? "inverted" : "normal");
+  iniWriteText(writer, "P1TXPolarity", config->txInverted ? "inverted" : "normal");
+  iniWriteNumber(writer, "interval", (unsigned long)config->intervalSeconds);
+  iniWriteText(writer, "country", config->countryCode);
+  iniWriteText(writer, "profile", config->profileId);
+
+  iniWriteSection(writer, "display");
+  iniWriteText(writer, "board", config->displayEnabled ? "piggyback" : "none");
+  iniWriteText(writer, "orientation", config->displayFlipped ? "upsideDown" : "normal");
+  iniWriteNumber(writer, "timeoutMinutes", (unsigned long)config->displayTimeoutMinutes);
+
+  iniWriteSection(writer, "mbus");
+
+  for (uint8_t channel = 1u; channel <= DSMR_MBUS_CHANNEL_MAX; channel++)
+  {
+    char key[16];
+    snprintf(key, sizeof key, "channel%u", (unsigned)channel);
+
+    const char* value = "auto";
+
+    if (config->mbusMode[channel] == LOGGER_MBUS_MODE_DISABLED)
+    {
+      value = "disabled";
+    }
+    else if (config->mbusMode[channel] == LOGGER_MBUS_MODE_EXPECTED)
+    {
+      value = mbusTypeName(config->mbusType[channel]);
+    }
+
+    iniWriteText(writer, key, value);
+  }
+
+  iniWriteSection(writer, "mqtt");
+  iniWriteText(writer, "brokerUrl", config->mqttBroker);
+  iniWriteNumber(writer, "brokerPort", (unsigned long)config->mqttPort);
+  iniWriteText(writer, "user", config->mqttUser);
+
+  //-- The password rides along only when the caller may carry it (the telnet
+  //-- file export); the HTTP download omits the key entirely, so an import
+  //-- of the downloaded file keeps the stored password.
+  if (includePassword)
+  {
+    iniWriteText(writer, "password", config->mqttPassword);
+  }
+
+  iniWriteText(writer, "topTopic", config->mqttTopTopic);
+  iniWriteText(writer, "clientId", config->mqttClientId);
+  iniWriteText(writer, "subTopic", config->mqttSubTopic);
+  iniWriteNumber(writer, "broadcastInterval", (unsigned long)config->mqttIntervalSeconds);
+
+  iniWriteSection(writer, "network");
+  iniWriteText(writer, "hostname", config->hostname);
+  iniWriteNumber(writer, "fixedIpLastOctet", (unsigned long)config->fixedIpLastOctet);
+
+  iniWriteSection(writer, "store");
+  iniWriteNumber(writer, "rfsSyncIntervalMinutes", (unsigned long)config->rfsSyncIntervalMinutes);
+
+  iniWriteSection(writer, "tariffs");
+  iniWriteText(writer, "dynamicTariffs", config->dynamicTariffsEnabled ? "true" : "false");
+  iniWritePrice(writer, "tariff1Delivered", (double)config->tariff1ImportPricePerKwh);
+  iniWritePrice(writer, "tariff1DeliveredScheduled",
+                (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].scheduledPrice);
+  iniWriteScheduleFrom(writer, "tariff1DeliveredFrom",
+                       config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].effectiveFromUnix);
+  iniWritePrice(writer, "tariff2Delivered", (double)config->tariff2ImportPricePerKwh);
+  iniWritePrice(writer, "tariff2DeliveredScheduled",
+                (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].scheduledPrice);
+  iniWriteScheduleFrom(writer, "tariff2DeliveredFrom",
+                       config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].effectiveFromUnix);
+  iniWritePrice(writer, "tariff1Received", (double)config->tariff1ExportPricePerKwh);
+  iniWritePrice(writer, "tariff1ReceivedScheduled",
+                (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].scheduledPrice);
+  iniWriteScheduleFrom(writer, "tariff1ReceivedFrom",
+                       config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].effectiveFromUnix);
+  iniWritePrice(writer, "tariff2Received", (double)config->tariff2ExportPricePerKwh);
+  iniWritePrice(writer, "tariff2ReceivedScheduled",
+                (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].scheduledPrice);
+  iniWriteScheduleFrom(writer, "tariff2ReceivedFrom",
+                       config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].effectiveFromUnix);
+  iniWritePrice(writer, "tariffGasDelivered", (double)config->tariffGasPricePerM3);
+  iniWritePrice(writer, "tariffGasDeliveredScheduled",
+                (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].scheduledPrice);
+  iniWriteScheduleFrom(writer, "tariffGasDeliveredFrom",
+                       config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].effectiveFromUnix);
+  iniWritePrice(writer, "networkCostsPerMonth", (double)config->networkCostsPerMonthEuro);
 }
 
 esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFields)
@@ -1227,95 +1357,15 @@ esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFiel
 
   IniWriter writer;
   writer.file = file;
+  writer.buffer = NULL;
+  writer.capacity = 0u;
+  writer.length = 0u;
   writer.failed = false;
   writer.fields = 0u;
 
-  if (fprintf(file, "; lastDSMRlogger settings (plain ascii ini)\r\n"
-                    "; every field mutated through the settings view of the SPA\r\n"
-                    "; load it back with the telnet command \"settings load\"\r\n") < 0)
-  {
-    writer.failed = true;
-  }
-
-  iniWriteSection(&writer, "p1port");
-  iniWriteText(&writer, "dataSource", loggerSettingsIsTestGpio(config.rxGpio) ? "test" : "live");
-  iniWriteText(&writer, "P1RXPolarity", config.rxInverted ? "inverted" : "normal");
-  iniWriteText(&writer, "P1TXPolarity", config.txInverted ? "inverted" : "normal");
-  iniWriteNumber(&writer, "interval", (unsigned long)config.intervalSeconds);
-  iniWriteText(&writer, "country", config.countryCode);
-  iniWriteText(&writer, "profile", config.profileId);
-
-  iniWriteSection(&writer, "display");
-  iniWriteText(&writer, "board", config.displayEnabled ? "piggyback" : "none");
-  iniWriteText(&writer, "orientation", config.displayFlipped ? "upsideDown" : "normal");
-  iniWriteNumber(&writer, "timeoutMinutes", (unsigned long)config.displayTimeoutMinutes);
-
-  iniWriteSection(&writer, "mbus");
-
-  for (uint8_t channel = 1u; channel <= DSMR_MBUS_CHANNEL_MAX; channel++)
-  {
-    char key[16];
-    snprintf(key, sizeof key, "channel%u", (unsigned)channel);
-
-    const char* value = "auto";
-
-    if (config.mbusMode[channel] == LOGGER_MBUS_MODE_DISABLED)
-    {
-      value = "disabled";
-    }
-    else if (config.mbusMode[channel] == LOGGER_MBUS_MODE_EXPECTED)
-    {
-      value = mbusTypeName(config.mbusType[channel]);
-    }
-
-    iniWriteText(&writer, key, value);
-  }
-
-  iniWriteSection(&writer, "mqtt");
-  iniWriteText(&writer, "brokerUrl", config.mqttBroker);
-  iniWriteNumber(&writer, "brokerPort", (unsigned long)config.mqttPort);
-  iniWriteText(&writer, "user", config.mqttUser);
-  iniWriteText(&writer, "password", config.mqttPassword);
-  iniWriteText(&writer, "topTopic", config.mqttTopTopic);
-  iniWriteText(&writer, "clientId", config.mqttClientId);
-  iniWriteText(&writer, "subTopic", config.mqttSubTopic);
-  iniWriteNumber(&writer, "broadcastInterval", (unsigned long)config.mqttIntervalSeconds);
-
-  iniWriteSection(&writer, "network");
-  iniWriteText(&writer, "hostname", config.hostname);
-  iniWriteNumber(&writer, "fixedIpLastOctet", (unsigned long)config.fixedIpLastOctet);
-
-  iniWriteSection(&writer, "store");
-  iniWriteNumber(&writer, "rfsSyncIntervalMinutes", (unsigned long)config.rfsSyncIntervalMinutes);
-
-  iniWriteSection(&writer, "tariffs");
-  iniWriteText(&writer, "dynamicTariffs", config.dynamicTariffsEnabled ? "true" : "false");
-  iniWritePrice(&writer, "tariff1Delivered", (double)config.tariff1ImportPricePerKwh);
-  iniWritePrice(&writer, "tariff1DeliveredScheduled",
-                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].scheduledPrice);
-  iniWriteScheduleFrom(&writer, "tariff1DeliveredFrom",
-                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].effectiveFromUnix);
-  iniWritePrice(&writer, "tariff2Delivered", (double)config.tariff2ImportPricePerKwh);
-  iniWritePrice(&writer, "tariff2DeliveredScheduled",
-                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].scheduledPrice);
-  iniWriteScheduleFrom(&writer, "tariff2DeliveredFrom",
-                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].effectiveFromUnix);
-  iniWritePrice(&writer, "tariff1Received", (double)config.tariff1ExportPricePerKwh);
-  iniWritePrice(&writer, "tariff1ReceivedScheduled",
-                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].scheduledPrice);
-  iniWriteScheduleFrom(&writer, "tariff1ReceivedFrom",
-                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].effectiveFromUnix);
-  iniWritePrice(&writer, "tariff2Received", (double)config.tariff2ExportPricePerKwh);
-  iniWritePrice(&writer, "tariff2ReceivedScheduled",
-                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].scheduledPrice);
-  iniWriteScheduleFrom(&writer, "tariff2ReceivedFrom",
-                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].effectiveFromUnix);
-  iniWritePrice(&writer, "tariffGasDelivered", (double)config.tariffGasPricePerM3);
-  iniWritePrice(&writer, "tariffGasDeliveredScheduled",
-                (double)config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].scheduledPrice);
-  iniWriteScheduleFrom(&writer, "tariffGasDeliveredFrom",
-                       config.tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].effectiveFromUnix);
-  iniWritePrice(&writer, "networkCostsPerMonth", (double)config.networkCostsPerMonthEuro);
+  //-- The telnet file export carries the password: the console is the local
+  //-- operator's own channel and the file stays on the volume.
+  writeSettingsIni(&writer, &config, true);
 
   fclose(file);
 
@@ -1329,6 +1379,46 @@ esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFiel
 
   *outFields = writer.fields;
   LOGGER_LOGI(tag, "ini export wrote %" PRIu32 " setting(s) to %s", writer.fields, absolutePath);
+  return ESP_OK;
+}
+
+esp_err_t loggerSettingsExportToBuffer(char* buffer, size_t bufferSize, bool includePassword,
+                                       uint32_t* outFields)
+{
+  if ((buffer == NULL) || (bufferSize == 0u) || (outFields == NULL))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  *outFields = 0u;
+
+  loggerSettingsConfig config;
+  esp_err_t result = loggerSettingsLoad(&config);
+
+  if (result != ESP_OK)
+  {
+    return result;
+  }
+
+  IniWriter writer;
+  writer.file = NULL;
+  writer.buffer = buffer;
+  writer.capacity = bufferSize;
+  writer.length = 0u;
+  writer.failed = false;
+  writer.fields = 0u;
+
+  writeSettingsIni(&writer, &config, includePassword);
+
+  if (writer.failed)
+  {
+    //-- The ini does not fit the buffer: nothing was written into it.
+    return ESP_ERR_INVALID_SIZE;
+  }
+
+  buffer[writer.length] = '\0';
+  *outFields = writer.fields;
+  LOGGER_LOGI(tag, "ini export built %" PRIu32 " setting(s) in the buffer", writer.fields);
   return ESP_OK;
 }
 
@@ -1820,56 +1910,16 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
   return ESP_ERR_NOT_FOUND;
 }
 
-esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFields)
+//-- Parses ini text into a caller-seeded candidate configuration, line by
+//-- line (the text is split in place while it is parsed): a key the text
+//-- omits keeps the value the candidate was seeded with, and an unknown
+//-- section or key and a malformed value abort the parse. outFields counts
+//-- the fields applied and outLine reports the line the parse stopped at.
+static esp_err_t iniApplyLines(char* text, loggerSettingsConfig* candidate, uint32_t* outFields,
+                               uint32_t* outLine)
 {
-  if ((absolutePath == NULL) || (outFields == NULL))
-  {
-    return ESP_ERR_INVALID_ARG;
-  }
-
   *outFields = 0u;
-
-  FILE* file = fopen(absolutePath, "rb");
-
-  if (file == NULL)
-  {
-    LOGGER_LOGW(tag, "ini import could not open %s: errno %d", absolutePath, errno);
-    return ESP_FAIL;
-  }
-
-  fseek(file, 0, SEEK_END);
-  long fileSize = ftell(file);
-  rewind(file);
-
-  if ((fileSize <= 0) || ((size_t)fileSize > LOGGER_SETTINGS_INI_MAX_BYTES))
-  {
-    fclose(file);
-    LOGGER_LOGW(tag, "ini import rejects %s: size %ld bytes", absolutePath, fileSize);
-    return ESP_ERR_INVALID_SIZE;
-  }
-
-  char* text = malloc((size_t)fileSize + 1u);
-
-  if (text == NULL)
-  {
-    fclose(file);
-    return ESP_ERR_NO_MEM;
-  }
-
-  size_t readCount = fread(text, 1u, (size_t)fileSize, file);
-  fclose(file);
-  text[readCount] = '\0';
-
-  //-- The file overwrites the stored configuration field by field: a key the
-  //-- file does not carry keeps its stored value, so a hand-trimmed file
-  //-- stays loadable. Without any stored settings the candidate starts at the
-  //-- zeroed struct; a complete export carries every field anyway.
-  loggerSettingsConfig candidate;
-
-  if (loggerSettingsLoad(&candidate) != ESP_OK)
-  {
-    memset(&candidate, 0, sizeof candidate);
-  }
+  *outLine = 0u;
 
   esp_err_t result = ESP_OK;
   uint32_t applied = 0u;
@@ -1949,7 +1999,7 @@ esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFi
         value++;
       }
 
-      result = iniApplyValue(&candidate, section, key, value);
+      result = iniApplyValue(candidate, section, key, value);
 
       if (result == ESP_OK)
       {
@@ -1959,6 +2009,66 @@ esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFi
 
     line = next;
   }
+
+  *outFields = applied;
+  *outLine = lineNumber;
+  return result;
+}
+
+esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFields)
+{
+  if ((absolutePath == NULL) || (outFields == NULL))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  *outFields = 0u;
+
+  FILE* file = fopen(absolutePath, "rb");
+
+  if (file == NULL)
+  {
+    LOGGER_LOGW(tag, "ini import could not open %s: errno %d", absolutePath, errno);
+    return ESP_FAIL;
+  }
+
+  fseek(file, 0, SEEK_END);
+  long fileSize = ftell(file);
+  rewind(file);
+
+  if ((fileSize <= 0) || ((size_t)fileSize > LOGGER_SETTINGS_INI_MAX_BYTES))
+  {
+    fclose(file);
+    LOGGER_LOGW(tag, "ini import rejects %s: size %ld bytes", absolutePath, fileSize);
+    return ESP_ERR_INVALID_SIZE;
+  }
+
+  char* text = malloc((size_t)fileSize + 1u);
+
+  if (text == NULL)
+  {
+    fclose(file);
+    return ESP_ERR_NO_MEM;
+  }
+
+  size_t readCount = fread(text, 1u, (size_t)fileSize, file);
+  fclose(file);
+  text[readCount] = '\0';
+
+  //-- The file overwrites the stored configuration field by field: a key the
+  //-- file does not carry keeps its stored value, so a hand-trimmed file
+  //-- stays loadable. Without any stored settings the candidate starts at the
+  //-- zeroed struct; a complete export carries every field anyway.
+  loggerSettingsConfig candidate;
+
+  if (loggerSettingsLoad(&candidate) != ESP_OK)
+  {
+    memset(&candidate, 0, sizeof candidate);
+  }
+
+  uint32_t applied = 0u;
+  uint32_t lineNumber = 0u;
+  esp_err_t result = iniApplyLines(text, &candidate, &applied, &lineNumber);
 
   if (result == ESP_OK)
   {
@@ -1990,6 +2100,17 @@ esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFi
 
   free(text);
   return result;
+}
+
+esp_err_t loggerSettingsParseIni(char* text, loggerSettingsConfig* candidate, uint32_t* outFields,
+                                 uint32_t* outLine)
+{
+  if ((text == NULL) || (candidate == NULL) || (outFields == NULL) || (outLine == NULL))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  return iniApplyLines(text, candidate, outFields, outLine);
 }
 
 //-- --------------------------------------------------------------------------
