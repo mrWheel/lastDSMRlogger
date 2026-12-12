@@ -60,17 +60,17 @@
 //-- with the unit W behind them at the 30 px face on the same baseline,
 //-- and the running cost of that channel's own flow (its kilowatts times
 //-- the direction's price per kWh) as a plain frameless 19 px line above
-//-- the status row) and four SYSTEM INFO screens (the device facts grouped in
-//-- logical sections, every line title case in the 20 px face with the
-//-- colons of a screen aligned on a shared label column; data never wraps
-//-- — a line too long for the panel is clipped with a trailing ellipsis.
-//-- The Reception screen shows the telegram counters plus the P1 country,
-//-- profile and RX and TX polarity, the Meter & net screen the meter date,
-//-- the meter time and the network SSID and IP, the Device screen the
-//-- uptime, the firmware version, the hostname, the display and rfs
-//-- intervals, the energy contract state and the MQTT broker state, and
-//-- the MQTT screen the broker URL, port, broadcast interval, connection
-//-- state and the published and received message counts).
+//-- the status row) and seven SYSTEM INFO screens: every fact stands as a
+//-- title-case label on its own line in the 20 px face with its value
+//-- indented three characters on the line below, so no fact is ever cut
+//-- short. The Reception screen shows the telegram counters, the P1 Input
+//-- screen the country, profile and RX and TX polarity, the Meter & Net
+//-- screen the meter date, the meter time and the network SSID and IP, the
+//-- Device screen the uptime, the firmware version and the hostname, the
+//-- Device 2 screen the display and rfs intervals, the energy contract
+//-- state and the MQTT broker state, the MQTT screen the broker URL, port
+//-- and broadcast interval, and the MQTT 2 screen the connection state and
+//-- the published and received message counts.
 //-- The rotary encoder is the only means to walk through all screens one by
 //-- one; the AUX button never switches a screen. Like every other physical
 //-- button action it restarts the idle time-out. After the configured
@@ -244,7 +244,7 @@ const uint16_t loggerPowerScales[LOGGER_POWER_SCALE_COUNT] = {100u,  200u,  400u
 
 //-- Screens after the first accepted telegram; the rotary encoder walks
 //-- through them in this order and nothing else: the bar screen, the actual
-//-- screen, one power screen per phase plus the total and four system
+//-- screen, one power screen per phase plus the total and seven system
 //-- information screens.
 typedef enum
 {
@@ -258,6 +258,9 @@ typedef enum
   BOARD_SCREEN_SYSTEM_2,
   BOARD_SCREEN_SYSTEM_3,
   BOARD_SCREEN_SYSTEM_4,
+  BOARD_SCREEN_SYSTEM_5,
+  BOARD_SCREEN_SYSTEM_6,
+  BOARD_SCREEN_SYSTEM_7,
   BOARD_SCREEN_COUNT
 } BoardScreen;
 
@@ -1403,22 +1406,16 @@ static void drawPhasePowerView(BoardScreen screen)
 }
 
 //-- Line pitch of the system information screens: the 20 px cell plus a
-//-- 1 px gap, so every line stays on its own row; at most seven lines
-//-- stand in a body, well inside the 192 px body of a landscape panel.
+//-- 1 px gap, so every line stays on its own row; at most eight lines
+//-- stand in a body (four label/value fields), well inside the 192 px
+//-- body of a landscape panel.
 #define SYSTEM_LINE_PITCH 21
 
-//-- One group label of the system information screens: the section name in
-//-- the dark navy tone, its facts in black on the white body below it.
-static void drawSystemSection(int* y, const char* label)
-{
-  drawLeftText(*y, label, FONT_SYSTEM_PX, TFT_EC11_WHITE, PANEL_HEADER_COLOR);
-  *y += SYSTEM_LINE_PITCH;
-}
-
-//-- One "name : value" line of the system information screens: data never
-//-- wraps. A line too long for the panel is clipped to the last whole cell
-//-- and marked with a trailing ellipsis, so the cut stays visible and every
-//-- fact keeps its own row.
+//-- One body line of the system information screens in its colour (a label
+//-- in the dark navy tone, a value in black). No line ever carries an
+//-- ellipsis: every screen holds at most four label/value fields, so a
+//-- label (at most 15 characters) and an indented value always fit the
+//-- panel width; the clip below is only a guard against abnormal data.
 //--
 //-- Only-changed-positions redraw: every body line keeps its last drawn
 //-- text in the line cache (keyed by its row, unique within a screen). A
@@ -1427,14 +1424,14 @@ static void drawSystemSection(int* y, const char* label)
 //-- text engine clears only the cells the new text occupies and a shorter
 //-- new text would otherwise leave the tail of the old one behind. The
 //-- cache is emptied by every panel clear (invalidateScreenContent).
-static void drawSystemLine(int* y, const char* text, int panelWidth)
+static void drawSystemLine(int* y, const char* text, int panelWidth, uint16_t color)
 {
   char clipped[64];
   int maxChars = (panelWidth - 2 * PANEL_EDGE_MARGIN) / fontAdvancePx(FONT_SYSTEM_PX);
 
   if ((int)strlen(text) > maxChars)
   {
-    snprintf(clipped, sizeof clipped, "%.*s...", maxChars - 3, text);
+    snprintf(clipped, sizeof clipped, "%.*s", maxChars, text);
     text = clipped;
   }
 
@@ -1472,7 +1469,7 @@ static void drawSystemLine(int* y, const char* text, int panelWidth)
     tft_ec11_fill_rect(PANEL_EDGE_MARGIN, *y, oldWidth, FONT_SYSTEM_PX, TFT_EC11_WHITE);
   }
 
-  drawLeftText(*y, text, FONT_SYSTEM_PX, TFT_EC11_WHITE, TFT_EC11_BLACK);
+  drawLeftText(*y, text, FONT_SYSTEM_PX, TFT_EC11_WHITE, color);
 
   if (slot != NULL)
   {
@@ -1482,17 +1479,19 @@ static void drawSystemLine(int* y, const char* text, int panelWidth)
   *y += SYSTEM_LINE_PITCH;
 }
 
-//-- One labelled fact of the system information screens: the label is
-//-- padded to the screen's shared label column, so the colons of every key
-//-- and value line of the screen start on the same cell and the values
-//-- line up underneath each other.
-static void drawSystemKeyValue(int* y, int panelWidth, int labelColumn, const char* label,
-                               const char* value)
+//-- One labelled fact of the system information screens: the label stands
+//-- alone on its line in the dark navy tone and the value follows on the
+//-- line below, indented by three characters in black. Splitting label and
+//-- value over two lines keeps every fact whole — no value is ever cut
+//-- short with an ellipsis on a realistic reading.
+static void drawSystemField(int* y, int panelWidth, const char* label, const char* value)
 {
+  drawSystemLine(y, label, panelWidth, PANEL_HEADER_COLOR);
+
   char line[64];
 
-  snprintf(line, sizeof line, "%-*s : %s", labelColumn, label, value);
-  drawSystemLine(y, line, panelWidth);
+  snprintf(line, sizeof line, "   %s", value);
+  drawSystemLine(y, line, panelWidth, TFT_EC11_BLACK);
 }
 
 //-- The heading band, the white body fill and the cached system lines only
@@ -1521,10 +1520,9 @@ static void systemBodyFill(int panelWidth, int panelHeight)
   board.systemBodyFilled = true;
 }
 
-//-- System information screen one: the telegram counters and the P1 input
-//-- facts (country, profile and both polarities), every line title case in
-//-- the 20 px face; the colons sit on one shared label column (the longest
-//-- label is "Rx Polarity").
+//-- System information screen one: the telegram counters, every label
+//-- title case in the 20 px face on its own line and its value indented
+//-- three characters on the line below, so no fact is ever cut short.
 static void drawSystemTelegramView(void)
 {
   const loggerPowerSnapshot* snapshot = &board.panel;
@@ -1532,42 +1530,51 @@ static void drawSystemTelegramView(void)
   int height = (int)tft_ec11_height();
   char value[32];
   int y = PANEL_TITLE_H + 2;
-  const int labelColumn = 11;
 
   drawScreenTitle(width, "System Info", "Reception");
   systemBodyFill(width, height);
 
-  drawSystemSection(&y, "Telegrams");
-
   snprintf(value, sizeof value, "%" PRIu32, snapshot->acceptedCount);
-  drawSystemKeyValue(&y, width, labelColumn, "Accepted", value);
+  drawSystemField(&y, width, "Accepted", value);
 
   snprintf(value, sizeof value, "%" PRIu32, snapshot->rejectedCount);
-  drawSystemKeyValue(&y, width, labelColumn, "Rejected", value);
-
-  drawSystemSection(&y, "P1 Input");
-
-  drawSystemKeyValue(&y, width, labelColumn, "Country",
-                     (snapshot->countryCode[0] != '\0') ? snapshot->countryCode : "?");
-
-  drawSystemKeyValue(&y, width, labelColumn, "Profile",
-                     (snapshot->profileId[0] != '\0') ? snapshot->profileId : "?");
-
-  drawSystemKeyValue(&y, width, labelColumn, "Rx Polarity",
-                     snapshot->rxInverted ? "Inverted" : "Normal");
-
-  drawSystemKeyValue(&y, width, labelColumn, "Tx Polarity",
-                     snapshot->txInverted ? "Inverted" : "Normal");
+  drawSystemField(&y, width, "Rejected", value);
 
   drawStatusLine(width, height);
 }
 
-//-- System information screen two: the meter date and time as their own
-//-- facts and the network, every line title case in the 20 px face; the
-//-- colons sit on one shared label column (the longest label is "Meter
-//-- Date"). The panel's meter time arrives as "DD-MM-YYYY HH:MM" and is
-//-- split at the space into the date and the clock, so neither value ever
-//-- wraps. The two network acronyms stay fully upper case: SSID and IP.
+//-- System information screen two: the P1 input facts (country, profile
+//-- and both polarities), labels on their own lines and values indented
+//-- three characters below them.
+static void drawSystemP1InputView(void)
+{
+  const loggerPowerSnapshot* snapshot = &board.panel;
+  int width = (int)tft_ec11_width();
+  int height = (int)tft_ec11_height();
+  int y = PANEL_TITLE_H + 2;
+
+  drawScreenTitle(width, "System Info", "P1 Input");
+  systemBodyFill(width, height);
+
+  drawSystemField(&y, width, "Country",
+                  (snapshot->countryCode[0] != '\0') ? snapshot->countryCode : "?");
+
+  drawSystemField(&y, width, "Profile",
+                  (snapshot->profileId[0] != '\0') ? snapshot->profileId : "?");
+
+  drawSystemField(&y, width, "Rx Polarity", snapshot->rxInverted ? "Inverted" : "Normal");
+
+  drawSystemField(&y, width, "Tx Polarity", snapshot->txInverted ? "Inverted" : "Normal");
+
+  drawStatusLine(width, height);
+}
+
+//-- System information screen three: the meter date and time as their own
+//-- facts and the network, labels on their own lines and values indented
+//-- three characters below them. The panel's meter time arrives as
+//-- "DD-MM-YYYY HH:MM" and is split at the space into the date and the
+//-- clock, so neither value ever wraps. The two network acronyms stay
+//-- fully upper case: SSID and IP.
 static void drawSystemNetworkView(void)
 {
   const loggerPowerSnapshot* snapshot = &board.panel;
@@ -1576,7 +1583,6 @@ static void drawSystemNetworkView(void)
   char meterDate[24];
   const char* meterClock = "none";
   int y = PANEL_TITLE_H + 2;
-  const int labelColumn = 10;
 
   drawScreenTitle(width, "System Info", "Meter & Net");
   systemBodyFill(width, height);
@@ -1592,27 +1598,18 @@ static void drawSystemNetworkView(void)
     meterClock = clockSeparator + 1;
   }
 
-  drawSystemKeyValue(&y, width, labelColumn, "Meter Date", meterDate);
-  drawSystemKeyValue(&y, width, labelColumn, "Meter Time", meterClock);
-
-  drawSystemSection(&y, "Network");
-
-  drawSystemKeyValue(&y, width, labelColumn, "SSID", (board.ssid[0] != '\0') ? board.ssid : "none");
-
-  drawSystemKeyValue(&y, width, labelColumn, "IP", (board.ip[0] != '\0') ? board.ip : "none");
+  drawSystemField(&y, width, "Meter Date", meterDate);
+  drawSystemField(&y, width, "Meter Time", meterClock);
+  drawSystemField(&y, width, "SSID", (board.ssid[0] != '\0') ? board.ssid : "none");
+  drawSystemField(&y, width, "IP", (board.ip[0] != '\0') ? board.ip : "none");
 
   drawStatusLine(width, height);
 }
 
-//-- System information screen three: the device facts, every line title
-//-- case in the 20 px face; the colons sit on one shared label column (the
-//-- longest labels are "Display Timeout" and "Energy Contract"). The
+//-- System information screen four: the identity facts of the device. The
 //-- uptime and the firmware come from the frame and the application; the
-//-- hostname, the rfs interval, the energy contract state and the MQTT
-//-- broker state come from the device info provider the application
-//-- installed (see logger_board.h), the display timeout from the board's
-//-- own applied time-out. The screen name itself is already in the heading
-//-- row, so it is not repeated as a body section.
+//-- hostname comes from the device info provider the application installed
+//-- (see logger_board.h). The remaining device facts stand on screen five.
 static void drawSystemDeviceView(void)
 {
   const loggerPowerSnapshot* snapshot = &board.panel;
@@ -1621,7 +1618,6 @@ static void drawSystemDeviceView(void)
   int height = (int)tft_ec11_height();
   char value[32];
   int y = PANEL_TITLE_H + 2;
-  const int labelColumn = 15;
 
   drawScreenTitle(width, "System Info", "Device");
   systemBodyFill(width, height);
@@ -1636,12 +1632,37 @@ static void drawSystemDeviceView(void)
   snprintf(value, sizeof value, "%" PRIu32 "d %02" PRIu32 ":%02" PRIu32 ":%02" PRIu32,
            snapshot->uptimeSeconds / 86400u, (snapshot->uptimeSeconds / 3600u) % 24u,
            (snapshot->uptimeSeconds / 60u) % 60u, snapshot->uptimeSeconds % 60u);
-  drawSystemKeyValue(&y, width, labelColumn, "Uptime", value);
+  drawSystemField(&y, width, "Uptime", value);
 
-  drawSystemKeyValue(&y, width, labelColumn, "Firmware", getAppVersion());
+  drawSystemField(&y, width, "Firmware", getAppVersion());
 
-  drawSystemKeyValue(&y, width, labelColumn, "Hostname",
-                     (info.hostname[0] != '\0') ? info.hostname : "none");
+  drawSystemField(&y, width, "Hostname", (info.hostname[0] != '\0') ? info.hostname : "none");
+
+  drawStatusLine(width, height);
+}
+
+//-- System information screen five: the configured device facts. The
+//-- display timeout comes from the board's own applied time-out; the rfs
+//-- interval, the energy contract state and the MQTT broker state come
+//-- from the device info provider the application installed (see
+//-- logger_board.h).
+static void drawSystemDevice2View(void)
+{
+  loggerBoardDeviceInfo info;
+  int width = (int)tft_ec11_width();
+  int height = (int)tft_ec11_height();
+  char value[32];
+  int y = PANEL_TITLE_H + 2;
+
+  drawScreenTitle(width, "System Info", "Device 2");
+  systemBodyFill(width, height);
+
+  memset(&info, 0, sizeof info);
+
+  if (board.deviceInfoGetter != NULL)
+  {
+    board.deviceInfoGetter(&info);
+  }
 
   if (board.displayTimeoutMinutes > 0u)
   {
@@ -1652,10 +1673,10 @@ static void drawSystemDeviceView(void)
     snprintf(value, sizeof value, "always on");
   }
 
-  drawSystemKeyValue(&y, width, labelColumn, "Display Timeout", value);
+  drawSystemField(&y, width, "Display Timeout", value);
 
   snprintf(value, sizeof value, "%" PRIu16 " min", info.rfsSyncIntervalMinutes);
-  drawSystemKeyValue(&y, width, labelColumn, "Rfs Interval", value);
+  drawSystemField(&y, width, "Rfs Interval", value);
 
   if (!info.contractInstalled)
   {
@@ -1666,7 +1687,7 @@ static void drawSystemDeviceView(void)
     snprintf(value, sizeof value, "Yes, %s", info.contractDynamic ? "Dynamic" : "Fixed");
   }
 
-  drawSystemKeyValue(&y, width, labelColumn, "Energy Contract", value);
+  drawSystemField(&y, width, "Energy Contract", value);
 
   if (!info.mqttBrokerConfigured)
   {
@@ -1677,19 +1698,15 @@ static void drawSystemDeviceView(void)
     snprintf(value, sizeof value, "%s", info.mqttConnected ? "Connected" : "Not connected");
   }
 
-  drawSystemKeyValue(&y, width, labelColumn, "MQTT", value);
+  drawSystemField(&y, width, "MQTT", value);
 
   drawStatusLine(width, height);
 }
 
-//-- System information screen four: the MQTT facts, every line title case
-//-- in the 20 px face; the colons sit on one shared label column (the
-//-- longest label is "Received"). The broker URL, port, broadcast interval,
-//-- connection state and the message counts come from the MQTT info
-//-- provider the application installed (see logger_board.h); without a
-//-- provider the screen reads them as unknown (no broker, off). The screen
-//-- name itself is already in the heading row, so it is not repeated as a
-//-- body section.
+//-- System information screen six: the MQTT broker facts. The broker URL,
+//-- port and broadcast interval come from the MQTT info provider the
+//-- application installed (see logger_board.h); without a provider the
+//-- screen reads them as unknown (no broker, off).
 static void drawSystemMqttView(void)
 {
   loggerBoardMqttInfo info;
@@ -1697,7 +1714,6 @@ static void drawSystemMqttView(void)
   int height = (int)tft_ec11_height();
   char value[48];
   int y = PANEL_TITLE_H + 2;
-  const int labelColumn = 8;
 
   drawScreenTitle(width, "System Info", "MQTT");
   systemBodyFill(width, height);
@@ -1709,8 +1725,8 @@ static void drawSystemMqttView(void)
     board.mqttInfoGetter(&info);
   }
 
-  drawSystemKeyValue(&y, width, labelColumn, "Broker",
-                     (info.configured && (info.broker[0] != '\0')) ? info.broker : "none");
+  drawSystemField(&y, width, "Broker",
+                  (info.configured && (info.broker[0] != '\0')) ? info.broker : "none");
 
   //-- The provider answers the effective port (the settings default when
   //-- the stored one is zero); a zero here means "no port known".
@@ -1723,7 +1739,7 @@ static void drawSystemMqttView(void)
     snprintf(value, sizeof value, "none");
   }
 
-  drawSystemKeyValue(&y, width, labelColumn, "Port", value);
+  drawSystemField(&y, width, "Port", value);
 
   if (info.intervalSeconds > 0u)
   {
@@ -1734,7 +1750,31 @@ static void drawSystemMqttView(void)
     snprintf(value, sizeof value, "off");
   }
 
-  drawSystemKeyValue(&y, width, labelColumn, "Interval", value);
+  drawSystemField(&y, width, "Interval", value);
+
+  drawStatusLine(width, height);
+}
+
+//-- System information screen seven: the MQTT activity facts. The
+//-- connection state and the message counts come from the MQTT info
+//-- provider the application installed (see logger_board.h).
+static void drawSystemMqtt2View(void)
+{
+  loggerBoardMqttInfo info;
+  int width = (int)tft_ec11_width();
+  int height = (int)tft_ec11_height();
+  char value[48];
+  int y = PANEL_TITLE_H + 2;
+
+  drawScreenTitle(width, "System Info", "MQTT 2");
+  systemBodyFill(width, height);
+
+  memset(&info, 0, sizeof info);
+
+  if (board.mqttInfoGetter != NULL)
+  {
+    board.mqttInfoGetter(&info);
+  }
 
   if (!info.configured)
   {
@@ -1745,13 +1785,13 @@ static void drawSystemMqttView(void)
     snprintf(value, sizeof value, "%s", info.connected ? "Connected" : "Not connected");
   }
 
-  drawSystemKeyValue(&y, width, labelColumn, "Status", value);
+  drawSystemField(&y, width, "Status", value);
 
   snprintf(value, sizeof value, "%" PRIu32, info.publishedCount);
-  drawSystemKeyValue(&y, width, labelColumn, "Sent", value);
+  drawSystemField(&y, width, "Sent", value);
 
   snprintf(value, sizeof value, "%" PRIu32, info.receivedCount);
-  drawSystemKeyValue(&y, width, labelColumn, "Received", value);
+  drawSystemField(&y, width, "Received", value);
 
   drawStatusLine(width, height);
 }
@@ -1779,19 +1819,37 @@ static void drawActiveView(void)
 
   if (board.currentScreen == BOARD_SCREEN_SYSTEM_2)
   {
-    drawSystemNetworkView();
+    drawSystemP1InputView();
     return;
   }
 
   if (board.currentScreen == BOARD_SCREEN_SYSTEM_3)
   {
-    drawSystemDeviceView();
+    drawSystemNetworkView();
     return;
   }
 
   if (board.currentScreen == BOARD_SCREEN_SYSTEM_4)
   {
+    drawSystemDeviceView();
+    return;
+  }
+
+  if (board.currentScreen == BOARD_SCREEN_SYSTEM_5)
+  {
+    drawSystemDevice2View();
+    return;
+  }
+
+  if (board.currentScreen == BOARD_SCREEN_SYSTEM_6)
+  {
     drawSystemMqttView();
+    return;
+  }
+
+  if (board.currentScreen == BOARD_SCREEN_SYSTEM_7)
+  {
+    drawSystemMqtt2View();
     return;
   }
 

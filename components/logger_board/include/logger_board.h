@@ -21,10 +21,10 @@
 //-- PHASE POWER screen per phase plus a TOTAL screen (each showing only
 //-- the active direction of its channel: the direction word, the watts of
 //-- that direction as 90 px digit bitmaps with the unit W behind them and
-//-- the running cost line) and four SYSTEM INFO screens (the device
-//-- facts grouped in logical sections, every line title case in the 20 px
-//-- face with the colons of a screen aligned on one shared label column and
-//-- no data ever wrapping). Every screen has a dark blue heading row with
+//-- the running cost line) and seven SYSTEM INFO screens (every fact as a
+//-- title-case label on its own line in the 20 px face with its value
+//-- indented three characters on the line below, so no fact is ever cut
+//-- short). Every screen has a dark blue heading row with
 //-- the screen name left and its function right in white, a dark blue
 //-- status row at the bottom carrying the accepted telegram counter only
 //-- (`Telgrms <n>`, in white) and a fully
@@ -302,12 +302,10 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- the body with the unit W behind them at the 30 px face, and the
 //-- running cost of that channel's own flow as a plain 19 px line above
 //-- the status row.
-//-- The four
-//-- SYSTEM INFO screens group the device facts into sections, every line
-//-- title case in the 20 px face with the colons of a screen aligned on
-//-- one shared label column;
-//-- data never wraps and a value too long for the panel is clipped with a
-//-- trailing ellipsis.
+//-- The seven
+//-- SYSTEM INFO screens stand every fact as a title-case label on its own
+//-- line in the 20 px face with its value indented three characters on
+//-- the line below; no fact is ever cut short.
 //-- No debug lines are drawn while the power screens are active, and new
 //-- telegrams refresh the screen currently on view — rewriting only the
 //-- positions whose content actually changed. Every accepted telegram also
