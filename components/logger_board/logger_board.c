@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_board.c - on-device TFT debug lines and user screens
-//-- Date: 2026-12-11 · Build: 39
+//-- Date: 2026-12-11 · Build: 42
 //--
 //-- Everything is drawn through the documented API of the esp32_s3_piggyback
 //-- component: tft_ec11_init once, then filled rectangles and fixed-width
@@ -22,10 +22,10 @@
 //-- scrolling off the top. When the power screens become active the screen
 //-- is fully cleared first.
 //-- Every screen starts with one dark blue heading row carrying the screen
-//-- name left aligned and the screen function right aligned in the 17 px
-//-- face (the four power screens read IMPORT/EXPORT on the left and PHASE
-//-- 1..3 or TOTAL on the right), and ends with a dark blue status row in
-//-- the 17 px face carrying the accepted telegram counter only (`Telgrms
+//-- name left aligned and the screen function right aligned in the 18 px
+//-- face (the four power screens read Import/Export on the left and Phase
+//-- 1..3 or Total on the right), and ends with a dark blue status row in
+//-- the 18 px face carrying the accepted telegram counter only (`Telgrms
 //-- <n>`); the heading and status texts are white and the body of every
 //-- screen stays fully white with dark text. A redraw rewrites only the
 //-- positions whose content actually changed: the heading band and the
@@ -42,9 +42,15 @@
 //-- 100..18000 W), ACTUAL (the last 60 minutes as one bar column per minute:
 //-- the average delivered watts of a minute as a red bar above the zero line
 //-- and its average returned watts as a green bar below it — the total
-//-- channel without phase distinction, like the SPA Actual Graph — the
-//-- minute in progress growing in the right-most column while the closed
-//-- minutes scroll one column to the left and the oldest leaves the screen),
+//-- channel without phase distinction, like the SPA Actual Graph, on the
+//-- same proportional scale: the 50..50000 W ladder with the fifth-grid-line
+//-- rule and both directions rounded to whole steps, so the zero line sits
+//-- where the data needs its space, each direction carrying an edge line at
+//-- its largest average watt plus up to two roughly equally spaced division
+//-- lines on rounded values; the minute in progress grows in the right-most
+//-- column while the
+//-- closed minutes scroll one column to the left and the oldest leaves the
+//-- screen),
 //-- one PHASE POWER screen per phase plus a TOTAL screen
 //-- (each showing only the active direction of its channel: the word
 //-- Import or Export — Total in black on the total screen — in the 20 px
@@ -176,8 +182,9 @@ static const char* tag = "loggerBoard";
 //-- (including the spacing columns) comes from
 //-- tft_ec11_get_font_metrics_px(). No face below 16 px exists any more,
 //-- so every role sits on an exposed size: the heading row (screen name
-//-- and function), the status row and the body texts (bar row headers,
-//-- bar zero label, scale labels, watt figures) use the 17 px face, the
+//-- and function) and the status row use the 18 px face, the body texts
+//-- (bar row headers, bar zero label, scale labels, watt figures) the
+//-- 17 px face, the
 //-- system information lines the 18 px face, the phase power direction
 //-- word the 20 px face and the phase power unit W the 30 px face — the
 //-- largest exposed size. The watt digits of the phase power value are
@@ -185,8 +192,8 @@ static const char* tag = "loggerBoard";
 //-- bitmaps of board_big_digits instead, because the text engine stops
 //-- at 30 px. The component's single face is DejaVu Sans Mono Bold
 //-- (since v1.7.4); every text draws in it.
-#define FONT_TITLE_PX 17
-#define FONT_STAMP_PX 17
+#define FONT_TITLE_PX 18
+#define FONT_STAMP_PX 18
 #define FONT_VALUE_PX 17
 #define FONT_HEADER_ROW_PX 17
 #define FONT_DIRECTION_PX 20
@@ -200,13 +207,13 @@ static const char* tag = "loggerBoard";
 
 //-- The body lines of the system information screens use the 18 px face,
 //-- so the title-case texts read as written; the heading and status rows
-//-- stay the shared 17 px faces used on every screen.
+//-- share the same 18 px face on every screen.
 #define FONT_SYSTEM_PX 18
 #define FONT_WATT_PX 17
 
 //-- The scale labels of the [Actual] minute bars use the 16 px face, the
-//-- smallest exposed size, so the five-digit top step (18000) still fits
-//-- the narrow label column beside the plot.
+//-- smallest exposed size, so the five-digit grid line label (50000) still
+//-- fits the narrow label column beside the plot.
 #define FONT_ACTUAL_LABEL_PX 16
 
 //-- Bar scale ladder: the smallest step that fits the largest absolute
@@ -226,6 +233,9 @@ const uint16_t loggerPowerScales[LOGGER_POWER_SCALE_COUNT] = {100u,  200u,  400u
 #define PANEL_HEADING_COLOR TFT_EC11_RGB565(24, 80, 160)
 #define PANEL_BAR_BG TFT_EC11_RGB565(232, 232, 236)
 #define PANEL_TICK_COLOR TFT_EC11_RGB565(90, 90, 98)
+//-- The scale division lines of the [Actual] plot stay lighter than the
+//-- zero line, like the hairline grid of the SPA graphs.
+#define PANEL_GRID_COLOR TFT_EC11_RGB565(190, 190, 196)
 #define PANEL_CONSUME_COLOR TFT_EC11_RGB565(255, 59, 48)
 #define PANEL_PRODUCE_COLOR TFT_EC11_RGB565(34, 160, 60)
 
@@ -376,7 +386,7 @@ static LoggerBoard board;
 static const char* const phaseLabels[PANEL_ROWS] = {"L1", "L2", "L3", "Total"};
 
 //-- Heading names of the four power screens (one per phase plus the total).
-static const char* const powerScreenNames[PANEL_ROWS] = {"PHASE 1", "PHASE 2", "PHASE 3", "TOTAL"};
+static const char* const powerScreenNames[PANEL_ROWS] = {"Phase 1", "Phase 2", "Phase 3", "Total"};
 
 static int fontAdvancePx(int height_px);
 
@@ -756,7 +766,7 @@ static void drawStatusLine(int panelWidth, int panelHeight)
   int textY = y + (PANEL_STATUS_H - FONT_STAMP_PX) / 2;
   char status[BOARD_TEXT_MAX + 24];
 
-  //-- The accepted-telegram label reads `Telgrms`; the 17 px face keeps the
+  //-- The accepted-telegram label reads `Telgrms`; the 18 px face keeps the
   //-- whole count at realistic digit counts.
   snprintf(status, sizeof status, "Telgrms %" PRIu32, board.panel.acceptedCount);
 
@@ -783,7 +793,7 @@ static void drawPanel(void)
 
   //-- The heading row prints the screen name left and the screen function
   //-- right; the meter date/time travels on the status row instead.
-  drawScreenTitle(width, "PHASE LOAD", "Watt bars");
+  drawScreenTitle(width, "Phase Load", "Watt bars");
 
   for (int row = 0; row < PANEL_ROWS; row++)
   {
@@ -803,20 +813,43 @@ static void drawPanel(void)
 //-- [Actual] screen: the last 60 minutes as one bar column per minute
 //-- --------------------------------------------------------------------------
 
-//-- Scale of the [Actual] bars: the smallest ladder step that fits the
-//-- largest average watt of the window — the shared power ladder, so the
-//-- screen scales like PHASE LOAD and the SPA realtime view.
+//-- Scale ladder of the [Actual] bars: the same ladder and rule as the SPA
+//-- Actual Graph (WATT_STEPS in app.js) — the smallest step whose fifth grid
+//-- line still reaches the largest average watt of the window — so the panel
+//-- scales identically to the web view. The steps stay on round numbers from
+//-- 50 W up to 50000 W; a window above that stays on the top step.
+static const uint16_t minuteScaleLadder[] = {50u,   100u,  200u,   500u,   1000u,
+                                             2000u, 5000u, 10000u, 20000u, 50000u};
+
+#define MINUTE_SCALE_LADDER_COUNT (sizeof(minuteScaleLadder) / sizeof(minuteScaleLadder[0]))
+
 static uint16_t minuteScaleFor(float maxWatts)
 {
-  for (size_t step = 0u; step < LOGGER_POWER_SCALE_COUNT; step++)
+  for (size_t index = 0u; index < MINUTE_SCALE_LADDER_COUNT; index++)
   {
-    if (maxWatts <= (float)loggerPowerScales[step])
+    if (maxWatts <= 5.0f * (float)minuteScaleLadder[index])
     {
-      return loggerPowerScales[step];
+      return minuteScaleLadder[index];
     }
   }
 
-  return loggerPowerScales[LOGGER_POWER_SCALE_COUNT - 1u];
+  return minuteScaleLadder[MINUTE_SCALE_LADDER_COUNT - 1u];
+}
+
+//-- One scale edge of the [Actual] plot: the smallest whole number of steps
+//-- that fits the watt value, at least one step — the rounding of the SPA
+//-- graphScale, so each direction that carries data spans whole steps of
+//-- the shared ladder.
+static float minuteScaleEdge(float watts, uint16_t step)
+{
+  float steps = ceilf(watts / (float)step);
+
+  if (steps < 1.0f)
+  {
+    steps = 1.0f;
+  }
+
+  return steps * (float)step;
 }
 
 //-- Closes the minute in progress into the ring (called under the drawing
@@ -883,13 +916,117 @@ static void minuteTickAdvance(void)
   }
 }
 
-//-- One scale label of the [Actual] plot, right-aligned in the narrow left
-//-- column beside the plot, in the 16 px face.
-static void drawMinuteLabel(int plotLeft, int y, const char* text)
+//-- One scale label of the [Actual] plot: right-aligned in the narrow left
+//-- column beside the plot, vertically centred on the given plot row and
+//-- clamped into the plot body so a label at an edge stays on the glass.
+static void drawMinuteLabel(int plotLeft, int lineY, const char* text, int plotTop, int plotBottom)
 {
   int x = plotLeft - 4 - (int)strlen(text) * fontAdvancePx(FONT_ACTUAL_LABEL_PX);
+  int y = lineY - FONT_ACTUAL_LABEL_PX / 2;
+
+  if (y < plotTop)
+  {
+    y = plotTop;
+  }
+
+  if (y > plotBottom - FONT_ACTUAL_LABEL_PX)
+  {
+    y = plotBottom - FONT_ACTUAL_LABEL_PX;
+  }
 
   tft_ec11_draw_text_px(x, y, text, FONT_ACTUAL_LABEL_PX, TFT_EC11_WHITE, PANEL_TICK_COLOR);
+}
+
+//-- Draws the division lines of one direction of the [Actual] plot: the
+//-- largest average watt of the direction becomes the edge line right at
+//-- the plot edge, and the side between the zero line and that edge is
+//-- split into roughly equal parts whose boundaries are rounded to a nice
+//-- multiple — half a decade of the boundary's own magnitude — so the
+//-- lines stay on round values and keep about the same distance. Tall
+//-- sides carry two division lines besides the edge (three lines plus the
+//-- zero line), mid-sized sides one, short sides keep the edge line only
+//-- so their labels stay readable. The lines grow upwards for import and
+//-- downwards for export.
+static void drawMinuteScaleSide(int plotLeft, int plotWidth, int plotTop, int plotBottom, int zeroY,
+                                float scaleSpan, float edge, int upward)
+{
+  char text[16];
+  int plotHeight = plotBottom - plotTop;
+  int sideHeight;
+  int count;
+  float previous = 0.0f;
+  int edgeY;
+  int lineY;
+
+  if (edge <= 0.0f)
+  {
+    return;
+  }
+
+  //-- How many division lines fit between the zero line and the edge with
+  //-- readable labels: about 24 px per line at the very least.
+  sideHeight = (int)((float)plotHeight * edge / scaleSpan);
+
+  if (sideHeight >= 72)
+  {
+    count = 2;
+  }
+  else if (sideHeight >= 48)
+  {
+    count = 1;
+  }
+  else
+  {
+    count = 0;
+  }
+
+  //-- The edge line carries the largest average watt of the direction.
+  edgeY = upward ? plotTop : plotBottom - 1;
+
+  tft_ec11_fill_rect(plotLeft, edgeY, plotWidth, 1, PANEL_GRID_COLOR);
+
+  snprintf(text, sizeof text, "%u", (unsigned)edge);
+  drawMinuteLabel(plotLeft, edgeY, text, plotTop, plotBottom);
+
+  //-- The division lines at the rounded part boundaries below the edge.
+  for (int index = 1; index <= count; index++)
+  {
+    float value = edge * (float)index / (float)(count + 1);
+    float decade = powf(10.0f, floorf(log10f(value)));
+    float unit = decade / 2.0f;
+    float nice = roundf(value / unit) * unit;
+
+    //-- Keep the boundaries rising towards the edge and clear of it.
+    if (nice <= previous)
+    {
+      nice = previous + unit;
+    }
+
+    if (nice >= edge)
+    {
+      break;
+    }
+
+    previous = nice;
+
+    lineY = upward ? (zeroY - (int)(nice * (float)plotHeight / scaleSpan))
+                   : (zeroY + (int)(nice * (float)plotHeight / scaleSpan));
+
+    if (lineY < plotTop)
+    {
+      lineY = plotTop;
+    }
+
+    if (lineY > plotBottom - 1)
+    {
+      lineY = plotBottom - 1;
+    }
+
+    tft_ec11_fill_rect(plotLeft, lineY, plotWidth, 1, PANEL_GRID_COLOR);
+
+    snprintf(text, sizeof text, "%u", (unsigned)nice);
+    drawMinuteLabel(plotLeft, lineY, text, plotTop, plotBottom);
+  }
 }
 
 //-- The [Actual] screen: the last 60 minutes as one bar column per minute,
@@ -901,9 +1038,14 @@ static void drawMinuteLabel(int plotLeft, int y, const char* text)
 //-- arrived within the minute and grows with every accepted telegram; when
 //-- the minute closes its bar joins the ring and the whole window scrolls
 //-- one column to the left, the oldest column leaving the screen. The scale
-//-- follows the shared power ladder on the largest average watt of the
-//-- window; the step labels sit in a narrow left column beside the plot and
-//-- the zero line carries its 0 label.
+//-- follows the SPA Actual Graph: the smallest ladder step (50..50000 W)
+//-- whose fifth grid line reaches the largest average watt of the window,
+//-- each direction rounded up to whole steps (at least one), so the zero
+//-- line sits proportionally where the two directions need their space.
+//-- Each direction carries its edge line at the plot edge — the largest
+//-- average watt of that direction — plus up to two further division lines
+//-- at roughly equal distance, all on rounded values and labelled in a
+//-- narrow left column beside the plot; the zero line carries its 0 label.
 static void drawActualView(void)
 {
   int width = (int)tft_ec11_width();
@@ -920,9 +1062,8 @@ static void drawActualView(void)
   float maxExport = 0.0f;
   float currentImport = 0.0f;
   float currentExport = 0.0f;
-  char text[16];
 
-  drawScreenTitle(width, "ACTUAL", "W per minute");
+  drawScreenTitle(width, "ACTUAL", "Watt");
 
   //-- The plot body stays white.
   tft_ec11_fill_rect(0, PANEL_TITLE_H, width, plotBottom - PANEL_TITLE_H, TFT_EC11_WHITE);
@@ -959,16 +1100,18 @@ static void drawActualView(void)
   }
 
   uint16_t step = minuteScaleFor((maxImport > maxExport) ? maxImport : maxExport);
-  float scaleTop = (maxImport > 0.0f) ? (float)step : 0.0f;
-  float scaleBottom = (maxExport > 0.0f) ? (float)step : 0.0f;
-  float scaleSpan = scaleTop + scaleBottom;
 
-  //-- The zero line sits where the two directions need their space, like the
-  //-- SPA Actual Graph: a window without export data puts it on the bottom
-  //-- edge, a window without import data on the top edge — the import scale
-  //-- is the share of the span above the line, so the line follows scaleTop.
-  //-- It stays one row clear of the status band so the status fill cannot
-  //-- cover it.
+  //-- The two scale edges follow the SPA Actual Graph rounding: each side
+  //-- that carries data spans the smallest whole number of steps that fits
+  //-- its largest average watt (at least one step), so the zero line sits
+  //-- proportionally where the two directions really need their space —
+  //-- the import share of the span above the line, like the web view.
+  float scaleTop = (maxImport > 0.0f) ? minuteScaleEdge(maxImport, step) : 0.0f;
+  float scaleBottom = (maxExport > 0.0f) ? -minuteScaleEdge(maxExport, step) : 0.0f;
+  float scaleSpan = scaleTop - scaleBottom;
+
+  //-- The zero line stays one row clear of the status band so the status
+  //-- fill cannot cover it.
   int zeroY = plotBottom;
 
   if (scaleSpan > 0.0f)
@@ -981,35 +1124,16 @@ static void drawActualView(void)
     zeroY = plotBottom - 1;
   }
 
+  //-- The division lines of both directions: the import side grows upwards
+  //-- from the zero line to the import edge, the export side downwards to
+  //-- the export edge. Each side carries its edge line — the largest
+  //-- average watt of the direction — plus as many roughly equally spaced
+  //-- division lines as its height allows, all on rounded values.
+  drawMinuteScaleSide(plotLeft, plotWidth, plotTop, plotBottom, zeroY, scaleSpan, scaleTop, 1);
+  drawMinuteScaleSide(plotLeft, plotWidth, plotTop, plotBottom, zeroY, scaleSpan, -scaleBottom, 0);
+
   tft_ec11_fill_rect(plotLeft, zeroY, plotWidth, 1, PANEL_TICK_COLOR);
-
-  //-- The scale labels: the step at the top and the bottom edge of the
-  //-- directions that carry data, and the zero at the line itself.
-  if (scaleTop > 0.0f)
-  {
-    snprintf(text, sizeof text, "%u", (unsigned)step);
-    drawMinuteLabel(plotLeft, plotTop, text);
-  }
-
-  if (scaleBottom > 0.0f)
-  {
-    snprintf(text, sizeof text, "%u", (unsigned)step);
-    drawMinuteLabel(plotLeft, plotBottom - FONT_ACTUAL_LABEL_PX, text);
-  }
-
-  int zeroLabelY = zeroY - FONT_ACTUAL_LABEL_PX / 2;
-
-  if (zeroLabelY < plotTop)
-  {
-    zeroLabelY = plotTop;
-  }
-
-  if (zeroLabelY > plotBottom - FONT_ACTUAL_LABEL_PX)
-  {
-    zeroLabelY = plotBottom - FONT_ACTUAL_LABEL_PX;
-  }
-
-  drawMinuteLabel(plotLeft, zeroLabelY, "0");
+  drawMinuteLabel(plotLeft, zeroY, "0", plotTop, plotBottom);
 
   //-- The columns: the minute in progress in the right-most column, the
   //-- closed minutes of the ring left of it, the newest closed minute
@@ -1206,8 +1330,8 @@ static void drawPhasePowerView(BoardScreen screen)
   }
 
   //-- The heading names the screen kind left aligned and the channel right
-  //-- aligned: IMPORT/EXPORT on the left, PHASE 1..3 or TOTAL on the right.
-  drawScreenTitle(width, "IMPORT/EXPORT", powerScreenNames[powerIndex]);
+  //-- aligned: Import/Export on the left, Phase 1..3 or Total on the right.
+  drawScreenTitle(width, "Import/Export", powerScreenNames[powerIndex]);
   tft_ec11_fill_rect(0, PANEL_TITLE_H, width, height - PANEL_TITLE_H - PANEL_STATUS_H,
                      TFT_EC11_WHITE);
 
