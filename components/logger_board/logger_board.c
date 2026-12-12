@@ -22,10 +22,10 @@
 //-- scrolling off the top. When the power screens become active the screen
 //-- is fully cleared first.
 //-- Every screen starts with one dark blue heading row carrying the screen
-//-- name left aligned and the screen function right aligned in the 18 px
+//-- name left aligned and the screen function right aligned in the 19 px
 //-- face (the four power screens read Import/Export on the left and Phase
 //-- 1..3 or Total on the right), and ends with a dark blue status row in
-//-- the 18 px face carrying the accepted telegram counter only (`Telgrms
+//-- the 19 px face carrying the accepted telegram counter only (`Telgrms
 //-- <n>`); the heading and status texts are white and the body of every
 //-- screen stays fully white with dark text. A redraw rewrites only the
 //-- positions whose content actually changed: the heading band and the
@@ -182,7 +182,7 @@ static const char* tag = "loggerBoard";
 //-- (including the spacing columns) comes from
 //-- tft_ec11_get_font_metrics_px(). No face below 16 px exists any more,
 //-- so every role sits on an exposed size: the heading row (screen name
-//-- and function) and the status row use the 18 px face, the body texts
+//-- and function) and the status row use the 19 px face, the body texts
 //-- (bar row headers, bar zero label, scale labels, watt figures) the
 //-- 17 px face, the
 //-- system information lines the 18 px face, the phase power direction
@@ -192,8 +192,8 @@ static const char* tag = "loggerBoard";
 //-- bitmaps of board_big_digits instead, because the text engine stops
 //-- at 30 px. The component's single face is DejaVu Sans Mono Bold
 //-- (since v1.7.4); every text draws in it.
-#define FONT_TITLE_PX 18
-#define FONT_STAMP_PX 18
+#define FONT_TITLE_PX 19
+#define FONT_STAMP_PX 19
 #define FONT_VALUE_PX 17
 #define FONT_HEADER_ROW_PX 17
 #define FONT_DIRECTION_PX 20
@@ -207,7 +207,8 @@ static const char* tag = "loggerBoard";
 
 //-- The body lines of the system information screens use the 18 px face,
 //-- so the title-case texts read as written; the heading and status rows
-//-- share the same 18 px face on every screen.
+//-- use the 19 px face on every screen while their bands keep their
+//-- 24 px height.
 #define FONT_SYSTEM_PX 18
 #define FONT_WATT_PX 17
 
@@ -604,9 +605,8 @@ static void drawRightAlignedText(int y, int panelWidth, const char* text, int ri
 
 //-- Every screen starts with one dark blue heading row: the screen name
 //-- left aligned and the screen function right aligned, both in white on
-//-- the dark blue bar. The heading row uses the same 17 px face for the
-//-- name and the function on the power screens and on the system
-//-- information screens alike. The heading never changes within a screen:
+//-- the dark blue bar. The heading row uses the 19 px face for the
+//-- name and the function on every screen alike. The heading never changes within a screen:
 //-- while the band already carries it, a data redraw leaves it untouched
 //-- (the only-changed-positions agreement); a screen change or a panel
 //-- clear invalidates it first (invalidateScreenContent).
@@ -766,7 +766,7 @@ static void drawStatusLine(int panelWidth, int panelHeight)
   int textY = y + (PANEL_STATUS_H - FONT_STAMP_PX) / 2;
   char status[BOARD_TEXT_MAX + 24];
 
-  //-- The accepted-telegram label reads `Telgrms`; the 18 px face keeps the
+  //-- The accepted-telegram label reads `Telgrms`; the 19 px face keeps the
   //-- whole count at realistic digit counts.
   snprintf(status, sizeof status, "Telgrms %" PRIu32, board.panel.acceptedCount);
 

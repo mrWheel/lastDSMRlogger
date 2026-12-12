@@ -270,8 +270,8 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 
 //-- Clears the screen and takes it over completely with the power screens:
 //-- every screen starts with one dark blue heading row (white screen name
-//-- left aligned, screen function right aligned, both in the 17 px face)
-//-- and ends with a dark blue status row in the 17 px face carrying the
+//-- left aligned, screen function right aligned, both in the 19 px face)
+//-- and ends with a dark blue status row in the 19 px face carrying the
 //-- accepted telegram counter only (`Telgrms <n>`, in white); the body
 //-- stays fully white. Every text on every screen is drawn through the
 //-- component's FreeType pixel-height API (tft_ec11_draw_text_px, Bold
