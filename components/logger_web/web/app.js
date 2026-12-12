@@ -3037,11 +3037,13 @@ function renderRingFileList(message)
 // applies, so the result never depends on typing order. The newest (open
 // period) record is locked: the logger rewrites it every minute and the
 // store refuses its edit; the oldest row has no older baseline, so its use
-// cells stay unavailable. Cumulative readings must be strictly descending
-// per recorded channel: equal readings (zero-use periods included) and
-// reversed readings are invalid, shown red with a tooltip. A channel that
-// never advances (every period holds the same reading) records no use at
-// all and reads as unavailable.
+// cells stay unavailable. Cumulative readings must not rise going back in
+// time per recorded channel: equal readings (genuine zero use — a register
+// that did not advance, say Tariff 1 flat while Tariff 2 moves) are valid
+// and never red; only reversed readings (the older row above the newer
+// row) are invalid, shown red with a tooltip. A channel that never advances
+// (every period holds the same reading) records no use at all and reads as
+// unavailable.
 //
 // Descent issues do not refuse a Save outright: the first [Save] press
 // turns the button into [Are you sure?] and the second posts the ring
@@ -3070,12 +3072,11 @@ function renderRingFileList(message)
 //
 // At [Load] every row that an [Fill gaps] pass would move (its readings do
 // not advance on from the row below) gets a checked box in front of its
-// period key, and the row carrying the correct high reading above such a
-// run is badged "High". The operator can turn boxes off to keep single
-// empty periods empty: turning one off also turns off the older empty
-// periods below it (the spread simply stops there). [Fill gaps] then
-// spreads over the checked rows only, the high reading above them staying
-// the anchor as always.
+// period key. The operator can turn boxes off to keep single empty periods
+// empty: turning one off also turns off the older empty periods below it
+// (the spread simply stops there). [Fill gaps] then spreads over the
+// checked rows only, the correct reading above them staying the anchor as
+// always.
 //
 // A missed period — a record that carries neither Tariff 1 nor Tariff 2
 // for Import nor Export (all four electricity registers zero: no telegram
@@ -3121,8 +3122,7 @@ const ringEditor =
   drafts: {hours: null, days: null, months: null},
   // Per-ring gap selection built at [Load] (null until then): checked[row]
   // is true while the row's gap box is on, false once the operator turned
-  // it off, and undefined on rows without a box; high[row] marks the row
-  // carrying the correct (high) reading above a run of empty periods.
+  // it off, and undefined on rows without a box.
   gapSelection: {hours: null, days: null, months: null},
   // True while a Save is in flight (buttons and inputs are frozen).
   saving: false,
@@ -3864,15 +3864,12 @@ function ringEditPlanTariffFills(snapshot, draft, rebuilt, settings)
 // Reads the gap selection of a fresh snapshot (built at [Load], the moment
 // the empty periods are constated): every row an [Fill gaps] pass would
 // move — a run's rows between two correct readings, on any channel that
-// advances — gets its box, initially on, and the row carrying the correct
-// (high) reading just above such a run is marked for the "High" badge.
-// The stored readings classify the rows, so the boxes stay put while the
-// operator types.
+// advances — gets its box, initially on. The stored readings classify the
+// rows, so the boxes stay put while the operator types.
 function ringEditDetectGaps(snapshot)
 {
   const count = snapshot.records.length;
   const checked = new Array(count).fill(undefined);
-  const high = new Array(count).fill(false);
   const stored = {readings: snapshot.records.map((record) => record.readings.slice())};
 
   for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
@@ -3904,32 +3901,21 @@ function ringEditDetectGaps(snapshot)
         {
           checked[row] = true;
         }
-
-        if (run.start > 0)
-        {
-          high[run.start - 1] = true;
-        }
       }
     });
   }
 
   // Missed records get a box of their own: [Fill gaps] spreads them between
-  // the correct readings above and below (the row above a run carries the
-  // high anchor badge).
+  // the correct readings above and below.
   for (let index = 0; index < count; index++)
   {
     if (ringEditIsMissedRecord(snapshot.records[index]))
     {
       checked[index] = true;
-
-      if ((index > 0) && !ringEditIsMissedRecord(snapshot.records[index - 1]))
-      {
-        high[index - 1] = true;
-      }
     }
   }
 
-  return {checked: checked, high: high};
+  return {checked: checked};
 }
 
 // One gap checkbox changed. Turning a box off also turns off every older
@@ -3998,7 +3984,7 @@ function ringEditGapToggled(index, checked)
 }
 
 // Field-level validity of the whole candidate: entered values plus the
-// strictly descending rule over the rebuilt draft readings of every
+// reversal rule over the rebuilt draft readings of every
 // recorded channel. Returns per-row maps of invalid explanations for the
 // consumption inputs, the amount inputs, the reading cells and the key.
 function ringEditValidate(snapshot, draft, rebuilt)
@@ -4078,13 +4064,6 @@ function ringEditValidate(snapshot, draft, rebuilt)
       continue;
     }
 
-    // Runs whose two correct readings sit closer than one stored step per
-    // gap cannot be spread at three decimals: their equal readings are the
-    // meter not measurably advancing and stay valid (the same run
-    // classification [Fill gaps] works from).
-    const thinZones = ringEditAnalyzeRuns(snapshot, rebuilt, channel).filter((run) =>
-                                                                      run.status === "thin");
-
     for (let index = 0; index + 1 < count; index++)
     {
       // The pair under the locked newest row cannot be repaired while the
@@ -4096,15 +4075,14 @@ function ringEditValidate(snapshot, draft, rebuilt)
         continue;
       }
 
-      if (thinZones.some((run) => (index >= run.first - 1) && (index <= run.end)))
-      {
-        continue;
-      }
-
       const newer = rebuilt.readings[index][channel];
       const older = rebuilt.readings[index + 1][channel];
 
-      if (!(older < newer))
+      // Equal readings are valid zero use: a register that did not advance
+      // (the meter's Tariff 1 flat while Tariff 2 moves, say) is real
+      // history and never red. Only a reversed pair (the older row above
+      // the newer row) is a descent issue.
+      if (older > newer)
       {
         // A missed record (no telegram arrived: the record carries neither
         // Tariff 1 nor Tariff 2 for Import nor Export) explains its own
@@ -4115,14 +4093,9 @@ function ringEditValidate(snapshot, draft, rebuilt)
             ": no telegram arrived — the record carries neither Tariff 1 nor Tariff 2 for " +
             "Import nor Export; the repair proposal enters on the use field of the row above " +
             "(or run [Fill gaps])"
-          : ((older === newer)
-              ? "the " + RING_EDIT_CHANNEL_NAMES[channel] + " reading of " +
-                formatRingKey(snapshot.records[index + 1].key, RINGS[snapshot.ring].digits) +
-                " equals the newer reading — cumulative readings must be strictly descending" +
-                " (zero-use periods are invalid here)"
-              : "the " + RING_EDIT_CHANNEL_NAMES[channel] + " reading of " +
-                formatRingKey(snapshot.records[index + 1].key, RINGS[snapshot.ring].digits) +
-                " is not lower than the newer reading (a meter reset or discontinuity)");
+          : "the " + RING_EDIT_CHANNEL_NAMES[channel] + " reading of " +
+            formatRingKey(snapshot.records[index + 1].key, RINGS[snapshot.ring].digits) +
+            " is not lower than the newer reading (a meter reset or discontinuity)";
 
         invalidReading[index][channel] = reason;
         invalidReading[index + 1][channel] = reason;
@@ -4743,7 +4716,7 @@ function renderRingEditorTable()
   const digits = RINGS[ring].digits;
   const count = snapshot.records.length;
   const selection = (ringEditor.gapSelection[ring] !== null) ? ringEditor.gapSelection[ring]
-                                                             : {checked: [], high: []};
+                                                             : {checked: []};
 
   if (count === 0)
   {
@@ -4843,18 +4816,6 @@ function renderRingEditorTable()
     tr.appendChild(gapCell);
 
     const keyCell = ringEditCell(keyText, keyClass, keyTooltip);
-
-    // The row carrying the correct high reading above a run of empty
-    // periods: its use (the outage spike) is what [Fill gaps] spreads.
-    if (selection.high[index] === true)
-    {
-      const badge = document.createElement("span");
-      badge.className = "ringEditHighBadge";
-      badge.textContent = "High";
-      badge.title = "the correct reading above the empty periods below: [Fill gaps] spreads " +
-                    "this row's use over the checked ones";
-      keyCell.appendChild(badge);
-    }
 
     if (missedRow)
     {
