@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: app_main.c - application entry
-//-- Date: 2026-12-10 · Build: 30
+//-- Date: 2026-12-12 · Build: 31
 //--
 //-- Boot order: NVS comes up first and the stored settings are read, because
 //-- the stored display mode decides whether the board stays up ("No Display"
@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.0.6";
+static const char* PROG_VERSION = "v1.1.0";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1496,7 +1496,7 @@ void app_main(void)
   loggerWebSetSettingsSavedCallback(onSettingsSaved);
 
   //-- The meter store runs on its own task: it mounts the LittleFS storage
-  //-- partition and keeps the last 49 hour, 32 day and 24 month records in
+  //-- partition and keeps the last 73 hour, 47 day and 25 month records in
   //-- three buffered ring files, synchronized together at every hour change.
   loggerBoardBootLog("store task starting");
 

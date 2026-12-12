@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_store.c - hour, day and month smart meter ring file store
-//-- Date: 2026-11-25 · Build: 23
+//-- Date: 2026-12-12 · Build: 24
 //--
 //-- The store task owns all ring_file_store work: it mounts the LittleFS
 //-- storage partition, removes the ring file of the retired minute store,
@@ -230,9 +230,14 @@ typedef struct
   ringFileHandle_t* handle; //-- NULL while the ring is not open
 } MeterRing;
 
+//-- The hours and days capacities carry one slot beyond the displayed
+//-- window: the newest record is the open period (72 closed hours plus the
+//-- running hour, 46 closed days plus the running day), and the graphs drop
+//-- the oldest record (it has no predecessor to difference against), so the
+//-- windows plot exactly 72 hours and 46 days.
 static MeterRing rings[LOGGER_RING_COUNT] = {
-    {"hours", STORE_MOUNT_POINT "/hours.rfs", RING_FILE_SCHEMA_YYMMDDHH, 49u, 100000000ULL, NULL},
-    {"days", STORE_MOUNT_POINT "/days.rfs", RING_FILE_SCHEMA_YYMMDD, 32u, 1000000ULL, NULL},
+    {"hours", STORE_MOUNT_POINT "/hours.rfs", RING_FILE_SCHEMA_YYMMDDHH, 73u, 100000000ULL, NULL},
+    {"days", STORE_MOUNT_POINT "/days.rfs", RING_FILE_SCHEMA_YYMMDD, 47u, 1000000ULL, NULL},
     //-- Twenty-five months: the Months Graph shows the newest twelve, each
     //-- paired with the same month of the year before, and the oldest of
     //-- those year-ago months still needs its own predecessor in the ring
@@ -1131,7 +1136,7 @@ static const char* importErrName(esp_err_t err);
 
 //-- Bounds of the typed SPA API: at most this many records per ring (the
 //-- largest ring capacity with headroom for the staged record).
-#define EDITOR_MAX_ENTRIES 52u
+#define EDITOR_MAX_ENTRIES 80u
 #define EDITOR_MAX_CONSUMPTION 99999.999f
 #define EDITOR_MAX_AMOUNT 99999.99f
 
@@ -3634,13 +3639,14 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
 //-- --------------------------------------------------------------------------
 
 //-- The export walks and writes through ring_file_store and LittleFS just
-//-- like the import, so it runs on a one-shot task with the same stack.
-#define STORE_EXPORT_TASK_STACK_BYTES 10240
+//-- like the import, so it runs on a one-shot task; its stack is wider than
+//-- the import's because the entry array below rides on it.
+#define STORE_EXPORT_TASK_STACK_BYTES 12288
 #define STORE_EXPORT_TASK_PRIORITY 4
 
 //-- The retained window is bounded by the largest ring capacity (hours);
 //-- the walk can never commit more records than that.
-#define STORE_EXPORT_MAX_RECORDS 64u
+#define STORE_EXPORT_MAX_RECORDS 80u
 
 //-- Header of an exported file: the period key column, the five counter
 //-- columns in the spelling the populate import maps back (the 0-1:24.1.0

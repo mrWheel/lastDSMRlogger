@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_store.h - hour, day and month smart meter ring file store
-//-- Date: 2026-11-25 · Build: 17
+//-- Date: 2026-12-12 · Build: 18
 //--
 //-- Three fixed-capacity ring files land on the LittleFS storage partition,
 //-- written through mrwheel's ring_file_store component: the hours ring
@@ -304,9 +304,9 @@ typedef struct
   float amount[LOGGER_STORE_EDITOR_AMOUNTS];
 } loggerStoreRowEdit;
 
-//-- Upper bound of one Save request (rows per ring plus headroom); a larger
-//-- request is refused as oversized.
-#define LOGGER_STORE_EDITOR_MAX_EDITS 64u
+//-- Upper bound of one Save request (rows per ring plus headroom; the
+//-- largest ring holds 73 rows); a larger request is refused as oversized.
+#define LOGGER_STORE_EDITOR_MAX_EDITS 80u
 
 //-- Builds the editor snapshot of one ring on the calling task: the meta
 //-- facts plus up to maxRecords rows in logical order, newest first

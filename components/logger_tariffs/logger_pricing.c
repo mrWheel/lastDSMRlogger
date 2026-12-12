@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_pricing.c - single energy pricing path for the meter rings
-//-- Date: 2026-12-07 · Build: 2
+//-- Date: 2026-12-12 · Build: 3
 //--
 //-- One collector and pricing path for the meter rings (see logger_pricing.h
 //-- for the design): every accepted telegram feeds the baselines through
@@ -111,10 +111,12 @@ static SemaphoreHandle_t pricingMutex;
 //-- The auxiliary billing layer (pricing.aux): a bounded linear array of
 //-- period records, oldest first, mirrored to the meter store volume so
 //-- the coverage, watermarks, accruals and currency survive a reboot. The
-//-- array lives in PSRAM-preferred memory (6 KiB of internal RAM is too
-//-- scarce for it next to the radio stacks); every access runs under the
-//-- pricing mutex (the pricing task writes, the store and web tasks read).
-#define PRICING_AUX_MAX_RECORDS 128u
+//-- horizon covers every row of the three rings (73 hours + 47 days + 25
+//-- months = 145) with headroom, so an aux record outlives its ring row.
+//-- The array lives in PSRAM-preferred memory (7.5 KiB of internal RAM is
+//-- too scarce for it next to the radio stacks); every access runs under
+//-- the pricing mutex (the pricing task writes, the store and web tasks read).
+#define PRICING_AUX_MAX_RECORDS 160u
 #define PRICING_AUX_FILE_NAME "pricing.aux"
 #define PRICING_AUX_FILE_TMP_NAME "pricing.aux.tmp"
 #define PRICING_AUX_MAGIC "PAUX"
@@ -1790,9 +1792,10 @@ esp_err_t loggerTariffsPricingInit(void)
     }
   }
 
-  //-- The auxiliary layer's record array (PSRAM-preferred: 6 KiB of internal
-  //-- RAM is too scarce for it next to the radio stacks). Without it the
-  //-- layer stays off and the coverage metadata simply does not appear.
+  //-- The auxiliary layer's record array (PSRAM-preferred: 7.5 KiB of
+  //-- internal RAM is too scarce for it next to the radio stacks). Without
+  //-- it the layer stays off and the coverage metadata simply does not
+  //-- appear.
   if (auxRecords == NULL)
   {
     auxRecords = (loggerPricingAuxRecord*)heap_caps_malloc(

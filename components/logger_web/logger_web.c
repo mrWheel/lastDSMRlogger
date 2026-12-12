@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_web.c - SPA, WebSocket transport and JSON API over esp_http_server
-//-- Date: 2026-12-09 · Build: 38
+//-- Date: 2026-12-12 · Build: 39
 //--
 //-- The SPA transfers all dynamic data over one WebSocket at /ws: the device
 //-- pushes status, telegram-list and realtime-power JSON and answers
@@ -121,29 +121,30 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 #define WEB_POWER_JSON_BYTES 6144
 #define WEB_DETAIL_JSON_BYTES (24u * 1024u)
 //-- The ring file JSON lists every retained record of one ring (the hours
-//-- ring is the largest at forty-nine: key, five counters and three tariff
-//-- amounts each), so it is sized with headroom above the fullest table.
-#define WEB_RINGFILE_JSON_BYTES 8192
-//-- The editor snapshot lists at most the largest ring capacity (forty-
-//-- nine rows: key, five readings, three amounts, the row pin and the key
+//-- ring is the largest at seventy-three: key, five counters and three
+//-- tariff amounts each), so it is sized with headroom above the fullest
+//-- table.
+#define WEB_RINGFILE_JSON_BYTES (16u * 1024u)
+//-- The editor snapshot lists at most the largest ring capacity (seventy-
+//-- three rows: key, five readings, three amounts, the row pin and the key
 //-- repair preview each), and the Save request is bounded by the store's
 //-- edit bound. Both travel as heap buffers of their own.
-#define WEB_RINGEDIT_JSON_BYTES (20u * 1024u)
-#define WEB_RINGEDIT_BODY_MAX (16u * 1024u)
+#define WEB_RINGEDIT_JSON_BYTES (40u * 1024u)
+#define WEB_RINGEDIT_BODY_MAX (20u * 1024u)
 
 //-- Result codes from the ring library up from this value (its documented
 //-- error base) are storage trouble: the editor answers those as 500.
 #define WEB_RINGEDIT_IO_BASE 0x5600
-//-- The period graph JSON lists one line per retained period (forty-nine
-//-- hours, thirty-two days, twenty-five months at most): the key, the three
+//-- The period graph JSON lists one line per retained period (seventy-three
+//-- hours, forty-seven days, twenty-five months at most): the key, the three
 //-- deltas, the money totals and — since the auxiliary billing layer — the
 //-- all-in total, the effective and all-in rates, the coverage and the
 //-- currency metadata each. One record costs up to about 220 bytes, so the
-//-- widest frame (the hours ring at forty-nine rows) needs past the
-//-- original 8 kB: a truncated frame reaches the SPA as malformed JSON and
-//-- leaves the graph blank (the same trap the Actual Graph frame documents
-//-- below). The buffer lives in PSRAM whenever it can carry it.
-#define WEB_HOURSGRAPH_JSON_BYTES 12288
+//-- widest frame (the hours ring at seventy-two plotted rows) needs past
+//-- the original 8 kB: a truncated frame reaches the SPA as malformed JSON
+//-- and leaves the graph blank (the same trap the Actual Graph frame
+//-- documents below). The buffer lives in PSRAM whenever it can carry it.
+#define WEB_HOURSGRAPH_JSON_BYTES (24u * 1024u)
 
 //-- The Actual Graph frame carries up to the full receiver power history
 //-- (a hundred samples, twice that when the heap carried the wider table at
@@ -1984,15 +1985,16 @@ static void appendRingFileJson(stringBuilder* sb, loggerMeterRing_t ring)
 //-- stores the cumulative counters of every retained period, so the amount
 //-- of one period is the difference between two consecutive retained
 //-- records. The ring walk hands its records newest first; they are
-//-- collected into this small array (the full capacity of the largest ring)
-//-- and rendered oldest first so the graph reads left to right. The oldest
+//-- collected into this small array (the full capacity of the largest ring
+//-- plus headroom) and rendered oldest first so the graph reads left to
+//-- right. The oldest
 //-- record has no predecessor and is left out. A difference below zero (a
 //-- replaced meter resets its counters) is clamped to zero. A record that
 //-- does not name the period directly after its retained predecessor
 //-- (imported history that ends in the past, periods the ring no longer
 //-- holds) would credit that whole gap to one bar, so such records are left
 //-- out and the graph shows a hole.
-#define WEB_HOURSGRAPH_MAX_RECORDS 49u
+#define WEB_HOURSGRAPH_MAX_RECORDS 80u
 
 typedef struct
 {

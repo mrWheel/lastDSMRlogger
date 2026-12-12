@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [94] - 11-12-2026 - 08:04
+fileVersion: [95] - 12-12-2026 - 09:07
 
-Buildnumber: 65
-Last update-date: 2026-12-11
+Buildnumber: 66
+Last update-date: 2026-12-12
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -1236,7 +1236,7 @@ already holds:
 
 |Mode (default)            |Effect                                                          |
 |--------------------------|----------------------------------------------------------------|
-|`merge`                   |keeps stored records and backfills every free slot of the retained window; periods older than the ring capacity (49 hours, 32 days, 25 months) are refused and reported |
+|`merge`                   |keeps stored records and backfills every free slot of the retained window; periods older than the ring capacity (73 hours, 47 days, 25 months) are refused and reported |
 |`overwrite`               |clears the ring just before the first valid data line, so the file alone names the stored periods and the whole file lands without window refusals |
 |`update`                  |only revises periods the ring already stores; every key it does not hold is refused as not stored, nothing is ever added |
 
@@ -1274,12 +1274,12 @@ from every line, so the row order is free), and the read-only
 logger> ring2csv hours
 exporting the hours ring.
 new csv file name (empty = YYMMDDhhmm-hours.csv):
-wrote 49 record(s) to 2611240735-hours.csv on the volume (newest first)
+wrote 73 record(s) to 2611240735-hours.csv on the volume (newest first)
 logger> populate hours overwrite
 importing into the hours ring (overwrite).
 input file on LittleFS (e.g. RINGmonths.csv, empty line cancels): 2611240735-hours.csv
 
-49 line(s) read, 49 edit(s) written, 0 line(s) rejected, 0 refused
+73 line(s) read, 73 edit(s) written, 0 line(s) rejected, 0 refused
 ```
 
 Input files land on the device through the storage partition image: drop
@@ -1299,7 +1299,7 @@ python $IDF_PATH/components/partition_table/parttool.py \
 Note: listing a nearly full ring — `showring` or the web pages — makes the
 `ring_file_store` iterator inspect every slot on every step, which costs a
 very large number of flash reads once a ring is full; a listing of the
-49-hour ring can then run for minutes and the task watchdog will report the
+73-hour ring can then run for minutes and the task watchdog will report the
 busy task while it walks. The minute store keeps running: its upsert simply
 waits for the listing to release the ring. The cost sits in the component's
 iterator (no slot cache: `rfsRankGreater` re-reads every slot per candidate);
