@@ -22,10 +22,10 @@
 //-- scrolling off the top. When the power screens become active the screen
 //-- is fully cleared first.
 //-- Every screen starts with one dark blue heading row carrying the screen
-//-- name left aligned and the screen function right aligned in the 19 px
+//-- name left aligned and the screen function right aligned in the 21 px
 //-- face (the four power screens read Import/Export on the left and Phase
 //-- 1..3 or Total on the right), and ends with a dark blue status row in
-//-- the 19 px face carrying the accepted telegram counter only (`Telgrms
+//-- the 21 px face carrying the accepted telegram counter only (`Telgrms
 //-- <n>`); the heading and status texts are white and the body of every
 //-- screen stays fully white with dark text. A redraw rewrites only the
 //-- positions whose content actually changed: the heading band and the
@@ -61,7 +61,7 @@
 //-- and the running cost of that channel's own flow (its kilowatts times
 //-- the direction's price per kWh) as a plain frameless 19 px line above
 //-- the status row) and four SYSTEM INFO screens (the device facts grouped in
-//-- logical sections, every line title case in the 18 px face with the
+//-- logical sections, every line title case in the 20 px face with the
 //-- colons of a screen aligned on a shared label column; data never wraps
 //-- — a line too long for the panel is clipped with a trailing ellipsis.
 //-- The Reception screen shows the telegram counters plus the P1 country,
@@ -182,34 +182,36 @@ static const char* tag = "loggerBoard";
 //-- (including the spacing columns) comes from
 //-- tft_ec11_get_font_metrics_px(). No face below 16 px exists any more,
 //-- so every role sits on an exposed size: the heading row (screen name
-//-- and function) and the status row use the 19 px face, the body texts
+//-- and function) and the status row request 21 px (snapping up to the
+//-- exposed 22 px, which still fits the 24 px bands), the body texts
 //-- (bar row headers, bar zero label, scale labels, watt figures) the
 //-- 17 px face, the
-//-- system information lines the 18 px face, the phase power direction
+//-- system information lines the 20 px face, the phase power direction
 //-- word the 20 px face and the phase power unit W the 30 px face — the
 //-- largest exposed size. The watt digits of the phase power value are
 //-- three times that size (90 px) and draw from the embedded digit
 //-- bitmaps of board_big_digits instead, because the text engine stops
 //-- at 30 px. The component's single face is DejaVu Sans Mono Bold
 //-- (since v1.7.4); every text draws in it.
-#define FONT_TITLE_PX 19
-#define FONT_STAMP_PX 19
+#define FONT_TITLE_PX 21
+#define FONT_STAMP_PX 21
 #define FONT_VALUE_PX 17
 #define FONT_HEADER_ROW_PX 17
 #define FONT_DIRECTION_PX 20
 #define FONT_UNIT_PX 30
 
 //-- The cost line of the phase power screens uses the 19 px face; the
-//-- system information screens keep the 18 px face. The FreeType Bold
+//-- system information screens use the 20 px face. The FreeType Bold
 //-- face spells true lowercase at every exposed height, so "Cost kWh.
 //-- EUR ..." reads exactly as written.
 #define FONT_COST_PX 19
 
-//-- The body lines of the system information screens use the 18 px face,
+//-- The body lines of the system information screens use the 20 px face,
 //-- so the title-case texts read as written; the heading and status rows
-//-- use the 19 px face on every screen while their bands keep their
-//-- 24 px height.
-#define FONT_SYSTEM_PX 18
+//-- request the 21 px face on every screen while their bands keep their
+//-- 24 px height. At most seven lines stand in a body, so the 20 px cells
+//-- with the 21 px line pitch stay inside the body of every screen.
+#define FONT_SYSTEM_PX 20
 #define FONT_WATT_PX 17
 
 //-- The scale labels of the [Actual] minute bars use the 16 px face, the
@@ -605,7 +607,7 @@ static void drawRightAlignedText(int y, int panelWidth, const char* text, int ri
 
 //-- Every screen starts with one dark blue heading row: the screen name
 //-- left aligned and the screen function right aligned, both in white on
-//-- the dark blue bar. The heading row uses the 19 px face for the
+//-- the dark blue bar. The heading row uses the 21 px face for the
 //-- name and the function on every screen alike. The heading never changes within a screen:
 //-- while the band already carries it, a data redraw leaves it untouched
 //-- (the only-changed-positions agreement); a screen change or a panel
@@ -766,7 +768,7 @@ static void drawStatusLine(int panelWidth, int panelHeight)
   int textY = y + (PANEL_STATUS_H - FONT_STAMP_PX) / 2;
   char status[BOARD_TEXT_MAX + 24];
 
-  //-- The accepted-telegram label reads `Telgrms`; the 19 px face keeps the
+  //-- The accepted-telegram label reads `Telgrms`; the 21 px face keeps the
   //-- whole count at realistic digit counts.
   snprintf(status, sizeof status, "Telgrms %" PRIu32, board.panel.acceptedCount);
 
@@ -1400,8 +1402,9 @@ static void drawPhasePowerView(BoardScreen screen)
   drawStatusLine(width, height);
 }
 
-//-- Line pitch of the system information screens: the 18 px cell plus a
-//-- small gap, so every line stays on its own row.
+//-- Line pitch of the system information screens: the 20 px cell plus a
+//-- 1 px gap, so every line stays on its own row; at most seven lines
+//-- stand in a body, well inside the 192 px body of a landscape panel.
 #define SYSTEM_LINE_PITCH 21
 
 //-- One group label of the system information screens: the section name in
@@ -1520,7 +1523,7 @@ static void systemBodyFill(int panelWidth, int panelHeight)
 
 //-- System information screen one: the telegram counters and the P1 input
 //-- facts (country, profile and both polarities), every line title case in
-//-- the 18 px face; the colons sit on one shared label column (the longest
+//-- the 20 px face; the colons sit on one shared label column (the longest
 //-- label is "Rx Polarity").
 static void drawSystemTelegramView(void)
 {
@@ -1560,7 +1563,7 @@ static void drawSystemTelegramView(void)
 }
 
 //-- System information screen two: the meter date and time as their own
-//-- facts and the network, every line title case in the 18 px face; the
+//-- facts and the network, every line title case in the 20 px face; the
 //-- colons sit on one shared label column (the longest label is "Meter
 //-- Date"). The panel's meter time arrives as "DD-MM-YYYY HH:MM" and is
 //-- split at the space into the date and the clock, so neither value ever
@@ -1602,7 +1605,7 @@ static void drawSystemNetworkView(void)
 }
 
 //-- System information screen three: the device facts, every line title
-//-- case in the 18 px face; the colons sit on one shared label column (the
+//-- case in the 20 px face; the colons sit on one shared label column (the
 //-- longest labels are "Display Timeout" and "Energy Contract"). The
 //-- uptime and the firmware come from the frame and the application; the
 //-- hostname, the rfs interval, the energy contract state and the MQTT
@@ -1680,7 +1683,7 @@ static void drawSystemDeviceView(void)
 }
 
 //-- System information screen four: the MQTT facts, every line title case
-//-- in the 18 px face; the colons sit on one shared label column (the
+//-- in the 20 px face; the colons sit on one shared label column (the
 //-- longest label is "Received"). The broker URL, port, broadcast interval,
 //-- connection state and the message counts come from the MQTT info
 //-- provider the application installed (see logger_board.h); without a

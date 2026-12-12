@@ -22,7 +22,7 @@
 //-- the active direction of its channel: the direction word, the watts of
 //-- that direction as 90 px digit bitmaps with the unit W behind them and
 //-- the running cost line) and four SYSTEM INFO screens (the device
-//-- facts grouped in logical sections, every line title case in the 18 px
+//-- facts grouped in logical sections, every line title case in the 20 px
 //-- face with the colons of a screen aligned on one shared label column and
 //-- no data ever wrapping). Every screen has a dark blue heading row with
 //-- the screen name left and its function right in white, a dark blue
@@ -270,8 +270,8 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 
 //-- Clears the screen and takes it over completely with the power screens:
 //-- every screen starts with one dark blue heading row (white screen name
-//-- left aligned, screen function right aligned, both in the 19 px face)
-//-- and ends with a dark blue status row in the 19 px face carrying the
+//-- left aligned, screen function right aligned, both in the 21 px face)
+//-- and ends with a dark blue status row in the 21 px face carrying the
 //-- accepted telegram counter only (`Telgrms <n>`, in white); the body
 //-- stays fully white. Every text on every screen is drawn through the
 //-- component's FreeType pixel-height API (tft_ec11_draw_text_px, Bold
@@ -304,7 +304,7 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- the status row.
 //-- The four
 //-- SYSTEM INFO screens group the device facts into sections, every line
-//-- title case in the 18 px face with the colons of a screen aligned on
+//-- title case in the 20 px face with the colons of a screen aligned on
 //-- one shared label column;
 //-- data never wraps and a value too long for the panel is clipped with a
 //-- trailing ellipsis.
