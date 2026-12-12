@@ -1965,8 +1965,9 @@ static void runEditorJob(EditorJob* job)
     }
   }
 
-  //-- Value bounds of the entered numbers (finite, positive consumption,
-  //-- bounded amounts, the decimal precision the ring stores).
+  //-- Value bounds of the entered numbers (finite, non-negative consumption
+  //-- — a zero use carries the older reading forward through a missed
+  //-- period — bounded amounts, the decimal precision the ring stores).
   for (uint32_t index = 0u; index < count; index++)
   {
     if (!rowEdits[index].used)
@@ -1983,11 +1984,12 @@ static void runEditorJob(EditorJob* job)
 
       const float value = rowEdits[index].consumption[channel];
 
-      if (!isfinite(value) || (value <= 0.0f) || (value > EDITOR_MAX_CONSUMPTION) ||
+      if (!isfinite(value) || (value < 0.0f) || (value > EDITOR_MAX_CONSUMPTION) ||
           (fabsf(value - editorRound3(value)) > 0.0002f))
       {
         editorFail(job, ESP_ERR_INVALID_ARG,
-                   "row %lu %s: the entered use must be a positive number with at most three "
+                   "row %lu %s: the entered use must not be negative (a zero use carries the "
+                   "older reading forward through a missed period), with at most three "
                    "decimals, up to %u",
                    (unsigned long)index, editorChannelName(channel),
                    (unsigned)EDITOR_MAX_CONSUMPTION);

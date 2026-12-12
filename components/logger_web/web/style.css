@@ -1999,14 +1999,14 @@ footer
   padding-right: 0;
 }
 
-/* Small numeric entry fields sized for a kWh/m³ use or a EUR amount. */
+/* Numeric entry fields sized for a kWh/m³ use or a EUR amount. */
 .ringEditInput
 {
   appearance: none;
   font-family: inherit;
   font-size: 0.78rem;
   color: var(--fg);
-  width: 6.5ch;
+  width: 8ch;
   padding: 3px 6px;
   text-align: right;
   border: 1px solid var(--separator);

@@ -3077,6 +3077,17 @@ function renderRingFileList(message)
 // spreads over the checked rows only, the high reading above them staying
 // the anchor as always.
 //
+// A missed period — a record that carries neither Tariff 1 nor Tariff 2
+// for Import nor Export (all four electricity registers zero: no telegram
+// arrived during its period) — is badged "Missed", and [Load] enters its
+// repair proposal right away: a pending use edit on the row above spreads
+// the difference between the correct readings above and below (the same
+// millivalue spread as above), or, when no three-decimal spread fits,
+// carries the older reading forward with a zero use (the meter did not
+// measurably advance through the missed periods; a zero use is valid and
+// the never-advancing rule keeps such a channel unavailable). [Save] stays
+// disabled until the draft holds edits; the status line names that state.
+//
 // [Add Tariffs] answers the records the store never priced: when a record
 // holds no tariff amounts at all (all three EUR amounts zero), the button
 // fills its three amounts heuristically for whichever ring is loaded
@@ -3199,10 +3210,10 @@ function ringEditParse(text, isConsumption)
 
   if (isConsumption)
   {
-    if (value <= 0.0)
+    if (value < 0.0)
     {
-      return {value: null, invalid: "use must be greater than zero (the readings must stay " +
-                                    "strictly descending, so a zero-use period is invalid here)"};
+      return {value: null, invalid: "use must not be negative (a zero use carries the older " +
+                                    "reading forward through a missed period)"};
     }
 
     if (value > 99999.999)
@@ -3504,6 +3515,184 @@ function ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection)
   return runs;
 }
 
+// A record of a missed period: no telegram arrived during its period, so
+// the record carries neither Tariff 1 nor Tariff 2 for Import nor Export —
+// all four electricity registers are zero. Gas is irrelevant to the rule.
+function ringEditIsMissedRecord(record)
+{
+  return (record.readings[0] === 0) && (record.readings[1] === 0) &&
+         (record.readings[2] === 0) && (record.readings[3] === 0);
+}
+
+// Plans the repair of every run of consecutive missed records, per channel
+// (the user rule: a period counts as missed only when the record holds no
+// Tariff 1 and no Tariff 2 reading for Import nor Export). The run's rows
+// are spread between the newer correct reading above it and the older
+// correct reading below it — the same millivalue spread [Fill gaps] uses
+// for equal runs. When the two anchors sit closer than one stored 0.001
+// step per missed row no spread exists: every missed row then carries the
+// older reading forward (zero use — the meter did not measurably advance
+// through the missed periods), which the thin rule tolerates on both the
+// browser and the store side. Returns the fills in the shape
+// ringEditPlanGapFills consumes, plus the reasons of the runs the editor
+// cannot anchor on both sides. Pure — it reads and writes nothing.
+function ringEditPlanMissedFills(snapshot, rebuilt, selection)
+{
+  const count = snapshot.records.length;
+  const fills = [];
+  const skipped = [];
+
+  let start = -1;
+
+  for (let index = 0; index <= count; index++)
+  {
+    const missed = (index < count) && ringEditIsMissedRecord(snapshot.records[index]);
+
+    if (missed && (start < 0))
+    {
+      start = index;
+      continue;
+    }
+
+    if (!missed || (start < 0))
+    {
+      continue;
+    }
+
+    const end = index - 1;
+    const top = start - 1;
+    const bottom = end + 1;
+    const digits = RINGS[snapshot.ring].digits;
+    const label = "missed period(s) " + formatRingKey(snapshot.records[start].key, digits) +
+                  ((end > start) ? (".." + formatRingKey(snapshot.records[end].key, digits)) : "");
+
+    //-- Turning a gap box off takes the whole run out of the spread.
+    let boxOff = false;
+
+    if (selection !== undefined)
+    {
+      for (let row = start; row <= end; row++)
+      {
+        boxOff = boxOff || (selection[row] === false);
+      }
+    }
+
+    if (boxOff)
+    {
+      skipped.push(label + ": gap box off");
+      start = -1;
+      continue;
+    }
+
+    if ((top < 1) || (top > count - 2) || ringEditIsLockedRow(snapshot, top))
+    {
+      skipped.push(label + ": no editable correct reading above to spread from");
+      start = -1;
+      continue;
+    }
+
+    if (bottom > count - 1)
+    {
+      skipped.push(label + ": reaches the oldest row, no older correct reading below");
+      start = -1;
+      continue;
+    }
+
+    for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+    {
+      const topM = Math.round(rebuilt.readings[top][channel] * 1000);
+      const bottomM = Math.round(rebuilt.readings[bottom][channel] * 1000);
+      const steps = end - start + 1;
+
+      if (topM < bottomM)
+      {
+        skipped.push(label + " " + RING_EDIT_CHANNEL_NAMES[channel] +
+                     ": the reading above does not exceed the one below");
+        continue;
+      }
+
+      const cells = [];
+      let current = topM;
+
+      if ((topM - bottomM) < (steps + 1))
+      {
+        //-- Thin (including a register that never moved at all, diff zero):
+        //-- no three-decimal spread exists; carry the older reading forward
+        //-- over every missed row — the first step moves, the rest stand
+        //-- still at use zero.
+        cells.push({row: top, use: (topM - bottomM) / 1000});
+
+        for (let row = start; row < end; row++)
+        {
+          cells.push({row: row + 1, use: 0});
+        }
+      }
+      else
+      {
+        for (let step = 1; step <= steps; step++)
+        {
+          const target = topM - Math.round((topM - bottomM) * step / (steps + 1));
+          const useM = current - target;
+
+          if ((useM <= 0) || (useM > 99999999))
+          {
+            cells.length = 0;
+            break;
+          }
+
+          cells.push({row: top + (step - 1), use: useM / 1000});
+          current = target;
+        }
+      }
+
+      if (cells.length > 0)
+      {
+        fills.push({channel: channel, first: start, start: start, end: end,
+                    status: "filled", reason: "", cells: cells});
+      }
+      else
+      {
+        skipped.push(label + " " + RING_EDIT_CHANNEL_NAMES[channel] +
+                     ": the spread could not be expressed as use on the stored scale");
+      }
+    }
+
+    start = -1;
+  }
+
+  return {fills: fills, skipped: skipped};
+}
+
+// Enters the repair proposal of every missed period as a pending (auto
+// tagged) use edit on the newer row, at [Load] time: the operator sees a
+// calculated value in the field and [Save] is enabled right away. A
+// channel that already carries an edit keeps it; [Cancel] discards the
+// proposals like any other pending edit.
+function ringEditApplyMissedRepairs(snapshot)
+{
+  const draft = ringEditDraft(snapshot.ring);
+  const rebuilt = ringEditRebuild(snapshot, draft);
+  const plan = ringEditPlanMissedFills(snapshot, rebuilt, undefined);
+  let cells = 0;
+
+  plan.fills.forEach((fill) =>
+  {
+    fill.cells.forEach((cell) =>
+    {
+      const rowDraft = ringEditDraftRow(draft, String(snapshot.records[cell.row].key));
+
+      if (rowDraft.consumption[fill.channel] === undefined)
+      {
+        rowDraft.consumption[fill.channel] = {text: cell.use.toFixed(3), value: cell.use,
+                                              invalid: null, auto: true};
+        cells++;
+      }
+    });
+  });
+
+  return {cells: cells, skipped: plan.skipped};
+}
+
 // Plans the [Fill gaps] pass over the current draft readings: every run of
 // equal readings ringEditAnalyzeRuns classifies as spreadable is entered
 // as use edits; thin, blocked and unanchored runs are reported with their
@@ -3554,6 +3743,14 @@ function ringEditPlanGapFills(snapshot, rebuilt, selection)
       }
     });
   }
+
+  //-- The runs of missed records (no telegram arrived: the record carries
+  //-- neither Tariff 1 nor Tariff 2 for Import nor Export) join the plan
+  //-- with their own spread or carry-forward cells.
+  const missed = ringEditPlanMissedFills(snapshot, rebuilt, selection);
+
+  missed.fills.forEach((fill) => fills.push(fill));
+  missed.skipped.forEach((reason) => skipped.push(reason));
 
   return {fills: fills, skipped: skipped};
 }
@@ -3714,6 +3911,22 @@ function ringEditDetectGaps(snapshot)
         }
       }
     });
+  }
+
+  // Missed records get a box of their own: [Fill gaps] spreads them between
+  // the correct readings above and below (the row above a run carries the
+  // high anchor badge).
+  for (let index = 0; index < count; index++)
+  {
+    if (ringEditIsMissedRecord(snapshot.records[index]))
+    {
+      checked[index] = true;
+
+      if ((index > 0) && !ringEditIsMissedRecord(snapshot.records[index - 1]))
+      {
+        high[index - 1] = true;
+      }
+    }
   }
 
   return {checked: checked, high: high};
@@ -3893,14 +4106,23 @@ function ringEditValidate(snapshot, draft, rebuilt)
 
       if (!(older < newer))
       {
-        const reason = (older === newer)
-          ? "the " + RING_EDIT_CHANNEL_NAMES[channel] + " reading of " +
-            formatRingKey(snapshot.records[index + 1].key, RINGS[snapshot.ring].digits) +
-            " equals the newer reading — cumulative readings must be strictly descending" +
-            " (zero-use periods are invalid here)"
-          : "the " + RING_EDIT_CHANNEL_NAMES[channel] + " reading of " +
-            formatRingKey(snapshot.records[index + 1].key, RINGS[snapshot.ring].digits) +
-            " is not lower than the newer reading (a meter reset or discontinuity)";
+        // A missed record (no telegram arrived: the record carries neither
+        // Tariff 1 nor Tariff 2 for Import nor Export) explains its own
+        // zero readings: the repair proposal enters on the row above it.
+        const reason = ringEditIsMissedRecord(snapshot.records[index])
+          ? "missed period " +
+            formatRingKey(snapshot.records[index].key, RINGS[snapshot.ring].digits) +
+            ": no telegram arrived — the record carries neither Tariff 1 nor Tariff 2 for " +
+            "Import nor Export; the repair proposal enters on the use field of the row above " +
+            "(or run [Fill gaps])"
+          : ((older === newer)
+              ? "the " + RING_EDIT_CHANNEL_NAMES[channel] + " reading of " +
+                formatRingKey(snapshot.records[index + 1].key, RINGS[snapshot.ring].digits) +
+                " equals the newer reading — cumulative readings must be strictly descending" +
+                " (zero-use periods are invalid here)"
+              : "the " + RING_EDIT_CHANNEL_NAMES[channel] + " reading of " +
+                formatRingKey(snapshot.records[index + 1].key, RINGS[snapshot.ring].digits) +
+                " is not lower than the newer reading (a meter reset or discontinuity)");
 
         invalidReading[index][channel] = reason;
         invalidReading[index + 1][channel] = reason;
@@ -3989,7 +4211,30 @@ function ringEditLoad()
       // snapshot: [Load] is the moment the empty periods are constated.
       ringEditor.gapSelection[data.ring] = ringEditDetectGaps(data);
 
+      // Every missed period gets its repair proposal entered right away
+      // (a pending use edit on the newer row), so the operator sees a
+      // calculated value in the field and [Save] is enabled at once.
+      const repairs = ringEditApplyMissedRepairs(data);
+
       renderRingEditorTable();
+
+      if ((repairs.cells > 0) || (repairs.skipped.length > 0))
+      {
+        const hints = [];
+
+        if (repairs.cells > 0)
+        {
+          hints.push("Missed period(s): repair proposed on the use field of the newer " +
+                     "row(s) — review and [Save].");
+        }
+
+        if (repairs.skipped.length > 0)
+        {
+          hints.push("Not proposed: " + repairs.skipped.join("; ") + ".");
+        }
+
+        setRingEditHint(hints.join(" "));
+      }
     })
     .catch((error) =>
     {
@@ -4559,6 +4804,19 @@ function renderRingEditorTable()
       keyTooltip = (keyTooltip === "") ? lockedNote : (keyTooltip + " — " + lockedNote);
     }
 
+    // Missed period: no telegram arrived — the record carries neither
+    // Tariff 1 nor Tariff 2 for Import nor Export. The repair proposal
+    // enters on the use field of the row above it.
+    const missedRow = ringEditIsMissedRecord(record);
+
+    if (missedRow)
+    {
+      const missedNote = "missed period: no telegram arrived — the record carries neither " +
+                         "Tariff 1 nor Tariff 2 for Import nor Export; the repair proposal " +
+                         "enters on the use field of the row above";
+      keyTooltip = (keyTooltip === "") ? missedNote : (keyTooltip + " — " + missedNote);
+    }
+
     //-- Gap selection column before the period key: a box on every empty
     //-- period [Fill gaps] would move (on until the operator turns it off),
     //-- nothing on the rows the pass never touches.
@@ -4595,6 +4853,17 @@ function renderRingEditorTable()
       badge.textContent = "High";
       badge.title = "the correct reading above the empty periods below: [Fill gaps] spreads " +
                     "this row's use over the checked ones";
+      keyCell.appendChild(badge);
+    }
+
+    if (missedRow)
+    {
+      const badge = document.createElement("span");
+      badge.className = "ringEditHighBadge";
+      badge.textContent = "Missed";
+      badge.title = "missed period: no telegram arrived — the repair proposal entered on the " +
+                    "use field of the row above spreads the difference between the correct " +
+                    "readings above and below";
       keyCell.appendChild(badge);
     }
 
@@ -4759,7 +5028,9 @@ function renderRingEditorTable()
 
   const stateLine = count + " " + RINGS[ring].unit + ((count === 1) ? " record" : " records") +
                     " loaded, newest first" + (snapshot.clockSynced ? "" : " (device clock not " +
-                    "synchronised)") + (ringEditDirty() ? " — pending edits" : "") + issueNote;
+                    "synchronised)") + (ringEditDirty() ? " — pending edits"
+                     : " — no pending edits: [Save] stays disabled until a field is edited " +
+                       "or [Fill gaps] proposes a repair") + issueNote;
 
   setRingEditState(stateLine);
 
