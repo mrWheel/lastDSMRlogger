@@ -1,10 +1,10 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [53] - 12-12-2026 - 17:43
+fileVersion: [54] - 13-12-2026 - 15:27
 
-Buildnumber: 81
-Last update-date: 2026-12-12
+Buildnumber: 82
+Last update-date: 2026-12-13
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
 -->
@@ -73,7 +73,7 @@ The settings form is organised in seven groups, and the telnet `settings save` s
 |MQTT|Broker IP/host or full `mqtt://`/`mqtts://` URI (empty keeps publication off); broker port (default 1883 when the URL carries none); user; password; top topic (empty selects `lastdsmrlogger`); client id (empty lets the broker assign one); sub topic (empty selects `newTariffs`); broadcast interval in seconds (0 = no broadcast, upper bound 86400).|
 |Network|Hostname announced to DHCP and mDNS; fixed IP as last octet only (0..254; empty or 0 returns to plain DHCP, the network part comes from the granted lease).|
 |Store|rfs synchronisation interval in minutes (1..60, default 10).|
-|Tariffs|Dynamic tariffs switch; manual prices **Tariff 1/2 Delivered (kWh)**, **Tariff 1/2 Received (kWh)** and **Tariff Gas Delivered (m3)**, each validated within ±5 EUR; **Network & transport costs (month)** in EUR, validated 0..1000.|
+|Tariffs|Dynamic tariffs switch; manual prices **Tariff 1/2 Delivered (kWh)**, **Tariff 1/2 Received (kWh)** and **Tariff Gas Delivered (m3)**, each validated within ±5 EUR; **Network & transport costs (month)** in EUR, validated 0..1000. While an energy contract is installed the group shows a notice naming the active revision: the contract is the authoritative pricing source and the manual prices only price what the contract does not cover.|
 
 The MQTT password shall never leave the device: no settings frame (HTTP or WebSocket) carries it, the SPA's field starts empty, a save that omits the field keeps the stored password, and a present empty value clears it explicitly.
 

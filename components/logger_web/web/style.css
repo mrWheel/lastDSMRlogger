@@ -652,6 +652,19 @@ fieldset.iosGroup legend
   color: var(--secondary);
 }
 
+/* The Tariffs-group installed-contract notice (see #tariffContractNotice
+   in index.html): secondary text that spans the full form width under the
+   group legend — app.js shows it only while an energy contract is
+   installed. */
+.tariffContractNotice
+{
+  grid-column: 1 / 3;
+  margin: 2px 0 8px;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--secondary);
+}
+
 .contractTextarea
 {
   display: block;

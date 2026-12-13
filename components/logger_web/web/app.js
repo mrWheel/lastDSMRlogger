@@ -194,6 +194,7 @@ function bindElements()
                "takeoverModal", "takeoverMessage", "takeoverTakeBack",
                "restartModal", "restartMessage", "restartConfirm", "restartCancel",
                "contractInstalled", "contractActiveRevision", "contractRevisionList",
+               "tariffContractNotice",
                "contractCurrency", "contractEffectiveFrom",
                "contractImportMode", "contractImportRate1", "contractImportRate2",
                "contractImportRate1Row", "contractImportRate2Row",
@@ -858,7 +859,9 @@ const contract =
   generation: 0,
   loaded: false,
   loading: false,
-  busy: false
+  busy: false,
+  installed: false,
+  activeRevisionId: ""
 };
 
 //-- Fills the message line of the panel (the settings message stays free
@@ -940,10 +943,11 @@ function contractRender(data)
   hideWaitingOverlay();
 
   contract.generation = data.generation || 0;
-
+  contract.installed = !!data.installed;
   el.contractInstalled.textContent = data.installed ? "yes (pricing runs on it)" : "no";
 
   const active = (data.revisions || []).find((revision) => revision.active);
+  contract.activeRevisionId = active ? active.id : (data.state.activeRevision || "");
   el.contractActiveRevision.textContent = active ? active.id : (data.state.activeRevision || "—");
 
   const list = (data.revisions || []).map((revision) =>
@@ -977,6 +981,67 @@ function contractRender(data)
   }
 
   contract.loaded = true;
+  renderTariffContractNotice();
+}
+
+//-- The Tariffs-group notice (issue #6): an installed energy contract is
+//-- the authoritative pricing source, so the manual prices of that group
+//-- only price what the contract does not cover. The notice names the
+//-- active revision and points at the Contract group; it stays hidden
+//-- while no contract is installed (the manual prices then stand alone).
+function renderTariffContractNotice()
+{
+  if (!el.tariffContractNotice)
+  {
+    return;
+  }
+
+  if (!contract.installed)
+  {
+    el.tariffContractNotice.hidden = true;
+    el.tariffContractNotice.textContent = "";
+    return;
+  }
+
+  const revision = contract.activeRevisionId ? (" (" + contract.activeRevisionId + ")") : "";
+  el.tariffContractNotice.textContent =
+      "An energy contract" + revision + " is installed and is the authoritative pricing " +
+      "source: the manual prices below only price what the contract does not cover. To " +
+      "change what the records are priced with, edit the contract in the Contract group " +
+      "or press Seed from current rates there to rebuild it from the prices below.";
+  el.tariffContractNotice.hidden = false;
+}
+
+//-- Silent contract fetch for the Tariffs-group notice: unlike loadContract
+//-- it never raises the loading overlay — the notice is secondary text and
+//-- the group must open instantly. A failed fetch leaves the notice hidden.
+function refreshTariffContractNotice()
+{
+  if (contract.loading)
+  {
+    return;
+  }
+
+  fetch("/api/v3/contract", {cache: "no-store"})
+    .then((response) =>
+    {
+      return response.json().then((data) =>
+      {
+        if (!response.ok)
+        {
+          throw new Error(data.error || ("HTTP " + response.status));
+        }
+
+        contract.installed = !!data.installed;
+        const active = (data.revisions || []).find((revision) => revision.active);
+        contract.activeRevisionId = active ? active.id : (data.state.activeRevision || "");
+        renderTariffContractNotice();
+      });
+    })
+    .catch(() =>
+    {
+      renderTariffContractNotice();
+    });
 }
 
 //-- Loads the contract frame and renders it. Called when the panel opens.
@@ -8769,6 +8834,12 @@ function boot()
       {
         contractUpdateBasicVisibility();
         loadContract();
+      }
+      else if (radio.value === "tariffs")
+      {
+        //-- The Tariffs group opens with the installed-contract notice
+        //-- (issue #6); a silent fetch keeps the group instant.
+        refreshTariffContractNotice();
       }
     });
   });
