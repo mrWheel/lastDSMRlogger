@@ -246,6 +246,13 @@
         <div class="settingsGroup" data-group="tariffs" hidden>
           <fieldset class="iosGroup">
             <legend>Tariffs</legend>
+            <!-- The installed-contract notice (issue #6): an installed
+                 energy contract is the authoritative pricing source, so the
+                 manual prices below only price what the contract does not
+                 cover. The notice names the active revision and points at
+                 the Contract group; app.js renders it from the contract
+                 frame and hides it while no contract is installed. -->
+            <div id="tariffContractNotice" class="tariffContractNotice" hidden></div>
             <!-- Every manual tariff price is shown twice: the "Now used"
                  price the pricing engine values the readings with, and an
                  "Effective from" change (a scheduled rate plus the local
