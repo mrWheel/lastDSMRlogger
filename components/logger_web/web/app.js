@@ -5673,21 +5673,30 @@ function drawGraphPanelFrame(ctx, panel, step, scaleTop, scaleBottom, unit, lege
   return yOf;
 }
 
-// Rotated period labels under a panel, hung from their tick to the lower
-// left like the mockups. Every k-th slot gets one: k is picked from the
-// widest label (its slant runs 0.707 of its width down and as far to the
-// left), so the slanted text never collides at narrow pitches and never
-// needs more than the panel's labelsHeight reserve. firstSlot shifts the
-// ticks right, so a right-aligned series (the Actual Graph's newest sample
-// in the last slot) gets its labels under its bars and not under the empty
-// left of the plot.
-function drawGraphTimeLabels(ctx, records, belowY, slot, plotLeft, labelOf, firstSlot)
+//-- The x-axis label face: a little larger than the 9 px face the y scale
+// labels use, so the period labels are clearly legible.
+const GRAPH_AXIS_LABEL_FONT_PX = 11;
+
+function graphAxisLabelFont()
+{
+  return GRAPH_AXIS_LABEL_FONT_PX + "px " + cssVar("--mono", "monospace");
+}
+
+//-- The slant of the period labels below the horizontal. The label band's
+// vertical extent grows with the label width (roughly width x sin(angle)),
+// and the band reserves are fixed (46/68/40 px per view): at the 11 px
+// face a 45-degree slant would overhang its reserve, 30 degrees keeps
+// every view inside it (the odd pixel falls into the panel gap, less than
+// the old face already did).
+const GRAPH_LABEL_SLANT = Math.PI / 6;
+
+// The label pitch: every labelEvery-th slot carries a label. k is picked
+// from the widest label so the slanted text never collides at narrower
+// pitches (the slant runs its width down and as far to the left).
+function graphTimeLabelEvery(ctx, records, labelOf, slot)
 {
   ctx.save();
-  ctx.font = "9px " + cssVar("--mono", "monospace");
-  ctx.fillStyle = cssVar("--secondary", "#6e6e73");
-  ctx.textAlign = "right";
-  ctx.textBaseline = "middle";
+  ctx.font = graphAxisLabelFont();
 
   let widest = 0;
 
@@ -5696,7 +5705,20 @@ function drawGraphTimeLabels(ctx, records, belowY, slot, plotLeft, labelOf, firs
     widest = Math.max(widest, ctx.measureText(String(labelOf(record))).width);
   });
 
-  const labelEvery = Math.max(1, Math.ceil((widest * Math.SQRT1_2 + 8) / slot));
+  ctx.restore();
+
+  return Math.max(1, Math.ceil((widest * Math.sin(GRAPH_LABEL_SLANT) + 8) / slot));
+}
+
+// Vertical guides at the labelled slots: full-height lines in the grid
+// colour behind the bars, so a bar's period reads straight down to the
+// axis instead of being eyeballed across the plot.
+function drawGraphTimeGuides(ctx, records, panel, labelEvery, slot, plotLeft, firstSlot)
+{
+  ctx.save();
+  ctx.strokeStyle = cssVar("--separator", "rgba(60, 60, 67, 0.12)");
+  ctx.lineWidth = 0.5;
+  ctx.beginPath();
 
   records.forEach((record, index) =>
   {
@@ -5705,10 +5727,65 @@ function drawGraphTimeLabels(ctx, records, belowY, slot, plotLeft, labelOf, firs
       return;
     }
 
+    const x = plotLeft + ((firstSlot || 0) + index + 0.5) * slot;
+    ctx.moveTo(x, panel.y);
+    ctx.lineTo(x, panel.y + panel.height);
+  });
+
+  ctx.stroke();
+  ctx.restore();
+}
+
+// Rotated period labels under a panel, hung from their tick to the lower
+// left like the mockups, plus a small tick at the axis for every unlabelled
+// slot so each bar still maps to its period. firstSlot shifts the ticks
+// right, so a right-aligned series (the Actual Graph's newest sample in the
+// last slot) gets its labels under its bars and not under the empty left
+// of the plot. A label whose slanted text would run past the canvas' left
+// edge is nudged right just far enough to stay whole; its guide still
+// marks the true slot.
+function drawGraphTimeLabels(ctx, records, panel, labelEvery, slot, plotLeft, labelOf, firstSlot)
+{
+  const belowY = panel.y + panel.height;
+
+  ctx.save();
+  ctx.font = graphAxisLabelFont();
+  ctx.fillStyle = cssVar("--secondary", "#6e6e73");
+  ctx.strokeStyle = cssVar("--hairline", "rgba(60, 60, 67, 0.29)");
+  ctx.lineWidth = 1;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+
+  records.forEach((record, index) =>
+  {
+    const x = plotLeft + ((firstSlot || 0) + index + 0.5) * slot;
+
+    if ((index % labelEvery) !== 0)
+    {
+      ctx.beginPath();
+      ctx.moveTo(x, belowY);
+      ctx.lineTo(x, belowY + 4);
+      ctx.stroke();
+      return;
+    }
+
+    const text = String(labelOf(record));
+    const textWidth = ctx.measureText(text).width;
+
+    //-- Leftmost point of the slanted text box, kept on the canvas.
+    const leftExtent = (textWidth * Math.cos(GRAPH_LABEL_SLANT)) +
+                       (0.5 * GRAPH_AXIS_LABEL_FONT_PX * Math.sin(GRAPH_LABEL_SLANT));
+    let anchorX = x;
+
+    if ((anchorX - leftExtent) < 2)
+    {
+      anchorX = 2 + leftExtent;
+    }
+
     ctx.save();
-    ctx.translate(plotLeft + ((firstSlot || 0) + index + 0.5) * slot, belowY + 6);
-    ctx.rotate(-Math.PI / 4);
-    ctx.fillText(String(labelOf(record)), 0, 0);
+    ctx.translate(anchorX, belowY + 6);
+    ctx.rotate(-GRAPH_LABEL_SLANT);
+    ctx.fillText(text, 0, 0);
     ctx.restore();
   });
 
@@ -6432,6 +6509,11 @@ function drawPeriodGraph(viewId)
                                            {color: GRAPH_COLORS.returned, label: "Export"}],
                                         plotLeft, plotWidth);
 
+  const energyLabelEvery = graphTimeLabelEvery(ctx, drawn,
+                      (record) => periodGraphLabel(config.ring, record.key), slot);
+
+  drawGraphTimeGuides(ctx, drawn, panel1, energyLabelEvery, slot, plotLeft);
+
   if (paired)
   {
     drawPeriodBarsPaired(ctx, drawn, records, slot, plotLeft, yOfEnergy);
@@ -6441,7 +6523,7 @@ function drawPeriodGraph(viewId)
     drawPeriodBars(ctx, drawn, slot, plotLeft, yOfEnergy);
   }
 
-  drawGraphTimeLabels(ctx, drawn, panel1.y + panel1.height, slot, plotLeft,
+  drawGraphTimeLabels(ctx, drawn, panel1, energyLabelEvery, slot, plotLeft,
                       (record) => periodGraphLabel(config.ring, record.key));
 
   //-- Lower panel: the gas m³ per period as a blue line (the months view
@@ -6452,6 +6534,8 @@ function drawPeriodGraph(viewId)
                                         {color: GRAPH_COLORS.gasPrevious, label: "Gas (previous)"}]
                                      : [{color: GRAPH_COLORS.gas, label: "Gas"}],
                                      plotLeft, plotWidth);
+
+  drawGraphTimeGuides(ctx, drawn, panel2, energyLabelEvery, slot, plotLeft);
 
   if (drawn.length > 0)
   {
@@ -6469,7 +6553,7 @@ function drawPeriodGraph(viewId)
     }
   }
 
-  drawGraphTimeLabels(ctx, drawn, panel2.y + panel2.height, slot, plotLeft,
+  drawGraphTimeLabels(ctx, drawn, panel2, energyLabelEvery, slot, plotLeft,
                       (record) => periodGraphLabel(config.ring, record.key));
 
   graph.layout =
@@ -6849,6 +6933,11 @@ function drawActualGraph()
                                          {color: ACTUAL_COLORS.returned[2], label: "Export L3"}],
                                         plotLeft, plotWidth);
 
+  const actualLabelEvery = graphTimeLabelEvery(ctx, records,
+                      (record) => record.time || "--:--:--", slot);
+
+  drawGraphTimeGuides(ctx, records, panel1, actualLabelEvery, slot, plotLeft, firstSlot);
+
   const barWidth = Math.max(2, slot * 0.7);
 
   records.forEach((record, index) =>
@@ -6905,7 +6994,7 @@ function drawActualGraph()
     }
   });
 
-  drawGraphTimeLabels(ctx, records, panel1.y + panel1.height, slot, plotLeft,
+  drawGraphTimeLabels(ctx, records, panel1, actualLabelEvery, slot, plotLeft,
                       (record) => record.time || "--:--:--", firstSlot);
 
   //-- Lower panel: the held gas rate as a blue line.
@@ -6913,13 +7002,15 @@ function drawActualGraph()
                                      [{color: ACTUAL_COLORS.gas, label: "Gas"}],
                                      plotLeft, plotWidth);
 
+  drawGraphTimeGuides(ctx, records, panel2, actualLabelEvery, slot, plotLeft, firstSlot);
+
   if (records.length > 0)
   {
     drawGraphLine(ctx, records.map((record) => record.gas || 0), firstSlot, slot, plotLeft,
                   yOfGas, ACTUAL_COLORS.gas);
   }
 
-  drawGraphTimeLabels(ctx, records, panel2.y + panel2.height, slot, plotLeft,
+  drawGraphTimeLabels(ctx, records, panel2, actualLabelEvery, slot, plotLeft,
                       (record) => record.time || "--:--:--", firstSlot);
 
   actualGraph.layout =
@@ -8483,7 +8574,7 @@ function drawTariffsGraph()
     ctx.stroke();
 
     const label = tariffTickLabel(tick, tickStep);
-    ctx.font = "9px " + cssVar("--mono", "monospace");
+    ctx.font = graphAxisLabelFont();
     ctx.fillStyle = secondaryColor;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
