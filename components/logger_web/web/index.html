@@ -849,12 +849,14 @@
            was written), closing with the bold euro-signed Total (Energy
            plus Gas plus Netw., the old page's Totaal) — each month paired
            with the same month of the year before. The Average monthly
-           amount row prints each half's average monthly amount: the sum
-           of that column's totals over twelve (the old page's Voorschot
-           Bedrag / Gemiddeld Maandbedrag), each label spanning the four
-           columns left of its total so the words always fit on one line
-           while the amount keeps its own Total column. Rows are built by
-           app.js. -->
+           amount row averages the twelve complete months immediately
+           before the open month on the left, and the drawn months'
+           year-ago partners on the right, each divided by the months its
+           window holds and reading n/a when the ring holds none of them
+           (the old page's Voorschot Bedrag / Gemiddeld Maandbedrag), each
+           label spanning the four columns left of its total so the words
+           always fit on one line while the amount keeps its own Total
+           column. Rows are built by app.js. -->
       <div class="tableWrap" id="monthsGraphCostsTableWrap" hidden>
         <table id="monthsGraphCostsTable">
           <thead>

@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [96] - 14-12-2026 - 08:20
+fileVersion: [97] - 14-12-2026 - 10:32
 
-Buildnumber: 67
+Buildnumber: 68
 Last update-date: 2026-12-14
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -517,9 +517,12 @@ restart, with the popup saying so.
   *Total* (Energy plus Gas plus Netw. — the very rule the
   Hours and Days *Total (€)* columns share), each month paired
   with the same month one year back, and an
-  **Average monthly amount** row printing each half's monthly amount: that
-  column's total sum divided by twelve (the old page's *Gemiddeld
-  Maandbedrag*).
+  **Average monthly amount** row: the left half averages the twelve complete
+  months immediately before the open month — the open month left out of both
+  the sum and the divisor, the divisor being the months the ring actually
+  holds and the row reading `n/a` when it holds none — and the right half
+  averages the drawn months' year-ago partners over the partners the ring
+  holds (the old page's *Gemiddeld Maandbedrag*).
 - **Actual Graph**: the realtime per-phase power overview. The device keeps
   an internal rolling
   table of the newest accepted telegrams in RAM — 100 slots baseline,
