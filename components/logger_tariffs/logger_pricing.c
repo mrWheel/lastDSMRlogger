@@ -26,6 +26,7 @@
 
 #include "logger_pricing.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -1746,6 +1747,41 @@ bool loggerTariffsPricingGetOpenBucket(loggerMeterRing_t ring, uint64_t key,
   //-- waits for the period close (at most hourly), so a reboot inside an
   //-- open period resumes the coverage from its last closed state.
   auxUpdateOpen(ring, &state->open, (uint64_t)time(NULL));
+
+  xSemaphoreGive(pricingMutex);
+  return true;
+}
+
+bool loggerTariffsPricingSetOpenBucketAmount(loggerMeterRing_t ring, uint64_t key,
+                                             loggerStorePeriodAmountKind_t kind, double euro)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (pricingMutex == NULL) ||
+      (kind < LOGGER_STORE_AMOUNT_IMPORT) || (kind >= LOGGER_STORE_AMOUNT_COUNT) || !isfinite(euro))
+  {
+    return false;
+  }
+
+  xSemaphoreTake(pricingMutex, portMAX_DELAY);
+
+  PricingRing* state = &pricingRings[ring];
+
+  //-- The bucket of the period named by key: opened empty when the ring has
+  //-- none, and the previous period handed to the store as the closed one
+  //-- when it carried anything (the same hand-over a priced slice causes).
+  loggerStorePeriodBucket* bucket = bucketFor(state, key);
+
+  switch (kind)
+  {
+  case LOGGER_STORE_AMOUNT_IMPORT:
+    bucket->amounts.importEuro = euro;
+    break;
+  case LOGGER_STORE_AMOUNT_EXPORT:
+    bucket->amounts.exportEuro = euro;
+    break;
+  default:
+    bucket->amounts.gasEuro = euro;
+    break;
+  }
 
   xSemaphoreGive(pricingMutex);
   return true;

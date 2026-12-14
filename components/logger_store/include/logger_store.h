@@ -125,6 +125,17 @@ typedef struct
   double gasEuro;
 } loggerStorePeriodAmounts;
 
+//-- Which of the three period amounts one operation names. The open-period
+//-- correction replaces a single amount and leaves the other two as they
+//-- are, so the kind travels with the operation instead of a whole struct.
+typedef enum
+{
+  LOGGER_STORE_AMOUNT_IMPORT = 0,
+  LOGGER_STORE_AMOUNT_EXPORT,
+  LOGGER_STORE_AMOUNT_GAS,
+  LOGGER_STORE_AMOUNT_COUNT
+} loggerStorePeriodAmountKind_t;
+
 //-- One pricing bucket of one ring: the period it accumulates, its three
 //-- amounts, the quantities that produced them, the measurement coverage
 //-- (the seconds inside the period with a priced reading) and the estimated
@@ -176,6 +187,13 @@ typedef struct
   //-- open for that key yet). The store upserts the current row with the
   //-- bucket's amounts and quantities.
   bool (*getOpenPeriod)(loggerMeterRing_t ring, uint64_t ringKey, loggerStorePeriodBucket* out);
+
+  //-- Replaces one amount of the open bucket of one ring's period with the
+  //-- given value; the other two amounts keep what they hold (false when the
+  //-- engine holds no bucket for the ring). A correction of an open period
+  //-- the logger rewrites every minute, which no other path can reach.
+  bool (*setPeriodAmount)(loggerMeterRing_t ring, uint64_t ringKey,
+                          loggerStorePeriodAmountKind_t kind, double euro);
 } loggerStorePricingHooks;
 
 //-- Registers (or with NULL, unregisters) the pricing hooks used for every
@@ -211,6 +229,24 @@ bool loggerStoreRequestSync(void);
 //-- console's restart uses this so the staged records reach storage before
 //-- the reboot tears the stack down.
 bool loggerStoreRequestSyncAndWait(uint32_t timeoutMs);
+
+//-- Replaces one amount of the open period of one ring with the given value
+//-- (the console's bucketfix command): the pricing engine holds the amounts
+//-- of the period that is accumulating now, and the store mirrors them into
+//-- the ring's newest row every minute, so an amount priced wrongly cannot
+//-- be repaired by editing that row — the next snapshot overwrites it. This
+//-- calls the engine's setPeriodAmount hook and then commits the rings, so
+//-- the corrected amount reaches storage and a reboot inside the period
+//-- continues from it. The period must already be seeded (the engine seeds
+//-- it from the stored row at the first snapshot after a boot); a correction
+//-- that arrives earlier would be added to the seed instead of replacing it,
+//-- so this waits for the seed first. Returns ESP_OK on success,
+//-- ESP_ERR_INVALID_ARG for an invalid ring or amount kind,
+//-- ESP_ERR_NOT_SUPPORTED while no pricing engine is registered,
+//-- ESP_ERR_INVALID_STATE while the clock is not synchronised or the store
+//-- is not running, and ESP_FAIL when the engine refused the correction.
+esp_err_t loggerStoreSetOpenPeriodAmount(loggerMeterRing_t ring, loggerStorePeriodAmountKind_t kind,
+                                         double euro);
 
 //-- Visitor for the newest-first ring walk: called once per retained record,
 //-- newest period first, with the wall-clock period key without the
