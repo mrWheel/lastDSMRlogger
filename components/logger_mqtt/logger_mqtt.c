@@ -972,3 +972,25 @@ void loggerMqttGetStatus(loggerMqttStatus* status)
   status->publishedCount = publishedCount;
   status->receivedCount = receivedCount;
 }
+
+//-- Zeroes both running totals on operator request (the telnet zerocounters
+//-- command). The published counter is cleared under clientMutex, the lock
+//-- that guards its increment; the received counter is an atomic 32-bit
+//-- store on its own (a message landing between the two stores counts from
+//-- zero either way). Counting continues from zero; a reboot would have
+//-- started at zero too.
+void loggerMqttZeroCounters(void)
+{
+  if (!ensureMutexes())
+  {
+    return;
+  }
+
+  xSemaphoreTake(clientMutex, portMAX_DELAY);
+  publishedCount = 0u;
+  xSemaphoreGive(clientMutex);
+
+  receivedCount = 0u;
+
+  LOGGER_LOGI(tag, "mqtt counters zeroed by the console: published and received are 0 again");
+}

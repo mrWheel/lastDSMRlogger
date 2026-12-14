@@ -1,6 +1,6 @@
 # lastDSMRlogger
 <!--
-fileVersion: [97] - 14-12-2026 - 10:32
+fileVersion: [98] - 14-12-2026 - 11:24
 
 Buildnumber: 68
 Last update-date: 2026-12-14
@@ -849,7 +849,7 @@ the LittleFS volume, `filesystem delete` and `filesystem rename`, which remove
 or rename one volume file after a typed confirmation, `settings save` and
 `settings load`, which export the NVS settings to an ini file on the volume
 and import one back, `sync`, which commits the ring files to storage,
-`zerocounters`, which zeroes the reception and boot counters after a typed
+`zerocounters`, which zeroes the reception, boot and MQTT counters after a typed
 confirmation, `bucketfix`, which replaces one amount of a ring's open period
 and commits the ring files, and `restart`, which synchronises the ring files
 and reboots the device after a typed confirmation):
@@ -869,7 +869,7 @@ and reboots the device after a typed confirmation):
 |`settings <action> [file]`|`save` asks the ini file name (empty = `YYMMDDhhmm-settings.ini`, a plain name gets the `.ini` suffix) and writes every NVS entry to the volume; `load` asks the file and stores its values back into NVS (a restart applies them); the file name may follow the action directly |
 |`sync`           |write all ring files to storage at once and restart the synchronisation interval |
 |`verbose {0..3}`  |set console event reporting: 0 no debug lines, 1 events + errors, 2 + telegram related, 3 + info + warnings (see below) |
-|`zerocounters`   |zero the accepted, rejected, sent and boot counters (asks `zero the accepted, rejected, sent and boot counters? are you sure (N/y)?`, anything but `y`/`yes` cancels; the last reset reason is kept) |
+|`zerocounters`   |zero the accepted, rejected, sent, boot and mqtt counters (asks `zero the accepted, rejected, sent, boot and mqtt counters? are you sure (N/y)?`, anything but `y`/`yes` cancels; the last reset reason is kept) |
 |`restart`        |synchronise the ring files and reboot the device (asks `restart the device now? are you sure (N/y)?`, anything but `y`/`yes` cancels) |
 |`bucketfix <ring> <amount> <euro>`|replace one amount of the **open period** of one ring with the typed value: the ring `hours`, `days` or `months`, the amount `import`, `export` or `gas`, and the euro value. The newest row of a ring is rewritten by the store every minute, so the Edit view locks it and a wrong amount in an open period cannot be repaired by editing that row; the correction goes into the pricing engine's open bucket and the ring files are committed right after, so it reaches storage and survives a reboot inside the period |
 |`quit`           |close the session (`exit` is the synonym)                          |
@@ -913,9 +913,10 @@ store running?)` when even that is not enough) — so no staged records are
 lost by the reboot. It reboots the device and
 only does so after a typed `y` (or `yes`); an empty line or anything else
 cancels. `zerocounters` follows the same confirm-before-write pattern and
-resets only the accepted, rejected and sent reception counters and the boot
+resets only the accepted, rejected and sent reception counters, the boot
 counter (how often the logger has started since the counters were last
-zeroed); the last reset reason is kept.
+zeroed) and the MQTT published and received counters; the last reset reason
+is kept.
 
 ### SMB network share
 
