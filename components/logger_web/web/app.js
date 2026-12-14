@@ -5207,8 +5207,10 @@ function ringEditViewOpened()
 // import and export tariff amounts added together, the returned kWh as a
 // credit), Gas (the gas m³ times the gas tariff), Netw. (the network
 // amount the ring stores with the record) and the bold euro-signed Total,
-// with an Average monthly amount row of each half's total sum over twelve
-// (the old page's Voorschot Bedrag / Gemiddeld Maandbedrag).
+// with an Average monthly amount row averaging the twelve complete months
+// immediately before the open month, and the drawn months' year-ago
+// partners, each over the months its window holds (the old page's
+// Voorschot Bedrag / Gemiddeld Maandbedrag).
 
 const PERIOD_GRAPHS =
 {
@@ -5781,11 +5783,32 @@ function periodYearAgoRecordByKey(records, key)
   return records.find((candidate) => Number(candidate.key) === yearAgoKey) || null;
 }
 
+// The ring's period key `steps` months before `key`. The months ring keys
+// carry YYMM, so stepping back crosses the year boundary by carrying into
+// the year digits; a step that would leave the key space yields 0.
+function monthsKeyBack(key, steps)
+{
+  const total = (Math.floor(Number(key) / 100) * 12) + ((Number(key) % 100) - 1) - steps;
+
+  if (total < 0)
+  {
+    return 0;
+  }
+
+  return (Math.floor(total / 12) * 100) + ((total % 12) + 1);
+}
+
 // Months view window: the graph draws the newest twelve periods, the run
 // the mockup shows (December .. November). Every retained month older than
 // that only serves as the pair partner of its own successor. Fewer
 // retained periods simply draw fewer groups; the other views are untouched.
 const MONTHS_WINDOW_SIZE = 12;
+
+// The Costs view's average window: the twelve complete months immediately
+// before the open month. The open month itself stays out of both the sum
+// and the divisor, so a month still accumulating cannot drag the figure
+// down.
+const MONTHS_AVERAGE_WINDOW = 12;
 
 function periodGraphWindow(viewId, records)
 {
@@ -5859,6 +5882,14 @@ function graphCellNumber(value, digits)
 function graphCellEuro(value)
 {
   return ((typeof value === "number") && Number.isFinite(value)) ? "€ " + value.toFixed(2) : "-";
+}
+
+// Cell text of an average monthly amount: the figure with the euro sign and
+// two decimals, or n/a when the window holds no month at all — a zero would
+// read as "nothing spent" rather than as "no month to average".
+function graphCellAverage(value)
+{
+  return ((typeof value === "number") && Number.isFinite(value)) ? "€ " + value.toFixed(2) : "n/a";
 }
 
 // The months tables' period key split: the month name and the "20YY"
@@ -6083,6 +6114,51 @@ function monthsEnergyEuro(costs)
     : (costs.electra || 0) - (costs.exported || 0);
 }
 
+// The Costs view's Average monthly amount: the mean of the twelve complete
+// months immediately before the open month. The open month is the ring's
+// newest record — the store stages the period the clock names — so the
+// window steps back one month at a time from that key and collects the
+// months the ring still holds inside it. The divisor is the number of those
+// months actually present, never a hard-coded twelve; a window the ring
+// holds nothing of reports null and the row prints n/a. The window is
+// anchored on the ring's own period keys, never on the browser clock.
+function monthsPrecedingAverage(records)
+{
+  if (records.length === 0)
+  {
+    return null;
+  }
+
+  const openKey = Number(records[records.length - 1].key);
+
+  let sum = 0;
+  let count = 0;
+
+  for (let step = 1; step <= MONTHS_AVERAGE_WINDOW; step++)
+  {
+    const key = monthsKeyBack(openKey, step);
+
+    if (key === 0)
+    {
+      break;
+    }
+
+    const match = records.find((candidate) => Number(candidate.key) === key);
+
+    if (!match)
+    {
+      continue;
+    }
+
+    const costs = periodCostsOf(match);
+
+    sum += costs.total || 0;
+    count++;
+  }
+
+  return (count > 0) ? (sum / count) : null;
+}
+
 // The months view's Costs presentation, laid out after the old
 // DSMRlogger32 costs page (assets/DSMR32costsView.png): per drawn month
 // the money amounts, each the EUR figure the ring stores with the record
@@ -6094,11 +6170,13 @@ function monthsEnergyEuro(costs)
 // bold euro-signed Total (Energy plus Gas plus Netw., from the shared
 // periodCostsOf) — each month paired with the same month one year back,
 // the ring partner supplying the right half. A month the ring does not
-// retain shows dashes. The Average monthly amount row prints each half's
-// average monthly amount: that column's total sum divided by twelve (the
-// old page's Voorschot Bedrag / Gemiddeld Maandbedrag), each label
-// spanning the four columns left of its total. Rows are built with
-// textContent only.
+// retain shows dashes. The Average monthly amount row prints the average
+// monthly amount of the twelve complete months immediately before the open
+// month, and of the drawn months' year-ago partners, each divided by the
+// months its window actually holds (the old page's Voorschot Bedrag /
+// Gemiddeld Maandbedrag), each label spanning the four columns left of its
+// total. Rows are built with textContent only.
+
 function renderMonthsCostsTable()
 {
   const tbody = el.monthsGraphCostsTable.tBodies[0];
@@ -6107,8 +6185,8 @@ function renderMonthsCostsTable()
   const records = periodGraphs.monthsGraph.records;
   const drawn = periodGraphWindow("monthsGraph", records).slice().reverse();
 
-  let columnTotal = 0;
   let columnTotalYearAgo = 0;
+  let yearAgoCount = 0;
 
   drawn.forEach((record) =>
   {
@@ -6126,8 +6204,14 @@ function renderMonthsCostsTable()
         ? periodCostsOf(previous)
         : {electra: null, exported: null, gas: null, netw: null, total: null};
 
-    columnTotal += costs.total || 0;
-    columnTotalYearAgo += yearAgo.total || 0;
+    //-- The year-ago half keeps its own window — the drawn months' partners
+    // one year back — but divides by the partners the ring actually holds,
+    // never by a hard-coded twelve.
+    if (previous !== null)
+    {
+      columnTotalYearAgo += yearAgo.total || 0;
+      yearAgoCount++;
+    }
 
     //-- One row exactly as the old costs page prints it: Month, Year,
     // Energy, Gas, Netw. and the bold euro-signed Total (Energy plus Gas
@@ -6148,13 +6232,16 @@ function renderMonthsCostsTable()
     ]);
   });
 
+  const precedingAverage = monthsPrecedingAverage(records);
+  const yearAgoAverage = (yearAgoCount > 0) ? (columnTotalYearAgo / yearAgoCount) : null;
+
   //-- Each label spans the four columns left of its half's Total, so the
   // words always fit on one line while the amount keeps its own column.
   appendGraphTableRow(tbody,
   [
     "",
-    {text: "Average monthly amount", colspan: 4}, {text: graphCellEuro(columnTotal / 12), cls: "valueNumeric graphMoneyTotal"},
-    {text: "Average monthly amount", colspan: 4}, {text: graphCellEuro(columnTotalYearAgo / 12), cls: "valueNumeric graphMoneyTotal"},
+    {text: "Average monthly amount", colspan: 4}, {text: graphCellAverage(precedingAverage), cls: "valueNumeric graphMoneyTotal"},
+    {text: "Average monthly amount", colspan: 4}, {text: graphCellAverage(yearAgoAverage), cls: "valueNumeric graphMoneyTotal"},
   ], true);
 }
 
