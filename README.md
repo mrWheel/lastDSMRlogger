@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [95] - 12-12-2026 - 09:07
+fileVersion: [96] - 14-12-2026 - 08:20
 
-Buildnumber: 66
-Last update-date: 2026-12-12
+Buildnumber: 67
+Last update-date: 2026-12-14
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -847,8 +847,9 @@ or rename one volume file after a typed confirmation, `settings save` and
 `settings load`, which export the NVS settings to an ini file on the volume
 and import one back, `sync`, which commits the ring files to storage,
 `zerocounters`, which zeroes the reception and boot counters after a typed
-confirmation, and `restart`, which synchronises the ring files and reboots
-the device after a typed confirmation):
+confirmation, `bucketfix`, which replaces one amount of a ring's open period
+and commits the ring files, and `restart`, which synchronises the ring files
+and reboots the device after a typed confirmation):
 
 |Command          |Shows                                                            |
 |-----------------|-----------------------------------------------------------------|
@@ -867,6 +868,7 @@ the device after a typed confirmation):
 |`verbose {0..3}`  |set console event reporting: 0 no debug lines, 1 events + errors, 2 + telegram related, 3 + info + warnings (see below) |
 |`zerocounters`   |zero the accepted, rejected, sent and boot counters (asks `zero the accepted, rejected, sent and boot counters? are you sure (N/y)?`, anything but `y`/`yes` cancels; the last reset reason is kept) |
 |`restart`        |synchronise the ring files and reboot the device (asks `restart the device now? are you sure (N/y)?`, anything but `y`/`yes` cancels) |
+|`bucketfix <ring> <amount> <euro>`|replace one amount of the **open period** of one ring with the typed value: the ring `hours`, `days` or `months`, the amount `import`, `export` or `gas`, and the euro value. The newest row of a ring is rewritten by the store every minute, so the Edit view locks it and a wrong amount in an open period cannot be repaired by editing that row; the correction goes into the pricing engine's open bucket and the ring files are committed right after, so it reaches storage and survives a reboot inside the period |
 |`quit`           |close the session (`exit` is the synonym)                          |
 
 Commands are case-insensitive and may be shortened to any leading part that
@@ -874,7 +876,8 @@ names exactly one command (`show` and `showri` both mean `showring`); a word
 that matches nothing is unknown and one that matches several commands is
 reported as ambiguous. `ringfile` stays available as the old synonym of
 `showring`. The option words of the commands (ring selectors, the filesystem
-and settings actions and the populate mode) shorten the same way — `popu m`
+and settings actions, the populate mode and the amount kinds) shorten the same
+way — `popu m`
 names `populate months` — and a file name a command would ask for may follow
 the command directly (`filesystem show RINGmonths.csv`,
 `settings load my.ini`, `ring2csv months out.csv`). `[Tab]` completes the

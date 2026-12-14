@@ -4473,3 +4473,71 @@ bool loggerStoreRequestSyncAndWait(uint32_t timeoutMs)
   //-- caller the timeout.
   return (xSemaphoreTake(syncDoneSem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
 }
+
+//-- The bound the open-period correction waits for a commit, the same bound
+//-- the console's restart waits for before it reboots.
+#define SET_OPEN_PERIOD_SYNC_TIMEOUT_MS 10000u
+
+esp_err_t loggerStoreSetOpenPeriodAmount(loggerMeterRing_t ring, loggerStorePeriodAmountKind_t kind,
+                                         double euro)
+{
+  if ((ring >= LOGGER_RING_COUNT) || (kind >= LOGGER_STORE_AMOUNT_COUNT))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (pricingHooks.setPeriodAmount == NULL)
+  {
+    return ESP_ERR_NOT_SUPPORTED;
+  }
+
+  //-- The store task must be up with its rings open: the period key comes
+  //-- from the ring's own schema and century modulus, and the commit below
+  //-- needs the rings.
+  if ((storeWakeSem == NULL) || (rings[LOGGER_RING_HOURS].handle == NULL))
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  uint64_t timeStamp = 0u;
+  uint64_t ringKey = 0u;
+
+  if (!currentTimeStamp(&timeStamp) || !meterRingKey(&rings[ring], timeStamp, &ringKey))
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  //-- The engine seeds an open period from the stored row at the first
+  //-- snapshot after a boot and ADDS the row's amounts to the bucket, so a
+  //-- correction arriving before that seed would be added to them instead of
+  //-- replacing them. The seed runs first when the period has none yet.
+  if (pricingPeriodKey[ring] != ringKey)
+  {
+    if (!loggerStoreRequestSyncAndWait(SET_OPEN_PERIOD_SYNC_TIMEOUT_MS))
+    {
+      return ESP_ERR_INVALID_STATE;
+    }
+
+    //-- The snapshot ran while it waited: the period may have moved on and
+    //-- the key above is stale by now.
+    if (!currentTimeStamp(&timeStamp) || !meterRingKey(&rings[ring], timeStamp, &ringKey))
+    {
+      return ESP_ERR_INVALID_STATE;
+    }
+  }
+
+  if (!pricingHooks.setPeriodAmount(ring, ringKey, kind, euro))
+  {
+    return ESP_FAIL;
+  }
+
+  //-- The corrected bucket reaches storage now: the ring's newest row holds
+  //-- the corrected amount, so a reboot inside the period seeds from it
+  //-- instead of from the amount the correction replaced.
+  if (!loggerStoreRequestSyncAndWait(SET_OPEN_PERIOD_SYNC_TIMEOUT_MS))
+  {
+    return ESP_FAIL;
+  }
+
+  return ESP_OK;
+}

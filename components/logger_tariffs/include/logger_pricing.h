@@ -86,6 +86,19 @@ bool loggerTariffsPricingTakeClosedBucket(loggerMeterRing_t ring, loggerStorePer
 bool loggerTariffsPricingGetOpenBucket(loggerMeterRing_t ring, uint64_t key,
                                        loggerStorePeriodBucket* out);
 
+//-- Replaces one amount of the open bucket of one ring's period with the
+//-- given value; the other two amounts keep what they hold (false when the
+//-- ring holds no pricing state). The period the bucket accumulates is the
+//-- one named by key: a bucket of another period is closed for the store
+//-- first, so correcting across a period boundary hands the previous period
+//-- over instead of rewriting it. The engine holds the amounts of the period
+//-- that is accumulating now and the store mirrors them into the ring's
+//-- newest row every minute, which is why an amount priced wrongly cannot be
+//-- repaired by editing that row. Thread-safe: the store task and the console
+//-- task call it while the pricing task writes.
+bool loggerTariffsPricingSetOpenBucketAmount(loggerMeterRing_t ring, uint64_t key,
+                                             loggerStorePeriodAmountKind_t kind, double euro);
+
 //-- --------------------------------------------------------------------------
 //-- Auxiliary billing layer (pricing.aux)
 //-- --------------------------------------------------------------------------

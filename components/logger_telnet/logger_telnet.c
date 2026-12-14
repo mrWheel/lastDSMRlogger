@@ -14,7 +14,9 @@
 //-- sync (commits all ring files at once), restart (first synchronises the
 //-- ring files and then reboots the device) and zerocounters (sets the
 //-- accepted, rejected, sent and boot counters to zero), all after a typed
-//-- confirmation). The verbose {0,1,2,3} command sets
+//-- confirmation), and bucketfix (replaces one amount of a ring's open
+//-- period and commits the ring files right after). The verbose {0,1,2,3}
+//-- command sets
 //-- the reporting level at which the background event lines the store, MQTT
 //-- and API paths send through the control arbiter reach the console (at
 //-- level 3 the arbiter additionally mirrors the serial console log into the
@@ -46,6 +48,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -193,9 +196,9 @@ static char pendingQuestion[TELNET_LINE_MAX];
 //-- (raw for the raw telegram dump, ringfile and exit as older spellings)
 //-- so a shortened word can name them too.
 static const char* const telnetCommands[] = {
-    "help",     "status",   "version",    "telegram", "raw",      "power",
-    "showring", "ringfile", "filesystem", "settings", "populate", "quit",
-    "exit",     "ring2csv", "sync",       "verbose",  "restart",  "zerocounters",
+    "help",     "status",     "version",  "telegram",     "raw",       "power", "showring",
+    "ringfile", "filesystem", "settings", "populate",     "quit",      "exit",  "ring2csv",
+    "sync",     "verbose",    "restart",  "zerocounters", "bucketfix",
 };
 
 //-- The option words of the commands that take them: the unique leading-part
@@ -207,6 +210,7 @@ static const char* const ringSelections[] = {"hours", "days", "months"};
 static const char* const populateModeNames[] = {"overwrite", "update"};
 static const char* const verboseLevelNames[] = {"0", "1", "2", "3"};
 static const char* const statusForms[] = {"short", "long"};
+static const char* const amountKinds[] = {"import", "export", "gas"};
 
 //-- The printf-style session writer is defined further down, the device
 //-- state block (part of the status command) further up than its user.
@@ -607,14 +611,19 @@ static void printHelp(int fd)
   //-- The verbose line carries the reporting level currently set, so the
   //-- command list doubles as the current setting ("verbose 2 {0,1,2,3}").
   telnetPrintf(fd, "  verbose %d {0,1,2,3}\r\n", (int)loggerControlVerboseLevel());
-  telnetSendText(fd, "                     0 no debug lines, 1 events + errors,\r\n"
-                     "                     2 + telegram related, 3 + info + warnings\r\n"
-                     "                     (3 also mirrors the serial console log)\r\n"
-                     "  restart            synchronise the ring files and reboot the device\r\n"
-                     "                     (asks for confirmation)\r\n"
-                     "  zerocounters       set the accepted, rejected, sent and boot counters\r\n"
-                     "                     to zero (asks for confirmation)\r\n"
-                     "  quit               close this session\r\n\n");
+  telnetSendText(fd,
+                 "                     0 no debug lines, 1 events + errors,\r\n"
+                 "                     2 + telegram related, 3 + info + warnings\r\n"
+                 "                     (3 also mirrors the serial console log)\r\n"
+                 "  restart            synchronise the ring files and reboot the device\r\n"
+                 "                     (asks for confirmation)\r\n"
+                 "  zerocounters       set the accepted, rejected, sent and boot counters\r\n"
+                 "                     to zero (asks for confirmation)\r\n"
+                 "  bucketfix          replace one amount of a ring's open period with a\r\n"
+                 "                     value (bucketfix months gas 63.19); the ring files\r\n"
+                 "                     are committed right after, so the correction survives\r\n"
+                 "                     a reboot inside the period\r\n"
+                 "  quit               close this session\r\n\n");
 }
 
 //-- Human-readable name of an esp_reset_reason_t value: the reason the last
@@ -2187,6 +2196,23 @@ static void handleTab(int fd, char* line, size_t* linePos)
           return;
         }
       }
+      else if (strcmp(command, "bucketfix") == 0)
+      {
+        if (wordIndex == 1u)
+        {
+          tableNames = ringSelections;
+          tableNameCount = sizeof ringSelections / sizeof ringSelections[0];
+        }
+        else if (wordIndex == 2u)
+        {
+          tableNames = amountKinds;
+          tableNameCount = sizeof amountKinds / sizeof amountKinds[0];
+        }
+        else
+        {
+          return; //-- the euro value is typed, not completed
+        }
+      }
       else
       {
         return;
@@ -2286,6 +2312,55 @@ static void handleTab(int fd, char* line, size_t* linePos)
   //-- Only the typed part of the buffer: the bytes behind the cursor are
   //-- stale from earlier, longer lines.
   telnetSend(fd, line, *linePos);
+}
+
+//-- The largest amount the bucketfix command accepts, in EUR. The period
+//-- amounts of a ring are tens of EUR; the bound only refuses a typo with
+//-- far too many digits.
+#define BUCKET_FIX_MAX_EURO 100000.0
+
+//-- Maps the canonical amount word resolveOption returned to its kind; the
+//-- order of amountKinds is the order of the enum's values.
+static loggerStorePeriodAmountKind_t bucketFixAmountKind(const char* kind)
+{
+  for (size_t index = 0u; index < (sizeof amountKinds / sizeof amountKinds[0]); index++)
+  {
+    if (strcmp(amountKinds[index], kind) == 0)
+    {
+      return (loggerStorePeriodAmountKind_t)index;
+    }
+  }
+
+  return LOGGER_STORE_AMOUNT_IMPORT;
+}
+
+//-- Applies the bucketfix command: parses the typed euro value and asks the
+//-- store to replace that one amount of the ring's open period. The store
+//-- commits the ring files afterwards, so the corrected amount reaches
+//-- storage and a reboot inside the period continues from it.
+static void applyBucketFix(int fd, loggerMeterRing_t ring, loggerStorePeriodAmountKind_t kind,
+                           const char* amountText)
+{
+  char* end = NULL;
+  double euro = strtod(amountText, &end);
+
+  if ((end == amountText) || ((*end != '\0') && !isspace((unsigned char)*end)) || !isfinite(euro) ||
+      (fabs(euro) > BUCKET_FIX_MAX_EURO))
+  {
+    telnetPrintf(fd, "unknown amount '%s' - use a number like 63.19\r\n", amountText);
+    return;
+  }
+
+  esp_err_t outcome = loggerStoreSetOpenPeriodAmount(ring, kind, euro);
+
+  if (outcome != ESP_OK)
+  {
+    telnetPrintf(fd, "bucketfix failed: %s\r\n", esp_err_to_name(outcome));
+    return;
+  }
+
+  telnetPrintf(fd, "\r\n%s %s set to %.2f EUR, ring files committed\r\n", loggerStoreRingName(ring),
+               amountKinds[(int)kind], euro);
 }
 
 //-- Handles one complete command line. Returns false when the session must
@@ -2756,6 +2831,49 @@ static bool handleLine(int fd, char* line)
     telnetPrintf(fd,
                  "\r\nzero the accepted, rejected, sent and boot counters? are you sure (N/y)? ");
     return true; //-- the answer replaces the next prompt
+  }
+  else if (strcmp(command, "bucketfix") == 0)
+  {
+    //-- The first word picks the ring, the second the amount of its open
+    //-- period and the third the value that amount takes. The open period is
+    //-- the one the logger rewrites every minute, so the correction goes into
+    //-- the pricing engine's bucket and the store commits it from there.
+    char* cursor = (arguments != NULL) ? arguments : (char*)"";
+    char* ringText = nextArgument(&cursor);
+    char* kindText = nextArgument(&cursor);
+    loggerMeterRing_t ring = LOGGER_RING_HOURS;
+
+    if ((ringText == NULL) || (kindText == NULL))
+    {
+      telnetPrintf(fd, "usage: bucketfix {hours|days|months} {import|export|gas} <euro>\r\n");
+    }
+    else if (!resolveRing(fd, ringText, &ring))
+    {
+      //-- resolveRing reported the unknown or ambiguous ring.
+    }
+    else
+    {
+      const char* kind = resolveOption(fd, kindText, amountKinds,
+                                       sizeof amountKinds / sizeof amountKinds[0], "amount");
+
+      if (kind == NULL)
+      {
+        //-- resolveOption reported the unknown or ambiguous amount.
+      }
+      else
+      {
+        char* amountText = trimSpaces(cursor);
+
+        if (amountText[0] == '\0')
+        {
+          telnetPrintf(fd, "usage: bucketfix {hours|days|months} {import|export|gas} <euro>\r\n");
+        }
+        else
+        {
+          applyBucketFix(fd, ring, bucketFixAmountKind(kind), amountText);
+        }
+      }
+    }
   }
   else if (strcmp(command, "filesystem") == 0)
   {
