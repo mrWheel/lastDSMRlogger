@@ -13,7 +13,7 @@
 //-- back into NVS),
 //-- sync (commits all ring files at once), restart (first synchronises the
 //-- ring files and then reboots the device) and zerocounters (sets the
-//-- accepted, rejected, sent and boot counters to zero), all after a typed
+//-- accepted, rejected, sent, boot and mqtt counters to zero), all after a typed
 //-- confirmation), and bucketfix (replaces one amount of a ring's open
 //-- period and commits the ring files right after). The verbose {0,1,2,3}
 //-- command sets
@@ -617,8 +617,8 @@ static void printHelp(int fd)
                  "                     (3 also mirrors the serial console log)\r\n"
                  "  restart            synchronise the ring files and reboot the device\r\n"
                  "                     (asks for confirmation)\r\n"
-                 "  zerocounters       set the accepted, rejected, sent and boot counters\r\n"
-                 "                     to zero (asks for confirmation)\r\n"
+                 "  zerocounters       set the accepted, rejected, sent, boot and mqtt\r\n"
+                 "                     counters to zero (asks for confirmation)\r\n"
                  "  bucketfix          replace one amount of a ring's open period with a\r\n"
                  "                     value (bucketfix months gas 63.19); the ring files\r\n"
                  "                     are committed right after, so the correction survives\r\n"
@@ -2476,7 +2476,8 @@ static bool handleLine(int fd, char* line)
     {
       loggerReceiverZeroCounters();
       bootCountZero();
-      telnetPrintf(fd, "\r\nthe accepted, rejected, sent and boot counters are zeroed\r\n");
+      loggerMqttZeroCounters();
+      telnetPrintf(fd, "\r\nthe accepted, rejected, sent, boot and mqtt counters are zeroed\r\n");
     }
     else
     {
@@ -2828,8 +2829,8 @@ static bool handleLine(int fd, char* line)
     //-- asks for a typed confirmation; the answer block above takes it.
     zeroAwaitingConfirm = true;
     loggerControlConsoleSetPrompt(NULL);
-    telnetPrintf(fd,
-                 "\r\nzero the accepted, rejected, sent and boot counters? are you sure (N/y)? ");
+    telnetPrintf(fd, "\r\nzero the accepted, rejected, sent, boot and mqtt counters? "
+                     "are you sure (N/y)? ");
     return true; //-- the answer replaces the next prompt
   }
   else if (strcmp(command, "bucketfix") == 0)

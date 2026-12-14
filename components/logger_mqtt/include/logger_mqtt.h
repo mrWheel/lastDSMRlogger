@@ -49,7 +49,7 @@ bool loggerMqttIsConnected(void);
 //-- connected to the broker right now, how many telegram documents the
 //-- client has published since boot and how many complete messages it has
 //-- received on the tariff topic since boot (both counts start at zero at
-//-- a reboot).
+//-- a reboot and at a zerocounters).
 typedef struct
 {
   uint32_t intervalSeconds;
@@ -61,6 +61,12 @@ typedef struct
 //-- Copies a consistent publication status snapshot into status (leaving it
 //-- zeroed when none can be read). Safe from any task.
 void loggerMqttGetStatus(loggerMqttStatus* status);
+
+//-- Sets the published and received counters back to zero (the telnet
+//-- zerocounters command): both running totals are cleared and counting
+//-- simply continues from zero; a reboot would have started at zero too.
+//-- Safe from any task.
+void loggerMqttZeroCounters(void);
 
 //-- The MQTT client also carries the dynamic tariff ingestion path: while
 //-- a broker is named (even with the broadcast interval at zero) the client
