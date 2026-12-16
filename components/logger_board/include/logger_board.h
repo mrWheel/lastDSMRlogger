@@ -111,7 +111,6 @@ void loggerBoardShowScreen(const char* screen);
 void loggerBoardShowParserVersion(const char* version);
 
 //-- Notes an accepted telegram on the P1 input as a boot log line.
-void loggerBoardNoteTelegram(uint32_t sequence);
 
 //-- Registers the callback the AUX restart gesture runs (issue #23): one
 //-- long AUX press arms the gesture and a short or medium press within a

@@ -63,8 +63,10 @@ What the logger offers, in short — every topic is covered in its own section:
   (section 6);
 - **On-device TFT panel** — fourteen user screens (watt bars, per-minute
   import/export history, per-phase import/export with live price boxes,
-  system info and the scrolling log) browsed with the rotary
-  encoder; piggyback-board mode only (section 6);
+  system info and the scrolling log of **serious events only** — a
+  per-telegram line is not logged, the accepted counter rides the status
+  row of every screen) browsed with the rotary encoder; piggyback-board
+  mode only (section 6);
 - **OTA firmware upload** — push a fresh build over the local network, no
   screwdriver needed (section 2);
 - **Wi-Fi provisioning and recovery** — captive-portal first boot and a
