@@ -3533,14 +3533,25 @@ function ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection)
       const bottomM = (fillBottom === null) ? null : Math.round(fillBottom * 1000);
       const steps = fillEnd - first + 1;
 
-      // No three-decimal spread exists when the two correct readings sit
-      // closer than one stored step per gap: those equal readings are the
-      // meter not measurably advancing, and they stay valid.
-      if ((bottomM !== null) && ((topM - bottomM) < (steps + 1)))
+      // A reversed anchor pair (the older reading above the newer one) has
+      // no spread. Equal anchors are the meter not measurably advancing on
+      // this register while another one rose — a valid tariff-period state:
+      // the equal readings stay valid and no edit is entered. Any other
+      // non-negative difference is representable on the stored millivalue
+      // grid: the steps distribute evenly with the rounding remainder, so a
+      // difference too small for one even step still lands as uneven steps
+      // (some rows zero use — a measured zero stays valid).
+      const diffM = (bottomM === null) ? 0 : (topM - bottomM);
+
+      if (diffM < 0)
       {
         status = "thin";
-        reason = "the difference between the two correct readings is too small to spread " +
-                 "over the empty periods";
+        reason = "the older reading sits above the newer one, so the run has no spread";
+      }
+      else if ((bottomM !== null) && (diffM === 0))
+      {
+        status = "thin";
+        reason = "the register stayed equal across the gap (zero use) — the readings stay valid";
       }
       else
       {
@@ -3549,7 +3560,7 @@ function ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection)
         for (let step = 1; step <= steps; step++)
         {
           targets.push((bottomM === null) ? (topM - step)
-                     : (topM - Math.round((topM - bottomM) * step / (steps + 1))));
+                     : (topM - Math.round(diffM * step / (steps + 1))));
         }
 
         // The use edits: entered on the row above each moved reading, so
@@ -3560,7 +3571,7 @@ function ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection)
         {
           const useM = current - targets[row - (first - 1)];
 
-          if ((useM <= 0) || (useM > 99999999))
+          if ((useM < 0) || (useM > 99999999))
           {
             status = "thin";
             reason = "the spread could not be expressed as use on the stored scale";
@@ -3758,14 +3769,50 @@ function ringEditApplyMissedRepairs(snapshot)
   return {cells: cells, skipped: plan.skipped};
 }
 
-// Plans the [Fill gaps] pass over the current draft readings: every run of
-// equal readings ringEditAnalyzeRuns classifies as spreadable is entered
-// as use edits; thin, blocked and unanchored runs are reported with their
-// reason instead of invented. The optional selection is the gap checkbox
-// mask (rows turned off are left empty). Pure — it writes nothing and
-// returns {fills: [run], skipped: [reason]} so the pass is reviewable in
-// tests.
-function ringEditPlanGapFills(snapshot, rebuilt, selection)
+// Contiguous runs of checked rows: the rows the operator put into a spread
+// (the automatic proposal plus whatever they checked on top of it).
+function ringEditCheckedGroups(selection, count)
+{
+  const groups = [];
+
+  if (selection === undefined)
+  {
+    return groups;
+  }
+
+  const checked = selection.checked;
+
+  for (let row = 0; row < count; row++)
+  {
+    if (checked[row] !== true)
+    {
+      continue;
+    }
+
+    if ((groups.length > 0) && (groups[groups.length - 1].end === row - 1))
+    {
+      groups[groups.length - 1].end = row;
+    }
+    else
+    {
+      groups.push({start: row, end: row});
+    }
+  }
+
+  return groups;
+}
+
+// Replaces every checked group no automatic run covers: per channel the
+// readings inside the group are spread between the nearest unchecked
+// readings above and below it — the trustworthy anchors outside the rows
+// the operator declared wrong. Equal anchors overwrite the group with the
+// anchor value (the corrupted rows carry the anchor reading, flat — zero
+// use); a positive difference spreads evenly with the rounding remainder; a
+// reversed anchor pair or a locked/missing anchor is reported per channel,
+// never invented. The use edits enter on the row above each moved reading,
+// the same shape the run spreads produce. Pure — it reads the draft values
+// and writes nothing.
+function ringEditPlanCheckedRegions(snapshot, rebuilt, groups)
 {
   const count = snapshot.records.length;
   const digits = RINGS[snapshot.ring].digits;
@@ -3794,11 +3841,176 @@ function ringEditPlanGapFills(snapshot, rebuilt, selection)
       continue;
     }
 
+    groups.forEach((group) =>
+    {
+      const top = group.start - 1;
+      const bottom = group.end + 1;
+      const range = formatRingKey(snapshot.records[group.start].key, digits) + ".." +
+                    formatRingKey(snapshot.records[group.end].key, digits);
+
+      if (top < 0)
+      {
+        skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
+                     ": no correct reading above the checked rows");
+        return;
+      }
+
+      if (ringEditIsLockedRow(snapshot, top))
+      {
+        skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
+                     ": the spread would touch the locked newest (open-period) record");
+        return;
+      }
+
+      if (bottom > count - 1)
+      {
+        skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
+                     ": no correct reading below the checked rows");
+        return;
+      }
+
+      const topM = Math.round(values[top] * 1000);
+      const bottomM = Math.round(values[bottom] * 1000);
+      const diffM = topM - bottomM;
+      const steps = group.end - group.start + 1;
+
+      if (diffM < 0)
+      {
+        skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
+                     ": the older reading sits above the newer one, so the region has no spread");
+        return;
+      }
+
+      const targets = [];
+
+      for (let step = 1; step <= steps; step++)
+      {
+        targets.push(topM - Math.round(diffM * step / (steps + 1)));
+      }
+
+      const cells = [];
+      let current = topM;
+      let broken = false;
+
+      for (let row = top; row <= group.end - 1; row++)
+      {
+        const useM = current - targets[row - top];
+
+        if ((useM < 0) || (useM > 99999999))
+        {
+          skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
+                       ": the spread could not be expressed as use on the stored scale");
+          broken = true;
+          break;
+        }
+
+        cells.push({row: row, use: useM / 1000});
+        current = targets[row - top];
+      }
+
+      if (!broken)
+      {
+        fills.push({channel: channel, first: group.start, start: group.start,
+                    end: group.end, status: "filled", reason: "", cells: cells});
+      }
+    });
+  }
+
+  return {fills: fills, skipped: skipped};
+}
+
+// Plans the [Fill gaps] pass over the current draft readings: every run of
+// equal readings ringEditAnalyzeRuns classifies as spreadable is entered
+// as use edits; thin, blocked and unanchored runs are reported with their
+// reason instead of invented. Checked groups no run covers are replaced by
+// the per-channel spread between the trustworthy rows outside them
+// (ringEditPlanCheckedRegions). The optional selection is the gap checkbox
+// mask (rows turned off are left empty). Pure — it writes nothing and
+// returns {fills: [run], skipped: [reason]} so the pass is reviewable in
+// tests.
+function ringEditPlanGapFills(snapshot, rebuilt, selection)
+{
+  const count = snapshot.records.length;
+  const digits = RINGS[snapshot.ring].digits;
+  const fills = [];
+  const skipped = [];
+
+  const groups = ringEditCheckedGroups(selection, count);
+
+  //-- Only the groups the operator checked on top of the automatic
+  //-- proposal join the region spreads; the groups the proposal made
+  //-- itself keep the run and missed spreads above.
+  const auto = (selection !== undefined) ? selection.auto : undefined;
+  const regionGroups = groups.filter((group) =>
+  {
+    if (auto === undefined)
+    {
+      return true;
+    }
+
+    for (let row = group.start; row <= group.end; row++)
+    {
+      if (auto[row] !== true)
+      {
+        return true;
+      }
+    }
+
+    return false;
+  });
+
+  const inRegion = (row) =>
+  {
+    for (const group of regionGroups)
+    {
+      if ((row >= group.start) && (row <= group.end))
+      {
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+  {
+    const values = rebuilt.readings.map((row) => row[channel]);
+
+    // A channel that never advances records no use at all: it reads as
+    // unavailable and there is nothing to spread.
+    let advances = false;
+
+    for (let index = 1; index < count; index++)
+    {
+      if (values[index] !== values[0])
+      {
+        advances = true;
+        break;
+      }
+    }
+
+    if (!advances)
+    {
+      continue;
+    }
+
     ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection).forEach((run) =>
     {
       if ((run.status === "filled") || (run.status === "minDescent"))
       {
-        fills.push(run);
+        //-- A run the checked groups already cover belongs to the region
+        //-- spread; the runs keep the rows they own.
+        let covered = false;
+
+        for (let row = run.first; row <= run.end; row++)
+        {
+          covered = covered || inRegion(row);
+        }
+
+        if (!covered)
+        {
+          fills.push(run);
+        }
       }
       else if (run.reason !== "")
       {
@@ -3811,11 +4023,31 @@ function ringEditPlanGapFills(snapshot, rebuilt, selection)
 
   //-- The runs of missed records (no telegram arrived: the record carries
   //-- neither Tariff 1 nor Tariff 2 for Import nor Export) join the plan
-  //-- with their own spread or carry-forward cells.
+  //-- with their own spread or carry-forward cells — unless a checked
+  //-- group covers them (the region spread replaces them).
   const missed = ringEditPlanMissedFills(snapshot, rebuilt, selection);
 
-  missed.fills.forEach((fill) => fills.push(fill));
+  missed.fills.forEach((fill) =>
+  {
+    let covered = false;
+
+    fill.cells.forEach((cell) =>
+    {
+      covered = covered || inRegion(cell.row + 1);
+    });
+
+    if (!covered)
+    {
+      fills.push(fill);
+    }
+  });
+
   missed.skipped.forEach((reason) => skipped.push(reason));
+
+  const regions = ringEditPlanCheckedRegions(snapshot, rebuilt, regionGroups);
+
+  regions.fills.forEach((fill) => fills.push(fill));
+  regions.skipped.forEach((reason) => skipped.push(reason));
 
   return {fills: fills, skipped: skipped};
 }
@@ -3935,6 +4167,11 @@ function ringEditDetectGaps(snapshot)
 {
   const count = snapshot.records.length;
   const checked = new Array(count).fill(undefined);
+
+  //-- The rows the automatic proposal checked itself: a group built only
+  //-- from those keeps the run/missed spreads; a group with a row the
+  //-- operator checked on top joins the region spreads instead.
+  const auto = new Array(count).fill(false);
   const stored = {readings: snapshot.records.map((record) => record.readings.slice())};
 
   for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
@@ -3965,6 +4202,7 @@ function ringEditDetectGaps(snapshot)
         for (let row = run.first; row <= run.end; row++)
         {
           checked[row] = true;
+          auto[row] = true;
         }
       }
     });
@@ -3977,10 +4215,11 @@ function ringEditDetectGaps(snapshot)
     if (ringEditIsMissedRecord(snapshot.records[index]))
     {
       checked[index] = true;
+      auto[index] = true;
     }
   }
 
-  return {checked: checked};
+  return {checked: checked, auto: auto};
 }
 
 // One gap checkbox changed. Turning a box off also turns off every older
@@ -4855,22 +5094,23 @@ function renderRingEditorTable()
       keyTooltip = (keyTooltip === "") ? missedNote : (keyTooltip + " — " + missedNote);
     }
 
-    //-- Gap selection column before the period key: a box on every empty
-    //-- period [Fill gaps] would move (on until the operator turns it off),
-    //-- nothing on the rows the pass never touches.
+    //-- Gap selection column before the period key: a box on every row the
+    //-- spread can move (the locked newest record and the oldest baseline
+    //-   row have none); the automatic proposal arrives checked, every
+    //-- other row starts unchecked for the operator to put in herself.
     const gapCell = document.createElement("td");
     gapCell.className = "ringEditGapCell";
 
-    if (selection.checked[index] !== undefined)
+    if ((index > 0) && (index < count - 1))
     {
       const box = document.createElement("input");
       box.type = "checkbox";
       box.className = "ringEditGapCheck";
       box.checked = (selection.checked[index] === true);
       box.disabled = ringEditor.saving || ringEditor.busy;
-      box.title = "empty period (the readings do not advance on from the row below): keep the " +
-                  "box on to include it in [Fill gaps]; turning it off also turns off the " +
-                  "older empty periods below it";
+      box.title = "include this period in [Fill gaps]: the checked rows are spread between " +
+                  "the nearest correct readings above and below them (an equal register stays " +
+                  "equal, zero use); turning a box off also turns off the older rows below it";
       box.addEventListener("change", () =>
       {
         ringEditGapToggled(index, box.checked);
