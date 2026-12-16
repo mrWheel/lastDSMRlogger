@@ -539,7 +539,7 @@ def command_flow(host, before_path, after_path):
         client.evaluate("document.querySelector('#ringEditFillGaps').click()")
         after = client.wait_for(
             "(() => { const text = document.querySelector('#ringEditState').textContent;"
-            "return /Distributed|No gaps|could not run/.test(text) ? text : undefined; })()",
+            "return /Repaired|No repairable|could not run/.test(text) ? text : undefined; })()",
             timeout=30)
         client.wait_for("(document.querySelector('#waitingModal') || {}).hidden === true",
                         timeout=30)
