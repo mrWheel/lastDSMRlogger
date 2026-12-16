@@ -1500,6 +1500,21 @@ static esp_err_t iniApplyScheduleFrom(loggerSettingsConfig* config, size_t sched
   return ESP_OK;
 }
 
+//-- The problem the last ini import stopped at: section, key and line, so
+//-- the console can name what a hand-edited or foreign document got wrong
+//(issue #19). Empty when the import did not fail inside the line walk.
+static char importProblem[128];
+
+void loggerSettingsLastImportProblem(char* out, size_t outSize)
+{
+  if ((out == NULL) || (outSize == 0))
+  {
+    return;
+  }
+
+  snprintf(out, outSize, "%s", importProblem);
+}
+
 //-- Applies one "key = value" line of the named section to the candidate
 //-- configuration. An unknown key or a malformed value aborts the load: a
 //-- typo in a hand-edited file must not silently keep the stored value.
@@ -1920,6 +1935,7 @@ static esp_err_t iniApplyLines(char* text, loggerSettingsConfig* candidate, uint
 {
   *outFields = 0u;
   *outLine = 0u;
+  importProblem[0] = '\0';
 
   esp_err_t result = ESP_OK;
   uint32_t applied = 0u;
@@ -1966,6 +1982,8 @@ static esp_err_t iniApplyLines(char* text, loggerSettingsConfig* candidate, uint
 
       if ((section[0] == '\0') || !iniIsKnownSection(section))
       {
+        snprintf(importProblem, sizeof importProblem, "unknown section '%s' at line %u",
+                 (section[0] != '\0') ? section : "(empty)", (unsigned)lineNumber);
         result = ESP_ERR_NOT_FOUND;
         break;
       }
@@ -2005,6 +2023,17 @@ static esp_err_t iniApplyLines(char* text, loggerSettingsConfig* candidate, uint
       {
         applied++;
       }
+      else if (result == ESP_ERR_NOT_FOUND)
+      {
+        snprintf(importProblem, sizeof importProblem, "unknown key '%s' in section '%s' at line %u",
+                 key, section, (unsigned)lineNumber);
+      }
+      else
+      {
+        snprintf(importProblem, sizeof importProblem,
+                 "malformed value for '%s' in section '%s' at line %u", key, section,
+                 (unsigned)lineNumber);
+      }
     }
 
     line = next;
@@ -2023,6 +2052,7 @@ esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFi
   }
 
   *outFields = 0u;
+  importProblem[0] = '\0';
 
   FILE* file = fopen(absolutePath, "rb");
 
