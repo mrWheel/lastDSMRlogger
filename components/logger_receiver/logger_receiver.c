@@ -1264,8 +1264,6 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
       xTaskNotifyGive(counterTaskHandle);
     }
 
-    loggerBoardNoteTelegram(stagingRecord->meta.sequence);
-
     //-- The TFT power panel becomes the primary screen with the first
     //-- accepted telegram: signed per-phase and total watts, phase
     //-- currents and voltages and the meter date/time.

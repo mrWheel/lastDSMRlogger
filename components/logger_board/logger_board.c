@@ -431,6 +431,27 @@ static void drawLine(uint8_t row, const char* text)
 
   tft_ec11_draw_text_px(BOARD_LEFT_X, (int)(row * BOARD_LINE_PITCH), line, BOARD_BOOT_LOG_FONT_PX,
                         TFT_EC11_BLACK, TFT_EC11_WHITE);
+
+  //-- The text engine paints only the cells of the text it draws, so the
+  //-- tail of a longer previous line would stay on the glass beside a
+  //-- shorter one (issue #24). Clear the remainder of the row - from the
+  //-- end of the new text to the panel's right edge - with the log's
+  //-- background: a partial clear per row, never a full repaint.
+  int advance = fontAdvancePx(BOARD_BOOT_LOG_FONT_PX);
+  int textEnd = BOARD_LEFT_X + chars * advance;
+  int right = (int)tft_ec11_width();
+  int y = (int)(row * BOARD_LINE_PITCH);
+  int height = BOARD_LINE_PITCH;
+
+  if ((textEnd < right) && (y + height > (int)tft_ec11_height()))
+  {
+    height = (int)tft_ec11_height() - y;
+  }
+
+  if ((textEnd < right) && (height > 0))
+  {
+    tft_ec11_fill_rect(textEnd, y, right - textEnd, height, TFT_EC11_BLACK);
+  }
 }
 
 //-- Draws the scrolling boot log: as many of the newest lines as fit the
@@ -2443,13 +2464,6 @@ void loggerBoardShowParserVersion(const char* version)
   char line[BOARD_TEXT_MAX];
   snprintf(line, sizeof line, "parser : %s", (version != NULL) ? version : "");
   bootLogAppend(line, false);
-}
-
-void loggerBoardNoteTelegram(uint32_t sequence)
-{
-  char line[BOARD_TEXT_MAX];
-  snprintf(line, sizeof line, "p1     : telegram %lu accepted", (unsigned long)sequence);
-  bootLogAppend(line, true);
 }
 
 void loggerBoardWifiPortal(const char* apSsid, const char* url)
