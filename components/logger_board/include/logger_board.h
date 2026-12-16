@@ -113,6 +113,13 @@ void loggerBoardShowParserVersion(const char* version);
 //-- Notes an accepted telegram on the P1 input as a boot log line.
 void loggerBoardNoteTelegram(uint32_t sequence);
 
+//-- Registers the callback the AUX restart gesture runs (issue #23): one
+//-- long AUX press arms the gesture and a short or medium press within a
+//-- few seconds completes it; the board task then calls this callback so
+//-- the application can synchronise the ring files and reboot. Register
+//-- once at boot; NULL (the default) keeps the gesture inert.
+void loggerBoardSetGestureRestartCallback(void (*callback)(void));
+
 //-- Notes that the captive portal is active as boot log lines: the setup
 //-- state, the access point to join (apSsid) and the URL to open. A longer
 //-- access point name wraps into the rows below instead of being clipped.

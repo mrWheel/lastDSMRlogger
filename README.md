@@ -678,7 +678,12 @@ screens one by one and wraps — `PHASE LOAD` → `ACTUAL` → `PHASE 1` →
 `PHASE 2` →
 `PHASE 3` → `TOTAL` → `SYSTEM INFO (Reception)` → `SYSTEM INFO (Meter &
 net)` → `SYSTEM INFO (Device)` → `SYSTEM INFO (Mqtt)` and back. The **AUX button** never
-switches a screen: it only lights a panel the idle timeout has darkened.
+switches a screen: it only lights a panel the idle timeout has darkened —
+and it carries the physical **restart gesture**: one long AUX press arms
+it, a short or medium press within about three seconds completes it — the
+ring files synchronise first (bounded, like the telnet `restart`) and the
+device reboots; a long press on its own does nothing extra, so an ordinary
+hold never restarts the logger.
 After the idle display timeout — the *Display timeout (minutes)* field
 (1..60) of the Display section of the Settings view — with no physical
 button action the backlight goes off; every event on any button (encoder

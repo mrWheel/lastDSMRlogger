@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.2.7";
+static const char* PROG_VERSION = "v1.2.8";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1034,6 +1034,22 @@ static void onWifiPortalStart(void)
               WIFI_PROV_AP_SSID);
 }
 
+//-- The AUX restart gesture (issue #23): one long AUX press arms it and a
+//-- short or medium press within a few seconds completes it; the board task
+//-- calls this callback with the gesture completed. The ring files
+//-- synchronise first (bounded, like the telnet restart) and then the
+//-- device reboots.
+static void onAuxGestureRestart(void)
+{
+  LOGGER_LOGW(tag, "AUX gesture completed: restarting the device, ring files synchronise first");
+  loggerBoardBootLog("aux gesture: restart");
+
+  loggerStoreRequestSyncAndWait(10000);
+
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  esp_restart();
+}
+
 static void wifiTask(void* argument)
 {
   (void)argument;
@@ -1478,6 +1494,10 @@ void app_main(void)
   bool displayEnabled = haveSettings ? settings.displayEnabled : true;
 
   loggerBoardSetEnabled(true);
+
+  //-- The AUX button carries the physical restart gesture (issue #23): the
+  //-- board task completes the gesture and calls the callback above.
+  loggerBoardSetGestureRestartCallback(onAuxGestureRestart);
 
   //-- The scrolling boot log starts with the firmware identity line; from
   //-- here every boot step appends one line until the first telegram takes

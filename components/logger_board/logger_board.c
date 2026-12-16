@@ -131,6 +131,12 @@ static const char* tag = "loggerBoard";
 //-- stay out of the log while the pause runs.
 #define BOARD_BOOT_PAUSE_MS 5000
 
+//-- The restart gesture (issue #23): one long AUX press arms it and a short
+//-- or medium AUX press within this window completes it - the callback
+//-- synchronises the ring files and reboots the device. A long press alone
+//-- arms nothing that survives the window, so a single hold never restarts.
+#define BOARD_AUX_GESTURE_WINDOW_MS 3000
+
 #define BOARD_TEXT_MAX 48
 
 //-- The encoder and AUX-button task renders every screen on its own stack
@@ -332,6 +338,12 @@ typedef struct
   BoardScreen currentScreen;
   bool screenOn;
   TickType_t lastActivityTick;
+
+  //-- The restart gesture (issue #23): the tick of the last long AUX press
+  //-- that armed it (0 = not armed) and the callback the application
+  //-- registered for the completed gesture. Both are board-task state.
+  TickType_t auxGestureTick;
+  void (*gestureRestartCallback)(void);
 
   //-- A redraw was requested by an external caller (a new boot line string,
   //-- a power snapshot or a rotation change); the board task renders it on
@@ -1985,25 +1997,70 @@ static void wakeScreen(void)
   board.redrawRequested = false;
 }
 
-//-- Input handling: the rotary encoder is the only means to walk through
-//-- all screens one by one. The AUX button never switches a screen (it is
-//-- reserved for leaving a future menu). While the panel is dark every
-//-- event — an encoder turn, the encoder button and the AUX button —
-//-- lights it again. Every event on any button, lit or dark, restarts the
-//-- idle time-out. Events only act once the power screens have taken the
-//-- display over.
-static void handleBoardEvent(const tft_ec11_event_t* event)
+//-- Registers the callback the AUX restart gesture runs (issue #23): one
+//-- long AUX press arms the gesture and a short or medium press within
+//-- BOARD_AUX_GESTURE_WINDOW_MS completes it; the board task then calls
+//-- this callback so the application can synchronise the ring files and
+//-- reboot. Register once at boot; NULL (the default) keeps the gesture
+//-- inert.
+void loggerBoardSetGestureRestartCallback(void (*callback)(void))
 {
-  if (!board.panelActive)
+  if (!boardEnsurePrepared())
   {
     return;
   }
 
+  board.gestureRestartCallback = callback;
+}
+
+//-- Input handling: the rotary encoder is the only means to walk through
+//-- all screens one by one. The AUX button never switches a screen; it
+//-- carries the restart gesture (issue #23): one long AUX press arms it
+//-- and a short or medium AUX press within the window completes it — the
+//-- registered callback synchronises the ring files and reboots. While the
+//-- panel is dark every event — an encoder turn, the encoder button and
+//-- the AUX button — lights it again. Every event on any button, lit or
+//-- dark, restarts the idle time-out. Navigation acts once the power
+//-- screens have taken the display over; the gesture works at any time.
+static void handleBoardEvent(const tft_ec11_event_t* event)
+{
   xSemaphoreTake(board.mutex, portMAX_DELAY);
 
   //-- Any physical button action restarts the idle time-out, whether the
   //-- panel is lit or already dark.
   board.lastActivityTick = xTaskGetTickCount();
+
+  if (event->type == TFT_EC11_EVENT_AUX_BUTTON)
+  {
+    if (event->press == TFT_EC11_PRESS_LONG)
+    {
+      //-- The long press arms the gesture; on its own it does nothing.
+      board.auxGestureTick = xTaskGetTickCount();
+    }
+    else if ((board.auxGestureTick != 0) && ((xTaskGetTickCount() - board.auxGestureTick) <=
+                                             pdMS_TO_TICKS(BOARD_AUX_GESTURE_WINDOW_MS)))
+    {
+      void (*callback)(void);
+
+      board.auxGestureTick = 0;
+      callback = board.gestureRestartCallback;
+
+      xSemaphoreGive(board.mutex);
+
+      if (callback != NULL)
+      {
+        callback();
+      }
+
+      return;
+    }
+  }
+
+  if (!board.panelActive)
+  {
+    xSemaphoreGive(board.mutex);
+    return;
+  }
 
   //-- Dark panel: every event — an encoder turn, a press of the encoder
   //-- button or a press of the AUX button — lights it again; the event
