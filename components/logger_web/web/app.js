@@ -3352,14 +3352,283 @@ function ringEditIsLockedRow(snapshot, index)
 // older reading stored the same value (the gap itself) or sits exactly one
 // 0.001 below it — the creep a device outage leaves behind, where the logger
 // could not reach the meter and the period only advanced by the smallest
-// representable step. The two read the same to [Fill gaps]: periods the
-// meter never measurably advanced through.
-function ringEditGapPair(values, index)
-{
-  const newerM = Math.round(values[index] * 1000);
-  const olderM = Math.round(values[index + 1] * 1000);
+// --------------------------------------------------------------------------
+// Well-formed-ring repair model (issue #28)
+//
+// A well-formed ring (the months.rfs model) runs sequential keys, monotonic
+// cumulative readings per register, non-negative plausible use, and amounts
+// filled for every row with use. The classifier walks each channel's chain
+// from the newest row and marks every record:
+//   trusted     — on the monotonic chain (step to the nearest trusted newer
+//                 row within 0..cap, the cap per ring kind)
+//   missing     — inside a zero run between non-zero rows (no telegram
+//                 arrived: the record carries nothing)
+//   unavailable — inside a zero run at either end of the channel (the
+//                 register did not exist or was off there)
+//   suspect     — broke the chain (negative step or implausibly large)
+// Contiguous runs of suspect+missing records are the repair regions: each is
+// spread per channel between the nearest trusted readings above and below
+// (equal anchors come out flat — the valid state in which one register held
+// while another rose), and the repaired rows' amounts are recomputed from
+// the repaired use times the fixed tariff prices.
+const RING_PLAUSIBILITY_CAP = {
+  hours: {elec: 100, gas: 10},
+  days: {elec: 1000, gas: 100},
+  months: {elec: 3000, gas: 300},
+};
 
-  return (olderM === newerM) || (olderM === (newerM - 1));
+//-- The smallest plausible step per ring kind: the median-cap walk never
+//-- drops below it, so a channel that legitimately sits at zero steps
+//-- (a flat register) keeps its real jumps.
+const RING_PLAUSIBILITY_FLOOR = {
+  hours: {elec: 5, gas: 5},
+  days: {elec: 60, gas: 60},
+  months: {elec: 300, gas: 300},
+};
+
+function ringEditClassify(snapshot)
+{
+  const count = snapshot.records.length;
+  const caps = (RING_PLAUSIBILITY_CAP[snapshot.ring] !== undefined)
+    ? RING_PLAUSIBILITY_CAP[snapshot.ring]
+    : RING_PLAUSIBILITY_CAP.hours;
+  const floor = RING_PLAUSIBILITY_FLOOR[snapshot.ring] !== undefined
+    ? RING_PLAUSIBILITY_FLOOR[snapshot.ring]
+    : RING_PLAUSIBILITY_FLOOR.hours;
+  const kind = [];
+  const regions = [];
+
+  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+  {
+    const values = snapshot.records.map((record) => record.readings[channel]);
+    const cap = (channel < 4) ? caps.elec : caps.gas;
+    const base = (channel < 4) ? floor.elec : floor.gas;
+
+    // Zero runs: at either end of the channel they are unavailable, in
+    // between they are missing records.
+    const kinds = new Array(count).fill("suspect");
+    let runStart = -1;
+
+    for (let row = 0; row <= count; row++)
+    {
+      const zero = (row < count) && (values[row] === 0);
+
+      if (zero && (runStart < 0))
+      {
+        runStart = row;
+        continue;
+      }
+
+      if (!zero && (runStart >= 0))
+      {
+        const atEnd = (runStart === 0) || (row - 1 === count - 1);
+
+        for (let index = runStart; index < row; index++)
+        {
+          kinds[index] = atEnd ? "unavailable" : "missing";
+        }
+
+        runStart = -1;
+      }
+    }
+
+    // The plausibility limit for this channel: the floor, raised by twenty
+    // times the median of ALL consecutive steps. The median of every step
+    // (not only the trusted ones) cannot be polluted by a corrupted
+    // neighbourhood: a halved reading reads as one outlier jump against an
+    // otherwise flat channel, so the limit stays at the floor and the jump
+    // breaks the chain instead of becoming the anchor that condemns the
+    // whole older half of the channel.
+    const diffs = [];
+
+    for (let row = 0; row + 1 < count; row++)
+    {
+      diffs.push(Math.abs(values[row] - values[row + 1]));
+    }
+
+    diffs.sort((a, b) => a - b);
+
+    const median = diffs.length > 0 ? diffs[Math.floor(diffs.length / 2)] : 0;
+    const limit = Math.min(cap, Math.max(base, 20 * median));
+
+    // The monotonic chain from the newest row over the trusted rows.
+    let lastTrusted = -1;
+
+    for (let row = 0; row < count; row++)
+    {
+      if (kinds[row] !== "suspect")
+      {
+        continue;
+      }
+
+      if (lastTrusted < 0)
+      {
+        kinds[row] = "trusted";
+        lastTrusted = row;
+        continue;
+      }
+
+      const step = values[lastTrusted] - values[row];
+
+      if ((step >= 0) && (step <= limit))
+      {
+        kinds[row] = "trusted";
+        lastTrusted = row;
+      }
+    }
+
+    kind.push(kinds);
+
+    // Contiguous runs of suspect+missing records are the repair regions.
+    let regionStart = -1;
+
+    for (let row = 0; row < count; row++)
+    {
+      const repair = (kinds[row] === "suspect") || (kinds[row] === "missing");
+
+      if (repair && (regionStart < 0))
+      {
+        regionStart = row;
+      }
+      else if (!repair && (regionStart >= 0))
+      {
+        regions.push({channel: channel, start: regionStart, end: row - 1});
+        regionStart = -1;
+      }
+    }
+
+    if (regionStart >= 0)
+    {
+      regions.push({channel: channel, start: regionStart, end: count - 1});
+    }
+  }
+
+  return {kind: kind, regions: regions};
+}
+
+// Spreads one repair region per channel between the nearest trusted readings
+// above and below it. Equal anchors come out flat (zero use — the valid state
+// in which the register held while another rose); a positive difference
+// spreads evenly with the rounding remainder; a reversed or missing anchor is
+// reported, never invented. The operator's checkboxes trim the region; the
+// use edits enter on the row above each moved reading, the same shape the
+// table's use fields take. Pure — it reads the stored readings and writes
+// nothing.
+function ringEditPlanRepairs(snapshot, selection)
+{
+  const count = snapshot.records.length;
+  const digits = RINGS[snapshot.ring].digits;
+  const classified = ringEditClassify(snapshot);
+  const fills = [];
+  const skipped = [];
+  const checked = (selection !== undefined) ? selection.checked : undefined;
+
+  for (const region of classified.regions)
+  {
+    const channel = region.channel;
+    const kinds = classified.kind[channel];
+    const name = RING_EDIT_CHANNEL_NAMES[channel];
+
+    let start = region.start;
+    let end = region.end;
+
+    if (checked !== undefined)
+    {
+      while ((start <= end) && (checked[start] === false))
+      {
+        start++;
+      }
+
+      while ((end >= start) && (checked[end] === false))
+      {
+        end--;
+      }
+
+      if (start > end)
+      {
+        continue;
+      }
+    }
+
+    const range = formatRingKey(snapshot.records[start].key, digits) + ".." +
+                  formatRingKey(snapshot.records[end].key, digits);
+
+    let top = -1;
+
+    for (let row = start - 1; row >= 0; row--)
+    {
+      if (kinds[row] === "trusted")
+      {
+        top = row;
+        break;
+      }
+    }
+
+    let bottom = -1;
+
+    for (let row = end + 1; row < count; row++)
+    {
+      if (kinds[row] === "trusted")
+      {
+        bottom = row;
+        break;
+      }
+    }
+
+    if (top < 0)
+    {
+      skipped.push(name + " " + range + ": no trusted reading above the region");
+      continue;
+    }
+
+    if (bottom < 0)
+    {
+      skipped.push(name + " " + range + ": no trusted reading below the region");
+      continue;
+    }
+
+    const values = snapshot.records.map((record) => record.readings[channel]);
+    const topM = Math.round(values[top] * 1000);
+    const bottomM = Math.round(values[bottom] * 1000);
+    const diffM = topM - bottomM;
+
+    if (diffM < 0)
+    {
+      skipped.push(name + " " + range + ": the older reading sits above the newer one");
+      continue;
+    }
+
+    const steps = end - start + 1;
+    const cells = [];
+    let current = topM;
+    let broken = false;
+
+    for (let row = top; row <= end - 1; row++)
+    {
+      const target = topM - Math.round(diffM * (row - top + 1) / (steps + 1));
+      const useM = current - target;
+
+      if ((useM < 0) || (useM > 99999999))
+      {
+        skipped.push(name + " " + range + ": the spread could not be expressed as use");
+        broken = true;
+        break;
+      }
+
+      cells.push({row: row, use: useM / 1000});
+      current = target;
+    }
+
+    if (broken)
+    {
+      continue;
+    }
+
+    fills.push({channel: channel, first: start, start: start, end: end,
+                status: "filled", reason: "", cells: cells});
+  }
+
+  return {fills: fills, skipped: skipped, classified: classified};
 }
 
 // Analyses one channel's maximal runs of readings that never measurably
@@ -3383,213 +3652,6 @@ function ringEditGapPair(values, index)
 // selection — optional row mask of the [Fill gaps] plan pass: rows whose
 //             gap box is turned off (false) take no part in the spread.
 // Pure — it reads the draft values and writes nothing.
-function ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection)
-{
-  const count = snapshot.records.length;
-  const values = rebuilt.readings.map((row) => row[channel]);
-  const runs = [];
-
-  let index = 0;
-
-  while (index + 1 < count)
-  {
-    if (!ringEditGapPair(values, index))
-    {
-      index++;
-      continue;
-    }
-
-    const start = index;
-    let end = index;
-
-    while ((end + 1 < count) && ringEditGapPair(values, end))
-    {
-      end++;
-    }
-
-    index = end + 1;
-
-    // True when any pair inside the run advanced by one stored step: a
-    // 0.001 creep rather than a frozen run of equal readings. Only the
-    // pairs between the run's own rows count — the pair under its last
-    // row bounds the run (it is what stopped the extension) and is not
-    // part of it, and does not exist at all when the run reaches the
-    // oldest row.
-    let creeps = false;
-
-    for (let row = start; row < end; row++)
-    {
-      creeps = creeps || (Math.round(values[row] * 1000) !== Math.round(values[row + 1] * 1000));
-    }
-
-    const value = values[start];
-    const hasBottom = (end + 1 <= count - 1);
-    const bottom = hasBottom ? values[end + 1] : null;
-
-    // The first moved row: the row under an already-sound pair keeps its
-    // reading, a broken pair (a spike, or the bottom reading sitting
-    // above the gap) drags the run's own row down with it, and a run
-    // starting on the locked newest row keeps its first two rows (its
-    // top pair cannot be edited and is not held against Save). A creep
-    // run never keeps its first row: the pair above it is the outage
-    // spike (the correct newer reading that advanced by more than one
-    // step), and that is exactly the use the operator wants spread over
-    // the empty periods — including the step into the run.
-    let first = (start === 0) ? 2 :
-                ((values[start] >= values[start - 1]) ? start : (creeps ? start : (start + 1)));
-    let status = "filled";
-    let reason = "";
-    let cells = [];
-
-    if ((status === "filled") && (bottom !== null) && (bottom >= value) && (first > start))
-    {
-      if (start === 0)
-      {
-        status = "noAnchor";
-        reason = "the gap sits under no newer correct reading, so there is nothing to spread";
-      }
-      else
-      {
-        first = start;
-      }
-    }
-
-    // The operator's gap checkboxes (the [Fill gaps] plan pass only): a
-    // row whose box was turned off takes no part in the spread. The run's
-    // moved rows are trimmed to the last checked one — turning a box off
-    // cascades to the older rows, so the checked rows of a run stay a
-    // newest-first prefix — and the stored reading directly under the
-    // last checked row becomes the lower bound the rest is spread towards
-    // (the periods left out keep their stored value).
-    let fillEnd = end;
-    let fillBottom = bottom;
-
-    if (selection !== undefined)
-    {
-      fillEnd = first - 1;
-
-      while ((fillEnd + 1 <= end) && (selection.checked[fillEnd + 1] !== false))
-      {
-        fillEnd++;
-      }
-
-      if (fillEnd < first)
-      {
-        status = "none";
-      }
-      else
-      {
-        fillBottom = (fillEnd + 1 <= (count - 1)) ? values[fillEnd + 1] : null;
-      }
-    }
-
-    // A creep run reaching the oldest row has no lower correct reading to
-    // spread towards; being strictly descending it is valid history as it
-    // stands, so it is left alone (an equal run still takes the smallest
-    // descent below the newest reading). Trimming unchecked rows off the
-    // bottom supplies the missing lower bound.
-    if ((status === "filled") && creeps && (fillBottom === null))
-    {
-      status = "none";
-    }
-
-    if ((status === "filled") && (first > fillEnd))
-    {
-      status = "none";
-    }
-
-    // Every pair the fill produces leans on an edit of its newer row;
-    // those rows must all be editable.
-    if (status === "filled")
-    {
-      for (let row = first - 1; row <= fillEnd - 1; row++)
-      {
-        if (ringEditIsLockedRow(snapshot, row))
-        {
-          status = "blocked";
-          reason = "cannot be distributed because it touches the locked newest (open-period) " +
-                   "record";
-        }
-        else if ((row < 1) || (row > count - 2))
-        {
-          status = "blocked";
-          reason = "cannot be distributed because it touches the oldest baseline row";
-        }
-      }
-    }
-
-    // A run reaching the oldest row has no lower correct reading: it is
-    // spread with the smallest representable descent instead.
-    if ((status === "filled") && (fillBottom === null))
-    {
-      status = "minDescent";
-    }
-
-    if ((status === "filled") || (status === "minDescent"))
-    {
-      // The even spread computed in stored millivalues (exact, and exact
-      // the same way on the store side).
-      const topM = Math.round(values[first - 1] * 1000);
-      const bottomM = (fillBottom === null) ? null : Math.round(fillBottom * 1000);
-      const steps = fillEnd - first + 1;
-
-      // A reversed anchor pair (the older reading above the newer one) has
-      // no spread. Equal anchors are the meter not measurably advancing on
-      // this register while another one rose — a valid tariff-period state:
-      // the equal readings stay valid and no edit is entered. Any other
-      // non-negative difference is representable on the stored millivalue
-      // grid: the steps distribute evenly with the rounding remainder, so a
-      // difference too small for one even step still lands as uneven steps
-      // (some rows zero use — a measured zero stays valid).
-      const diffM = (bottomM === null) ? 0 : (topM - bottomM);
-
-      if (diffM < 0)
-      {
-        status = "thin";
-        reason = "the older reading sits above the newer one, so the run has no spread";
-      }
-      else if ((bottomM !== null) && (diffM === 0))
-      {
-        status = "thin";
-        reason = "the register stayed equal across the gap (zero use) — the readings stay valid";
-      }
-      else
-      {
-        const targets = [];
-
-        for (let step = 1; step <= steps; step++)
-        {
-          targets.push((bottomM === null) ? (topM - step)
-                     : (topM - Math.round(diffM * step / (steps + 1))));
-        }
-
-        // The use edits: entered on the row above each moved reading, so
-        // the rebuild (newest to oldest) lands exactly on the targets.
-        let current = topM;
-
-        for (let row = first - 1; row <= fillEnd - 1; row++)
-        {
-          const useM = current - targets[row - (first - 1)];
-
-          if ((useM < 0) || (useM > 99999999))
-          {
-            status = "thin";
-            reason = "the spread could not be expressed as use on the stored scale";
-            break;
-          }
-
-          cells.push({row: row, use: useM / 1000});
-          current = targets[row - (first - 1)];
-        }
-      }
-    }
-
-    runs.push({channel: channel, first: first, start: start, end: fillEnd, status: status,
-               reason: reason, cells: cells});
-  }
-
-  return runs;
-}
 
 // A record of a missed period: no telegram arrived during its period, so
 // the record carries neither Tariff 1 nor Tariff 2 for Import nor Export —
@@ -3600,324 +3662,14 @@ function ringEditIsMissedRecord(record)
          (record.readings[2] === 0) && (record.readings[3] === 0);
 }
 
-// Plans the repair of every run of consecutive missed records, per channel
-// (the user rule: a period counts as missed only when the record holds no
-// Tariff 1 and no Tariff 2 reading for Import nor Export). The run's rows
-// are spread between the newer correct reading above it and the older
-// correct reading below it — the same millivalue spread [Fill gaps] uses
-// for equal runs. When the two anchors sit closer than one stored 0.001
-// step per missed row no spread exists: every missed row then carries the
-// older reading forward (zero use — the meter did not measurably advance
-// through the missed periods), which the thin rule tolerates on both the
-// browser and the store side. Returns the fills in the shape
-// ringEditPlanGapFills consumes, plus the reasons of the runs the editor
-// cannot anchor on both sides. Pure — it reads and writes nothing.
-function ringEditPlanMissedFills(snapshot, rebuilt, selection)
-{
-  const count = snapshot.records.length;
-  const fills = [];
-  const skipped = [];
-
-  let start = -1;
-
-  for (let index = 0; index <= count; index++)
-  {
-    const missed = (index < count) && ringEditIsMissedRecord(snapshot.records[index]);
-
-    if (missed && (start < 0))
-    {
-      start = index;
-      continue;
-    }
-
-    if (!missed || (start < 0))
-    {
-      continue;
-    }
-
-    const end = index - 1;
-    const top = start - 1;
-    const bottom = end + 1;
-    const digits = RINGS[snapshot.ring].digits;
-    const label = "missed period(s) " + formatRingKey(snapshot.records[start].key, digits) +
-                  ((end > start) ? (".." + formatRingKey(snapshot.records[end].key, digits)) : "");
-
-    //-- Turning a gap box off takes the whole run out of the spread.
-    let boxOff = false;
-
-    if (selection !== undefined)
-    {
-      for (let row = start; row <= end; row++)
-      {
-        boxOff = boxOff || (selection.checked[row] === false);
-      }
-    }
-
-    if (boxOff)
-    {
-      skipped.push(label + ": gap box off");
-      start = -1;
-      continue;
-    }
-
-    if ((top < 1) || (top > count - 2) || ringEditIsLockedRow(snapshot, top))
-    {
-      skipped.push(label + ": no editable correct reading above to spread from");
-      start = -1;
-      continue;
-    }
-
-    if (bottom > count - 1)
-    {
-      skipped.push(label + ": reaches the oldest row, no older correct reading below");
-      start = -1;
-      continue;
-    }
-
-    for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-    {
-      const topM = Math.round(rebuilt.readings[top][channel] * 1000);
-      const bottomM = Math.round(rebuilt.readings[bottom][channel] * 1000);
-      const steps = end - start + 1;
-
-      if (topM < bottomM)
-      {
-        skipped.push(label + " " + RING_EDIT_CHANNEL_NAMES[channel] +
-                     ": the reading above does not exceed the one below");
-        continue;
-      }
-
-      const cells = [];
-      let current = topM;
-
-      if ((topM - bottomM) < (steps + 1))
-      {
-        //-- Thin (including a register that never moved at all, diff zero):
-        //-- no three-decimal spread exists; carry the older reading forward
-        //-- over every missed row — the first step moves, the rest stand
-        //-- still at use zero.
-        cells.push({row: top, use: (topM - bottomM) / 1000});
-
-        for (let row = start; row < end; row++)
-        {
-          cells.push({row: row + 1, use: 0});
-        }
-      }
-      else
-      {
-        for (let step = 1; step <= steps; step++)
-        {
-          const target = topM - Math.round((topM - bottomM) * step / (steps + 1));
-          const useM = current - target;
-
-          if ((useM <= 0) || (useM > 99999999))
-          {
-            cells.length = 0;
-            break;
-          }
-
-          cells.push({row: top + (step - 1), use: useM / 1000});
-          current = target;
-        }
-      }
-
-      if (cells.length > 0)
-      {
-        fills.push({channel: channel, first: start, start: start, end: end,
-                    status: "filled", reason: "", cells: cells});
-      }
-      else
-      {
-        skipped.push(label + " " + RING_EDIT_CHANNEL_NAMES[channel] +
-                     ": the spread could not be expressed as use on the stored scale");
-      }
-    }
-
-    start = -1;
-  }
-
-  return {fills: fills, skipped: skipped};
-}
 
 // Enters the repair proposal of every missed period as a pending (auto
 // tagged) use edit on the newer row, at [Load] time: the operator sees a
 // calculated value in the field and [Save] is enabled right away. A
 // channel that already carries an edit keeps it; [Cancel] discards the
 // proposals like any other pending edit.
-function ringEditApplyMissedRepairs(snapshot)
-{
-  const draft = ringEditDraft(snapshot.ring);
-  const rebuilt = ringEditRebuild(snapshot, draft);
-  const plan = ringEditPlanMissedFills(snapshot, rebuilt, undefined);
-  let cells = 0;
 
-  plan.fills.forEach((fill) =>
-  {
-    fill.cells.forEach((cell) =>
-    {
-      const rowDraft = ringEditDraftRow(draft, String(snapshot.records[cell.row].key));
 
-      if (rowDraft.consumption[fill.channel] === undefined)
-      {
-        rowDraft.consumption[fill.channel] = {text: cell.use.toFixed(3), value: cell.use,
-                                              invalid: null, auto: true};
-        cells++;
-      }
-    });
-  });
-
-  return {cells: cells, skipped: plan.skipped};
-}
-
-// Contiguous runs of checked rows: the rows the operator put into a spread
-// (the automatic proposal plus whatever they checked on top of it).
-function ringEditCheckedGroups(selection, count)
-{
-  const groups = [];
-
-  if (selection === undefined)
-  {
-    return groups;
-  }
-
-  const checked = selection.checked;
-
-  for (let row = 0; row < count; row++)
-  {
-    if (checked[row] !== true)
-    {
-      continue;
-    }
-
-    if ((groups.length > 0) && (groups[groups.length - 1].end === row - 1))
-    {
-      groups[groups.length - 1].end = row;
-    }
-    else
-    {
-      groups.push({start: row, end: row});
-    }
-  }
-
-  return groups;
-}
-
-// Replaces every checked group no automatic run covers: per channel the
-// readings inside the group are spread between the nearest unchecked
-// readings above and below it — the trustworthy anchors outside the rows
-// the operator declared wrong. Equal anchors overwrite the group with the
-// anchor value (the corrupted rows carry the anchor reading, flat — zero
-// use); a positive difference spreads evenly with the rounding remainder; a
-// reversed anchor pair or a locked/missing anchor is reported per channel,
-// never invented. The use edits enter on the row above each moved reading,
-// the same shape the run spreads produce. Pure — it reads the draft values
-// and writes nothing.
-function ringEditPlanCheckedRegions(snapshot, rebuilt, groups)
-{
-  const count = snapshot.records.length;
-  const digits = RINGS[snapshot.ring].digits;
-  const fills = [];
-  const skipped = [];
-
-  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-  {
-    const values = rebuilt.readings.map((row) => row[channel]);
-
-    // A channel that never advances records no use at all: it reads as
-    // unavailable and there is nothing to spread.
-    let advances = false;
-
-    for (let index = 1; index < count; index++)
-    {
-      if (values[index] !== values[0])
-      {
-        advances = true;
-        break;
-      }
-    }
-
-    if (!advances)
-    {
-      continue;
-    }
-
-    groups.forEach((group) =>
-    {
-      const top = group.start - 1;
-      const bottom = group.end + 1;
-      const range = formatRingKey(snapshot.records[group.start].key, digits) + ".." +
-                    formatRingKey(snapshot.records[group.end].key, digits);
-
-      if (top < 0)
-      {
-        skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
-                     ": no correct reading above the checked rows");
-        return;
-      }
-
-      if (ringEditIsLockedRow(snapshot, top))
-      {
-        skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
-                     ": the spread would touch the locked newest (open-period) record");
-        return;
-      }
-
-      if (bottom > count - 1)
-      {
-        skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
-                     ": no correct reading below the checked rows");
-        return;
-      }
-
-      const topM = Math.round(values[top] * 1000);
-      const bottomM = Math.round(values[bottom] * 1000);
-      const diffM = topM - bottomM;
-      const steps = group.end - group.start + 1;
-
-      if (diffM < 0)
-      {
-        skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
-                     ": the older reading sits above the newer one, so the region has no spread");
-        return;
-      }
-
-      const targets = [];
-
-      for (let step = 1; step <= steps; step++)
-      {
-        targets.push(topM - Math.round(diffM * step / (steps + 1)));
-      }
-
-      const cells = [];
-      let current = topM;
-      let broken = false;
-
-      for (let row = top; row <= group.end - 1; row++)
-      {
-        const useM = current - targets[row - top];
-
-        if ((useM < 0) || (useM > 99999999))
-        {
-          skipped.push(RING_EDIT_CHANNEL_NAMES[channel] + " " + range +
-                       ": the spread could not be expressed as use on the stored scale");
-          broken = true;
-          break;
-        }
-
-        cells.push({row: row, use: useM / 1000});
-        current = targets[row - top];
-      }
-
-      if (!broken)
-      {
-        fills.push({channel: channel, first: group.start, start: group.start,
-                    end: group.end, status: "filled", reason: "", cells: cells});
-      }
-    });
-  }
-
-  return {fills: fills, skipped: skipped};
-}
 
 // Plans the [Fill gaps] pass over the current draft readings: every run of
 // equal readings ringEditAnalyzeRuns classifies as spreadable is entered
@@ -3930,133 +3682,9 @@ function ringEditPlanCheckedRegions(snapshot, rebuilt, groups)
 // tests.
 function ringEditPlanGapFills(snapshot, rebuilt, selection)
 {
-  const count = snapshot.records.length;
-  const digits = RINGS[snapshot.ring].digits;
-  const fills = [];
-  const skipped = [];
-
-  const groups = ringEditCheckedGroups(selection, count);
-
-  //-- Only the groups with a row the operator checked on top of the
-  //-- automatic proposal — or a row the equality-pair rule flagged as
-  //-- corrupted — join the region spreads; the groups the proposal made
-  //-- itself keep the run and missed spreads above.
-  const auto = (selection !== undefined) ? selection.auto : undefined;
-  const suspect = (selection !== undefined) ? selection.suspect : undefined;
-  const regionGroups = groups.filter((group) =>
-  {
-    if ((auto === undefined) && (suspect === undefined))
-    {
-      return true;
-    }
-
-    for (let row = group.start; row <= group.end; row++)
-    {
-      if ((suspect !== undefined) && (suspect[row] === true))
-      {
-        return true;
-      }
-
-      if ((auto !== undefined) && (auto[row] !== true))
-      {
-        return true;
-      }
-    }
-
-    return false;
-  });
-
-  const inRegion = (row) =>
-  {
-    for (const group of regionGroups)
-    {
-      if ((row >= group.start) && (row <= group.end))
-      {
-        return true;
-      }
-    }
-
-    return false;
-  };
-
-  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-  {
-    const values = rebuilt.readings.map((row) => row[channel]);
-
-    // A channel that never advances records no use at all: it reads as
-    // unavailable and there is nothing to spread.
-    let advances = false;
-
-    for (let index = 1; index < count; index++)
-    {
-      if (values[index] !== values[0])
-      {
-        advances = true;
-        break;
-      }
-    }
-
-    if (!advances)
-    {
-      continue;
-    }
-
-    ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection).forEach((run) =>
-    {
-      if ((run.status === "filled") || (run.status === "minDescent"))
-      {
-        //-- A run the checked groups already cover belongs to the region
-        //-- spread; the runs keep the rows they own.
-        let covered = false;
-
-        for (let row = run.first; row <= run.end; row++)
-        {
-          covered = covered || inRegion(row);
-        }
-
-        if (!covered)
-        {
-          fills.push(run);
-        }
-      }
-      else if (run.reason !== "")
-      {
-        skipped.push(RING_EDIT_CHANNEL_NAMES[run.channel] + " " +
-                     formatRingKey(snapshot.records[run.start].key, digits) + ".." +
-                     formatRingKey(snapshot.records[run.end].key, digits) + ": " + run.reason);
-      }
-    });
-  }
-
-  //-- The runs of missed records (no telegram arrived: the record carries
-  //-- neither Tariff 1 nor Tariff 2 for Import nor Export) join the plan
-  //-- with their own spread or carry-forward cells — unless a checked
-  //-- group covers them (the region spread replaces them).
-  const missed = ringEditPlanMissedFills(snapshot, rebuilt, selection);
-
-  missed.fills.forEach((fill) =>
-  {
-    let covered = false;
-
-    fill.cells.forEach((cell) =>
-    {
-      covered = covered || inRegion(cell.row + 1);
-    });
-
-    if (!covered)
-    {
-      fills.push(fill);
-    }
-  });
-
-  missed.skipped.forEach((reason) => skipped.push(reason));
-
-  const regions = ringEditPlanCheckedRegions(snapshot, rebuilt, regionGroups);
-
-  regions.fills.forEach((fill) => fills.push(fill));
-  regions.skipped.forEach((reason) => skipped.push(reason));
-
-  return {fills: fills, skipped: skipped};
+  //-- The repair model reads the stored readings; the rebuilt draft rides
+  //-- along for the callers that hand it in.
+  return ringEditPlanRepairs(snapshot, selection);
 }
 
 // Plans the [Add Tariffs] pass over the current candidate: every record
@@ -4172,121 +3800,20 @@ function ringEditPlanTariffFills(snapshot, draft, rebuilt, settings)
 // rows, so the boxes stay put while the operator types.
 function ringEditDetectGaps(snapshot)
 {
-  const count = snapshot.records.length;
-  const checked = new Array(count).fill(undefined);
+  const classified = ringEditClassify(snapshot);
+  const checked = new Array(snapshot.records.length).fill(undefined);
 
-  //-- The rows the automatic proposal checked itself: a group built only
-  //-- from those keeps the run/missed spreads; a group with a row the
-  //-- operator checked on top joins the region spreads instead.
-  const auto = new Array(count).fill(false);
-  const stored = {readings: snapshot.records.map((record) => record.readings.slice())};
-
-  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+  //-- Every row a repair region covers arrives checked: the operator turns
+  //-- boxes off to keep a row out of the repair, there is no cascade.
+  for (const region of classified.regions)
   {
-    const values = stored.readings.map((row) => row[channel]);
-
-    // A channel that never advances reads as unavailable: no boxes there.
-    let advances = false;
-
-    for (let index = 1; index < count; index++)
+    for (let row = region.start; row <= region.end; row++)
     {
-      if (values[index] !== values[0])
-      {
-        advances = true;
-        break;
-      }
-    }
-
-    if (!advances)
-    {
-      continue;
-    }
-
-    ringEditAnalyzeRuns(snapshot, stored, channel).forEach((run) =>
-    {
-      if ((run.status === "filled") || (run.status === "minDescent"))
-      {
-        for (let row = run.first; row <= run.end; row++)
-        {
-          checked[row] = true;
-          auto[row] = true;
-        }
-      }
-    });
-  }
-
-  // Missed records get a box of their own: [Fill gaps] spreads them between
-  // the correct readings above and below.
-  for (let index = 0; index < count; index++)
-  {
-    if (ringEditIsMissedRecord(snapshot.records[index]))
-    {
-      checked[index] = true;
-      auto[index] = true;
+      checked[row] = true;
     }
   }
 
-  //-- Corrupted readings between two equal readings: when a newer and an
-  //-- older record carry the same reading and every record between them
-  //-- differs from it, the rows in between are corrupted (the split, halved
-  //-- or negative staircase the editor produced earlier) — they get a
-  //-- checked box and [Fill gaps] replaces them between the equal anchors
-  //-- (issue #26). The locked newest record is never an anchor; a flat-off
-  //-- history (the rows between equal too) never trips the rule.
-  const suspect = new Array(count).fill(false);
-
-  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-  {
-    const values = stored.readings.map((row) => row[channel]);
-    let advances = false;
-
-    for (let index = 1; index < count; index++)
-    {
-      if (values[index] !== values[0])
-      {
-        advances = true;
-        break;
-      }
-    }
-
-    if (!advances)
-    {
-      continue;
-    }
-
-    for (let newer = 1; newer < count - 2; newer++)
-    {
-      const newerM = Math.round(values[newer] * 1000);
-
-      for (let older = newer + 2; older < count; older++)
-      {
-        if (Math.round(values[older] * 1000) !== newerM)
-        {
-          continue;
-        }
-
-        let equalsBetween = false;
-
-        for (let row = newer + 1; row < older; row++)
-        {
-          equalsBetween = equalsBetween || (Math.round(values[row] * 1000) === newerM);
-        }
-
-        if (equalsBetween)
-        {
-          continue;
-        }
-
-        for (let row = newer + 1; row < older; row++)
-        {
-          suspect[row] = true;
-          checked[row] = true;
-        }
-      }
-    }
-  }
-
-  return {checked: checked, auto: auto, suspect: suspect};
+  return {checked: checked};
 }
 
 // One gap checkbox changed. Turning a box off also turns off every older
@@ -4312,45 +3839,14 @@ function ringEditGapToggled(index, checked)
 
   selection.checked[index] = checked;
 
-  if (!checked)
-  {
-    for (let row = index + 1; row < selection.checked.length; row++)
-    {
-      if (selection.checked[row] !== undefined)
-      {
-        selection.checked[row] = false;
-      }
-    }
-  }
-
-  const draft = ringEditor.drafts[snapshot.ring];
-
-  if (draft !== null)
-  {
-    snapshot.records.forEach((record) =>
-    {
-      const rowDraft = draft.rows[String(record.key)];
-
-      if (rowDraft !== undefined)
-      {
-        Object.keys(rowDraft.consumption).forEach((channel) =>
-        {
-          if (rowDraft.consumption[channel].auto === true)
-          {
-            delete rowDraft.consumption[channel];
-          }
-        });
-      }
-    });
-  }
-
-  // The candidate changed under an armed confirmation: it has to be armed
-  // again.
+  //-- The candidate changed under an armed confirmation: it has to be armed
+  //-- again. Entered repairs stay; [Fill gaps] redoes them over the checked
+  //-- rows.
   ringEditor.confirmForce = false;
   renderRingEditorTable();
 
-  setRingEditState("Gap selection changed — press [Fill gaps] to distribute the checked " +
-                   "empty periods.");
+  setRingEditState("Gap selection changed — press [Fill gaps] to repair the checked " +
+                   "records.");
   setRingEditHint("");
 }
 
@@ -4552,32 +4048,23 @@ function ringEditLoad()
       ringEditor.loadedRing = data.ring;
 
       // The gap boxes are read off the stored readings of this very
-      // snapshot: [Load] is the moment the empty periods are constated.
+      // snapshot: [Load] is the moment the repair regions are classified.
       ringEditor.gapSelection[data.ring] = ringEditDetectGaps(data);
-
-      // Every missed period gets its repair proposal entered right away
-      // (a pending use edit on the newer row), so the operator sees a
-      // calculated value in the field and [Save] is enabled at once.
-      const repairs = ringEditApplyMissedRepairs(data);
 
       renderRingEditorTable();
 
-      if ((repairs.cells > 0) || (repairs.skipped.length > 0))
+      const regions = ringEditClassify(data).regions;
+
+      if (regions.length > 0)
       {
-        const hints = [];
+        const channels = new Set(regions.map((region) => region.channel));
 
-        if (repairs.cells > 0)
-        {
-          hints.push("Missed period(s): repair proposed on the use field of the newer " +
-                     "row(s) — review and [Save].");
-        }
-
-        if (repairs.skipped.length > 0)
-        {
-          hints.push("Not proposed: " + repairs.skipped.join("; ") + ".");
-        }
-
-        setRingEditHint(hints.join(" "));
+        setRingEditHint("Repair regions detected on " + channels.size + " channel(s) — " +
+                        "press [Fill gaps] to propose the repairs.");
+      }
+      else
+      {
+        setRingEditHint("");
       }
     })
     .catch((error) =>
@@ -4859,10 +4346,8 @@ function ringEditRunFillGaps(snapshot)
 
   if (plan.fills.length === 0)
   {
-    setRingEditState(plan.skipped.length === 0 ?
-                     "No equal-reading gaps to distribute in the " + ring + " ring." :
-                     "No gaps could be distributed in the " + ring + " ring.");
-    setRingEditHint(plan.skipped.length > 0 ? ("Not distributed: " +
+    setRingEditState("No repairable region found in the " + ring + " ring.");
+    setRingEditHint(plan.skipped.length > 0 ? ("Not repaired: " +
                                                plan.skipped.join("; ")) : "");
     return;
   }
@@ -4886,13 +4371,68 @@ function ringEditRunFillGaps(snapshot)
     {
       const rowDraft = ringEditDraftRow(draft, String(snapshot.records[cell.row].key));
 
-      // Tagged as an automatic spread: a gap checkbox change drops these
-      // cells (typed edits never carry the tag).
       rowDraft.consumption[fill.channel] = {text: cell.use.toFixed(3), value: cell.use,
-                                            invalid: null, auto: true};
+                                            invalid: null};
       cellsWritten++;
     });
   });
+
+  // The repaired rows' amounts follow from the repaired use: rebuild with
+  // the use edits in, price every repaired record with the fixed tariff
+  // prices, and enter the three amounts as pending edits.
+  const settings = (state.config !== null) ? state.config.settings : null;
+  const pricesReady = (settings !== null) &&
+                      Number.isFinite(settings.tariff1ImportPricePerKwh) &&
+                      Number.isFinite(settings.tariff2ImportPricePerKwh) &&
+                      Number.isFinite(settings.tariff1ExportPricePerKwh) &&
+                      Number.isFinite(settings.tariff2ExportPricePerKwh) &&
+                      Number.isFinite(settings.tariffGasPricePerM3);
+
+  const repaired = new Set();
+
+  plan.fills.forEach((fill) =>
+  {
+    for (let row = fill.start; row <= fill.end; row++)
+    {
+      repaired.add(row);
+    }
+  });
+
+  let amountsWritten = 0;
+  const withUse = ringEditRebuild(snapshot, draft);
+
+  if (pricesReady)
+  {
+    for (const row of repaired)
+    {
+      if (row >= snapshot.records.length - 1)
+      {
+        continue;   // the oldest row has no older baseline to use against
+      }
+
+      const used = withUse.readings[row].map((value, channel) =>
+        Math.max(0, value - withUse.readings[row + 1][channel]));
+
+      const amounts = [
+        Math.round((used[0] * settings.tariff1ImportPricePerKwh +
+                    used[1] * settings.tariff2ImportPricePerKwh) * 100.0) / 100.0,
+        Math.round((used[2] * settings.tariff1ExportPricePerKwh +
+                    used[3] * settings.tariff2ExportPricePerKwh) * 100.0) / 100.0,
+        Math.round(used[4] * settings.tariffGasPricePerM3 * 100.0) / 100.0,
+      ];
+
+      const rowDraft = ringEditDraftRow(draft, String(snapshot.records[row].key));
+
+      for (let amount = 0; amount < amounts.length; amount++)
+      {
+        rowDraft.amounts[amount] = {text: amounts[amount].toFixed(2),
+                                    value: amounts[amount],
+                                    invalid: null};
+      }
+
+      amountsWritten++;
+    }
+  }
 
   const rebuilt = ringEditRebuild(snapshot, draft);
   const invalid = ringEditValidate(snapshot, draft, rebuilt);
@@ -4908,10 +4448,10 @@ function ringEditRunFillGaps(snapshot)
   // the freeze is released by the wrapper around this function.
   renderRingEditorTable();
 
-  setRingEditState("Distributed " + plan.fills.length + " gap(s) over " + channels +
-                   " channel(s) — " + cellsWritten + " use value(s) entered, pending until " +
-                   "saved." + ((invalid.hard > 0) ? (" " + invalid.hard + " issue(s) block " +
-                                                     "Save.")
+  setRingEditState("Repaired " + repaired.size + " record(s) over " + channels +
+                   " channel(s) — " + cellsWritten + " use value(s) and " + amountsWritten +
+                   " amount row(s) entered, pending until saved." +
+                   ((invalid.hard > 0) ? (" " + invalid.hard + " issue(s) block " + "Save.")
                              : ((invalid.descent > 0) ? (" " + invalid.descent +
                                                          " descent issue(s) remain: Save will " +
                                                          "ask you to confirm them.")
@@ -4925,9 +4465,14 @@ function ringEditRunFillGaps(snapshot)
                "until it can be resolved.");
   }
 
+  if (!pricesReady)
+  {
+    hints.push("Amounts not recomputed: the fixed tariff prices have not arrived yet.");
+  }
+
   if (plan.skipped.length > 0)
   {
-    hints.push("Not distributed: " + plan.skipped.join("; "));
+    hints.push("Not repaired: " + plan.skipped.join("; "));
   }
 
   setRingEditHint(hints.join(" "));
