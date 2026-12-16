@@ -434,7 +434,11 @@ static void refreshDebugLines(void)
     rows = BOARD_BOOT_LOG_LINES;
   }
 
-  if ((int)board.bootLogCount > rows)
+  //-- The window is the panel height, never the stored line count: once the
+  //-- log holds more rows than the panel shows, the oldest ones scroll off
+  //-- the top and the newest stay pinned at the bottom (drawing from the
+  //-- oldest row instead would push the newest lines below the glass).
+  if ((int)board.bootLogCount < rows)
   {
     rows = (int)board.bootLogCount;
   }
@@ -2403,11 +2407,13 @@ void loggerBoardWifiConnected(const char* ssid, const char* ip)
     return;
   }
 
+  //-- Short lines that fit the panel width: the joined access point and
+  //-- the plain address (no URL prefix), so the whole IP stays on one row.
   char line[BOARD_TEXT_MAX];
-  snprintf(line, sizeof line, "wifi   : joined %s", (ssid != NULL) ? ssid : "?");
+  snprintf(line, sizeof line, "wifi   : %s", (ssid != NULL) ? ssid : "?");
   bootLogAppend(line, false);
 
-  snprintf(line, sizeof line, "ip     : http://%s", (ip != NULL) ? ip : "?");
+  snprintf(line, sizeof line, "ip     : %s", (ip != NULL) ? ip : "?");
   bootLogAppend(line, false);
 
   //-- Plain SSID and IP for the system information view.
