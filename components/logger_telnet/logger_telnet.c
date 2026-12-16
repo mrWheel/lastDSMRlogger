@@ -74,6 +74,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "logger_contract.h"
 #include "logger_control.h"
 #include "logger_mqtt.h"
 #include "logger_receiver.h"
@@ -186,6 +187,7 @@ static char fsPendingName[TELNET_LINE_MAX];
 static char fsPendingNewName[TELNET_LINE_MAX];
 static bool settingsAwaitingSaveName = false;
 static bool settingsAwaitingLoadName = false;
+static bool contractAwaitingLoadName = false;
 
 //-- The question line currently awaiting a file name, kept so a [Tab]
 //-- completion listing can re-print the question (and the answer typed so
@@ -196,9 +198,9 @@ static char pendingQuestion[TELNET_LINE_MAX];
 //-- (raw for the raw telegram dump, ringfile and exit as older spellings)
 //-- so a shortened word can name them too.
 static const char* const telnetCommands[] = {
-    "help",     "status",     "version",  "telegram",     "raw",       "power", "showring",
-    "ringfile", "filesystem", "settings", "populate",     "quit",      "exit",  "ring2csv",
-    "sync",     "verbose",    "restart",  "zerocounters", "bucketfix",
+    "help",     "status",     "version",  "telegram",     "raw",       "power",    "showring",
+    "ringfile", "filesystem", "settings", "populate",     "quit",      "exit",     "ring2csv",
+    "sync",     "verbose",    "restart",  "zerocounters", "bucketfix", "contract",
 };
 
 //-- The option words of the commands that take them: the unique leading-part
@@ -206,6 +208,7 @@ static const char* const telnetCommands[] = {
 //-- populate months) and [Tab] completes from these tables.
 static const char* const filesystemActions[] = {"list", "delete", "rename", "show"};
 static const char* const settingsActions[] = {"save", "load"};
+static const char* const contractActions[] = {"load"};
 static const char* const ringSelections[] = {"hours", "days", "months"};
 static const char* const populateModeNames[] = {"overwrite", "update"};
 static const char* const verboseLevelNames[] = {"0", "1", "2", "3"};
@@ -606,6 +609,11 @@ static void printHelp(int fd)
           "                     plain ascii ini to the volume; load asks the\r\n"
           "                     file and stores its values back into NVS\r\n"
           "                     (restart to apply them)\r\n"
+          "  contract load [file]\r\n"
+          "                     read an energyContract.ini back from the volume into\r\n"
+          "                     the contract store (the SPA's contract panel has the\r\n"
+          "                     same save path); a rejected document names its\r\n"
+          "                     section, property and line\r\n"
           "  sync               write all ring files to storage now (resets the interval)\r\n");
 
   //-- The verbose line carries the reporting level currently set, so the
@@ -1908,12 +1916,111 @@ static void answerSettingsLoadName(int fd, const char* name)
 
   if (outcome != ESP_OK)
   {
-    telnetPrintf(fd, "settings load of %s failed: %s\r\n", name, esp_err_to_name(outcome));
+    char problem[128];
+
+    loggerSettingsLastImportProblem(problem, sizeof problem);
+
+    if (problem[0] != '\0')
+    {
+      telnetPrintf(fd, "settings load of %s failed: %s\r\n", name, problem);
+      telnetPrintf(fd,
+                   "settings files carry the sections [p1port] [display] [mbus] [mqtt] "
+                   "[network] [store] [tariffs]; a contract document is restored with "
+                   "'contract load %s'\r\n",
+                   name);
+    }
+    else
+    {
+      telnetPrintf(fd, "settings load of %s failed: %s\r\n", name, esp_err_to_name(outcome));
+    }
+
     return;
   }
 
   telnetPrintf(fd, "loaded %" PRIu32 " setting(s) from %s into NVS - restart to apply them\r\n",
                fields, name);
+}
+
+//-- Answers the contract load question with a typed (or directly supplied)
+//-- name: the file is parsed with the contract parser - the same verdict the
+//-- SPA's contract panel gets - and saved into the contract store. A rejected
+//-- document names its section, property and line and leaves the store
+//-- untouched; a saved one reports its installation state (issue #19).
+static void answerContractLoadName(int fd, const char* name)
+{
+  if (!telnetFileExists(name))
+  {
+    telnetPrintf(fd, "no such file on the volume: '%s'\r\n", name);
+    return;
+  }
+
+  char path[TELNET_PATH_BYTES];
+  snprintf(path, sizeof path, "%s/%s", loggerStoreMountPoint(), name);
+
+  FILE* file = fopen(path, "rb");
+
+  if (file == NULL)
+  {
+    telnetPrintf(fd, "file '%s' could not be opened (errno %d)\r\n", name, errno);
+    return;
+  }
+
+  fseek(file, 0, SEEK_END);
+  long fileSize = ftell(file);
+  rewind(file);
+
+  if ((fileSize <= 0) || ((size_t)fileSize > LOGGER_CONTRACT_FILE_MAX_BYTES))
+  {
+    fclose(file);
+    telnetPrintf(fd, "file '%s' is %ld bytes - the contract document limit is %u bytes\r\n", name,
+                 fileSize, (unsigned)LOGGER_CONTRACT_FILE_MAX_BYTES);
+    return;
+  }
+
+  char* text = malloc((size_t)fileSize + 1u);
+
+  if (text == NULL)
+  {
+    fclose(file);
+    telnetPrintf(fd, "out of memory reading '%s'\r\n", name);
+    return;
+  }
+
+  size_t readCount = fread(text, 1u, (size_t)fileSize, file);
+  fclose(file);
+  text[readCount] = '\0';
+
+  loggerContract* model = calloc(1, sizeof *model);
+  loggerContractParseResult parse;
+  memset(&parse, 0, sizeof parse);
+
+  esp_err_t parsed =
+      (model != NULL) ? loggerContractParse(text, readCount, model, &parse) : ESP_ERR_NO_MEM;
+
+  if ((parsed != ESP_OK) || (!parse.ok))
+  {
+    telnetPrintf(fd, "contract load of %s failed: line %u: %s\r\n", name, (unsigned)parse.line,
+                 parse.problem);
+    free(model);
+    free(text);
+    return;
+  }
+
+  esp_err_t saved = loggerContractSave(model);
+
+  if (saved != ESP_OK)
+  {
+    telnetPrintf(fd, "contract parse of %s was ok but the save failed: %s\r\n", name,
+                 esp_err_to_name(saved));
+  }
+  else
+  {
+    telnetPrintf(fd, "contract saved from %s - installed: %s\r\n", name,
+                 loggerContractInstalled() ? "yes" : "no");
+  }
+
+  free(model);
+  free(text);
 }
 
 //-- --------------------------------------------------------------------------
@@ -2115,6 +2222,18 @@ static void handleTab(int fd, char* line, size_t* linePos)
         {
           tableNames = settingsActions;
           tableNameCount = sizeof settingsActions / sizeof settingsActions[0];
+        }
+        else
+        {
+          fileCompletion = true;
+        }
+      }
+      else if (strcmp(command, "contract") == 0)
+      {
+        if (wordIndex == 1u)
+        {
+          tableNames = contractActions;
+          tableNameCount = sizeof contractActions / sizeof contractActions[0];
         }
         else
         {
@@ -2618,6 +2737,24 @@ static bool handleLine(int fd, char* line)
     return true;
   }
 
+  //-- contract load awaits the file name the same way: an empty line cancels.
+  if (contractAwaitingLoadName)
+  {
+    contractAwaitingLoadName = false;
+
+    if (*line == '\0')
+    {
+      telnetPrintf(fd, "load cancelled\r\n");
+    }
+    else
+    {
+      answerContractLoadName(fd, line);
+    }
+
+    telnetShowPrompt(fd);
+    return true;
+  }
+
   //-- settings load awaits the file to read back: the load needs a name, so
   //-- an empty line cancels; the values land in NVS and apply on a restart.
   if (settingsAwaitingLoadName)
@@ -3039,6 +3176,50 @@ static bool handleLine(int fd, char* line)
           snprintf(pendingQuestion, sizeof pendingQuestion, "%s", "load what settings file: ");
           loggerControlConsoleSetPrompt(NULL);
           telnetPrintf(fd, "\r\nload what settings file: ");
+          return true;
+        }
+      }
+    }
+  }
+  else if (strcmp(command, "contract") == 0)
+  {
+    //-- load reads an energyContract.ini back from the volume into the
+    //-- contract store - the SPA's contract panel has the same save path;
+    //-- the action shortens like the command words and the file name may
+    //-- follow it directly; without one load asks.
+    char* cursor = (arguments != NULL) ? arguments : (char*)"";
+    char* actionText = nextArgument(&cursor);
+    const char* action =
+        (actionText != NULL)
+            ? resolveOption(fd, actionText, contractActions,
+                            sizeof contractActions / sizeof contractActions[0], "contract action")
+            : NULL;
+
+    if (actionText == NULL)
+    {
+      telnetPrintf(fd, "usage: contract load [file]\r\n");
+    }
+    else if (action == NULL)
+    {
+      //-- resolveOption reported the unknown or ambiguous action.
+    }
+    else if (strcmp(action, "load") == 0)
+    {
+      if (telnetVolumeMounted(fd))
+      {
+        char* fileName = trimSpaces(cursor);
+
+        if (fileName[0] != '\0')
+        {
+          answerContractLoadName(fd, fileName);
+        }
+        else
+        {
+          contractAwaitingLoadName = true;
+          snprintf(pendingQuestion, sizeof pendingQuestion, "%s",
+                   "contract load file name (e.g. energyContract.ini): ");
+          loggerControlConsoleSetPrompt(NULL);
+          telnetPrintf(fd, "\r\ncontract load file name (e.g. energyContract.ini): ");
           return true;
         }
       }

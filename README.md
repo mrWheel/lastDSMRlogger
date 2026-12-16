@@ -860,7 +860,11 @@ these commands (read-only except `populate` and `ring2csv`, which write to
 the LittleFS volume, `filesystem delete` and `filesystem rename`, which remove
 or rename one volume file after a typed confirmation, `settings save` and
 `settings load`, which export the NVS settings to an ini file on the volume
-and import one back, `sync`, which commits the ring files to storage,
+and import one back (a file that is not a settings export is reported with
+the section, key and line that broke it, and the answer names the route for
+that document), `contract load`, which reads an `energyContract.ini` back
+from the volume into the contract store through the same parser and save
+path as the SPA's contract panel, `sync`, which commits the ring files to storage,
 `zerocounters`, which zeroes the reception, boot and MQTT counters after a typed
 confirmation, `bucketfix`, which replaces one amount of a ring's open period
 and commits the ring files, and `restart`, which synchronises the ring files

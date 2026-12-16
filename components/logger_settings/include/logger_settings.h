@@ -415,6 +415,12 @@ esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFiel
 //-- applied; they apply after a restart.
 esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFields);
 
+//-- Copies the problem the last ini import stopped at (unknown section or
+//-- key, malformed value, with section, key and line) into out; empty when
+//-- the import did not fail inside the line walk. The console names it in
+//-- its settings-load answer (issue #19).
+void loggerSettingsLastImportProblem(char* out, size_t outSize);
+
 //-- Serialises the complete stored configuration into a caller buffer: the
 //-- same plain ascii ini loggerSettingsExportToFile() writes, NUL-terminated
 //-- on success. includePassword false omits the mqtt password key entirely
