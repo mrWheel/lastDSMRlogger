@@ -3468,7 +3468,7 @@ function ringEditAnalyzeRuns(snapshot, rebuilt, channel, selection)
     {
       fillEnd = first - 1;
 
-      while ((fillEnd + 1 <= end) && (selection[fillEnd + 1] !== false))
+      while ((fillEnd + 1 <= end) && (selection.checked[fillEnd + 1] !== false))
       {
         fillEnd++;
       }
@@ -3649,7 +3649,7 @@ function ringEditPlanMissedFills(snapshot, rebuilt, selection)
     {
       for (let row = start; row <= end; row++)
       {
-        boxOff = boxOff || (selection[row] === false);
+        boxOff = boxOff || (selection.checked[row] === false);
       }
     }
 
@@ -3937,20 +3937,27 @@ function ringEditPlanGapFills(snapshot, rebuilt, selection)
 
   const groups = ringEditCheckedGroups(selection, count);
 
-  //-- Only the groups the operator checked on top of the automatic
-  //-- proposal join the region spreads; the groups the proposal made
+  //-- Only the groups with a row the operator checked on top of the
+  //-- automatic proposal — or a row the equality-pair rule flagged as
+  //-- corrupted — join the region spreads; the groups the proposal made
   //-- itself keep the run and missed spreads above.
   const auto = (selection !== undefined) ? selection.auto : undefined;
+  const suspect = (selection !== undefined) ? selection.suspect : undefined;
   const regionGroups = groups.filter((group) =>
   {
-    if (auto === undefined)
+    if ((auto === undefined) && (suspect === undefined))
     {
       return true;
     }
 
     for (let row = group.start; row <= group.end; row++)
     {
-      if (auto[row] !== true)
+      if ((suspect !== undefined) && (suspect[row] === true))
+      {
+        return true;
+      }
+
+      if ((auto !== undefined) && (auto[row] !== true))
       {
         return true;
       }
@@ -4219,7 +4226,67 @@ function ringEditDetectGaps(snapshot)
     }
   }
 
-  return {checked: checked, auto: auto};
+  //-- Corrupted readings between two equal readings: when a newer and an
+  //-- older record carry the same reading and every record between them
+  //-- differs from it, the rows in between are corrupted (the split, halved
+  //-- or negative staircase the editor produced earlier) — they get a
+  //-- checked box and [Fill gaps] replaces them between the equal anchors
+  //-- (issue #26). The locked newest record is never an anchor; a flat-off
+  //-- history (the rows between equal too) never trips the rule.
+  const suspect = new Array(count).fill(false);
+
+  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+  {
+    const values = stored.readings.map((row) => row[channel]);
+    let advances = false;
+
+    for (let index = 1; index < count; index++)
+    {
+      if (values[index] !== values[0])
+      {
+        advances = true;
+        break;
+      }
+    }
+
+    if (!advances)
+    {
+      continue;
+    }
+
+    for (let newer = 1; newer < count - 2; newer++)
+    {
+      const newerM = Math.round(values[newer] * 1000);
+
+      for (let older = newer + 2; older < count; older++)
+      {
+        if (Math.round(values[older] * 1000) !== newerM)
+        {
+          continue;
+        }
+
+        let equalsBetween = false;
+
+        for (let row = newer + 1; row < older; row++)
+        {
+          equalsBetween = equalsBetween || (Math.round(values[row] * 1000) === newerM);
+        }
+
+        if (equalsBetween)
+        {
+          continue;
+        }
+
+        for (let row = newer + 1; row < older; row++)
+        {
+          suspect[row] = true;
+          checked[row] = true;
+        }
+      }
+    }
+  }
+
+  return {checked: checked, auto: auto, suspect: suspect};
 }
 
 // One gap checkbox changed. Turning a box off also turns off every older
@@ -4760,17 +4827,38 @@ function ringEditFillGaps()
   }
 
   // Every control is frozen until the pass is done and the table repainted.
+  // A failure inside the pass must never leave the editor frozen: the
+  // finally releases the freeze again and the catch reports the failure
+  // (issue #26).
   ringEditSetBusy(true);
 
+  try
+  {
+    ringEditRunFillGaps(snapshot);
+  }
+  catch (error)
+  {
+    setRingEditState("Fill gaps could not run: " + error.message + ".");
+  }
+  finally
+  {
+    ringEditSetBusy(false);
+  }
+}
+
+// The [Fill gaps] pass itself; the freeze around it has a single owner
+// (ringEditFillGaps). Pure planning plus the draft writes — the repaint and
+// the status follow once the freeze is released.
+function ringEditRunFillGaps(snapshot)
+{
   const ring = snapshot.ring;
   const existing = ringEditor.drafts[ring] || {rows: {}};
   const selection = ringEditor.gapSelection[ring];
   const plan = ringEditPlanGapFills(snapshot, ringEditRebuild(snapshot, existing),
-                                    (selection !== null) ? selection.checked : undefined);
+                                    (selection !== null) ? selection : undefined);
 
   if (plan.fills.length === 0)
   {
-    ringEditSetBusy(false);
     setRingEditState(plan.skipped.length === 0 ?
                      "No equal-reading gaps to distribute in the " + ring + " ring." :
                      "No gaps could be distributed in the " + ring + " ring.");
@@ -4815,10 +4903,9 @@ function ringEditFillGaps()
 
   const channels = new Set(plan.fills.map((fill) => fill.channel)).size;
 
-  // Release the freeze and repaint first (restores the buttons and Save's
-  // enabled state), then report what the pass did and what still blocks or
-  // needs a confirmation.
-  ringEditSetBusy(false);
+  // Repaint first (restores the buttons and Save's enabled state), then
+  // report what the pass did and what still blocks or needs a confirmation;
+  // the freeze is released by the wrapper around this function.
   renderRingEditorTable();
 
   setRingEditState("Distributed " + plan.fills.length + " gap(s) over " + channels +
