@@ -93,10 +93,11 @@ void loggerBoardSetDisplayTimeoutMinutes(uint16_t minutes);
 
 //-- Appends one line to the scrolling boot log shown before the first
 //-- accepted telegram: the newest lines stand at the bottom of the panel
-//-- and older ones scroll off the top once the log is full. The line is
-//-- clipped to the panel width; while the power screens are active the
-//-- line is dropped (the boot log no longer has a screen). A NULL or empty
-//-- line appends nothing.
+//-- and older ones scroll off the top once the log is full. A line longer
+//-- than the panel width wraps into the rows below (whole words moved to
+//-- the next row), so no joined SSID or IP loses its tail; while the power
+//-- screens are active the line is dropped (the boot log no longer has a
+//-- screen). A NULL or empty line appends nothing.
 void loggerBoardBootLog(const char* line);
 
 //-- Shows the name of the screen the browser is currently on as a boot
@@ -111,9 +112,10 @@ void loggerBoardShowParserVersion(const char* version);
 //-- Notes an accepted telegram on the P1 input as a boot log line.
 void loggerBoardNoteTelegram(uint32_t sequence);
 
-//-- Notes that the captive portal is active at the given URL as boot log
-//-- lines.
-void loggerBoardWifiPortal(const char* url);
+//-- Notes that the captive portal is active as boot log lines: the setup
+//-- state, the access point to join (apSsid) and the URL to open. A longer
+//-- access point name wraps into the rows below instead of being clipped.
+void loggerBoardWifiPortal(const char* apSsid, const char* url);
 
 //-- Notes the joined network and the assigned IP address as boot log lines
 //-- (and feeds the SSID and IP of the SYSTEM INFO (Meter & Net) screen).

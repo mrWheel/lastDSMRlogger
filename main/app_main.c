@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.2.0";
+static const char* PROG_VERSION = "v1.2.2";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -103,7 +103,22 @@ static const char* tag = "appMain";
 //-- recovery for longer than this.
 #define WIFI_RECONCILE_MS 30000
 
+//-- The captive portal access point of the first-boot setup.
+#define WIFI_PROV_AP_SSID "lastDSMRlogger-Setup"
+
+//-- After a completed portal setup the device restarts into the regular
+//-- boot path: the staged ring records reach storage first (bounded), then
+//-- a short pause lets the operator read the joined SSID and IP on the
+//-- panel before the reboot tears the screen down.
+#define WIFI_PORTAL_RESTART_SYNC_MS 10000
+#define WIFI_PORTAL_RESTART_PAUSE_MS 5000
+
 static volatile bool wifiEverConnected = false;
+
+//-- True from the moment the captive portal opens until the station joins
+//-- through it: the join that follows a portal setup ends in a restart so
+//-- the device comes up the way every boot does (issue #16).
+static volatile bool wifiPortalUsed = false;
 
 //-- Set when the stored display mode is "No Display": the panel comes up
 //-- for a reliable boot and the tear-down follows the first join (see
@@ -647,6 +662,29 @@ static void handleStationUp(void)
   //-- The component needs a station address before it can listen (and the
   //-- host tool needs a resolved name), so the OTA listener opens here.
   startOtaUpload();
+
+  //-- The join came through the captive portal: the credentials are stored
+  //-- and the station has an address, so restart into the regular boot
+  //-- path — the operator gets the full boot log and a device that comes
+  //-- up the way every boot does instead of a portal session that just
+  //-- quietly carries on (issue #16). The staged ring records reach
+  //-- storage first, then a short pause lets the joined SSID and IP be
+  //-- read on the panel before the reboot tears the screen down.
+  if (wifiPortalUsed)
+  {
+    wifiPortalUsed = false;
+
+    LOGGER_LOGW(tag, "portal setup complete: restarting into the stored credentials");
+    loggerBoardBootLog("setup done, restarting");
+
+    if (loggerStoreRequestSyncAndWait(WIFI_PORTAL_RESTART_SYNC_MS))
+    {
+      LOGGER_LOGI(tag, "ring files synchronised before the portal restart");
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(WIFI_PORTAL_RESTART_PAUSE_MS));
+    esp_restart();
+  }
 }
 
 //-- One reconnect slot per outage: the next attempt gets a due time, the
@@ -984,8 +1022,16 @@ static void onWifiConnected(void)
 
 static void onWifiPortalStart(void)
 {
-  loggerBoardWifiPortal("http://192.168.4.1/");
-  LOGGER_LOGI(tag, "captive portal open: connect to the setup AP and visit http://192.168.4.1/");
+  //-- The operator must see this on the serial monitor (the WARN level
+  //-- survives the quiet default) and on the panel: on a fresh device the
+  //-- portal is the only way to enter the Wi-Fi credentials. The flag arms
+  //-- the restart that follows the join through the portal.
+  wifiPortalUsed = true;
+  loggerBoardWifiPortal(WIFI_PROV_AP_SSID, "http://192.168.4.1/");
+  LOGGER_LOGW(tag,
+              "WIFI SETUP: captive portal open - join access point '%s' and open "
+              "http://192.168.4.1/ to enter the Wi-Fi credentials",
+              WIFI_PROV_AP_SSID);
 }
 
 static void wifiTask(void* argument)
@@ -1032,7 +1078,7 @@ static void wifiTask(void* argument)
       IP_EVENT, IP_EVENT_STA_LOST_IP, &wifiManagerEventHandler, NULL, &ipLostHandler));
 
   wifi_prov_config_t provisionerConfig = WIFI_PROV_DEFAULT_CONFIG();
-  provisionerConfig.ap_ssid = "lastDSMRlogger-Setup";
+  provisionerConfig.ap_ssid = WIFI_PROV_AP_SSID;
   provisionerConfig.on_connected = onWifiConnected;
   provisionerConfig.on_portal_start = onWifiPortalStart;
 
@@ -1398,6 +1444,13 @@ void app_main(void)
   esp_log_level_set("*", ESP_LOG_WARN);
   esp_log_level_set("loggerTariffs", ESP_LOG_INFO);
   esp_log_level_set("loggerTelnet", ESP_LOG_INFO);
+
+  //-- The application tag runs at INFO so the serial monitor tells the
+  //-- Wi-Fi setup story on its own: the provisioning start, the captive
+  //-- portal, the joined network with its address and the service startup
+  //-- (issue #16 — on a fresh device the monitor must make the state clear
+  //-- without opening the panel or the SPA).
+  esp_log_level_set("appMain", ESP_LOG_INFO);
 
   LOGGER_LOGI(tag, "lastDSMRlogger %s starting", PROG_VERSION);
   LOGGER_LOGI(tag, "parserDSMR library version %s", dsmrParserVersion());

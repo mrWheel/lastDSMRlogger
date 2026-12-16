@@ -119,6 +119,12 @@ static const char* tag = "loggerBoard";
 //-- of them as fit its height and the newest ones stay on the glass.
 #define BOARD_BOOT_LOG_LINES 15
 
+//-- A logical boot log line longer than the panel width is wrapped into
+//-- this many physical rows (whole words moved to the next row, an over-long
+//-- word broken), so a joined SSID or IP never loses its tail to the clip.
+//-- The boot lines this logger writes never need more than two rows.
+#define BOARD_BOOT_LOG_WRAP_MAX_ROWS 3
+
 //-- The pause before the power screens take over: the first accepted
 //-- telegram arms it so the boot lines can be read; the first telegram
 //-- after the pause clears the log and shows PHASE LOAD. Telegram lines
@@ -428,7 +434,11 @@ static void refreshDebugLines(void)
     rows = BOARD_BOOT_LOG_LINES;
   }
 
-  if ((int)board.bootLogCount > rows)
+  //-- The window is the panel height, never the stored line count: once the
+  //-- log holds more rows than the panel shows, the oldest ones scroll off
+  //-- the top and the newest stay pinned at the bottom (drawing from the
+  //-- oldest row instead would push the newest lines below the glass).
+  if ((int)board.bootLogCount < rows)
   {
     rows = (int)board.bootLogCount;
   }
@@ -445,8 +455,58 @@ static void refreshDebugLines(void)
 
 static bool boardEnsurePrepared(void);
 
+//-- Wraps one logical boot log line into physical rows of at most
+//-- BOARD_CHARS_PER_LINE characters: words move whole to the next row and a
+//-- word longer than the row is broken at its edge, so no line ever loses
+//-- its tail to the panel-width clip. At most BOARD_BOOT_LOG_WRAP_MAX_ROWS
+//-- rows come out; the boot lines this logger writes never need more.
+static uint8_t bootLogWrapLines(const char* text, char rows[][BOARD_TEXT_MAX])
+{
+  uint8_t count = 0;
+  size_t length = strlen(text);
+  size_t pos = 0;
+
+  while ((pos < length) && (count < BOARD_BOOT_LOG_WRAP_MAX_ROWS))
+  {
+    size_t remaining = length - pos;
+    size_t take = (remaining <= BOARD_CHARS_PER_LINE) ? remaining : BOARD_CHARS_PER_LINE;
+
+    if (take < remaining)
+    {
+      //-- Break at the last space inside the row so words stay whole; with
+      //-- no space in sight the row breaks hard at its edge.
+      size_t split = BOARD_CHARS_PER_LINE;
+
+      for (size_t index = BOARD_CHARS_PER_LINE; index > 1; index--)
+      {
+        if (text[pos + index - 1] == ' ')
+        {
+          split = index - 1;
+          break;
+        }
+      }
+
+      take = split;
+    }
+
+    memcpy(rows[count], text + pos, take);
+    rows[count][take] = '\0';
+    pos += take;
+    count++;
+
+    //-- Consume the spaces the break ran into so a row never starts with one.
+    while ((pos < length) && (text[pos] == ' '))
+    {
+      pos++;
+    }
+  }
+
+  return count;
+}
+
 //-- Appends one line to the scrolling boot log under the drawing mutex:
-//-- the oldest line makes room when the log is full and the board task
+//-- the line is wrapped into the physical rows the panel width carries and
+//-- the oldest rows make room when the log is full, while the board task
 //-- renders the scrolled log on its own stack. While the power screens are
 //-- active (or no panel exists) the line is dropped: the boot log has no
 //-- screen anymore. Telegram lines (telegramLine true) also stay out while
@@ -455,6 +515,14 @@ static bool boardEnsurePrepared(void);
 static void bootLogAppend(const char* line, bool telegramLine)
 {
   if ((line == NULL) || (line[0] == '\0') || !boardEnsurePrepared())
+  {
+    return;
+  }
+
+  char rows[BOARD_BOOT_LOG_WRAP_MAX_ROWS][BOARD_TEXT_MAX];
+  uint8_t rowCount = bootLogWrapLines(line, rows);
+
+  if (rowCount == 0u)
   {
     return;
   }
@@ -470,17 +538,21 @@ static void bootLogAppend(const char* line, bool telegramLine)
       return;
     }
 
-    if (board.bootLogCount >= BOARD_BOOT_LOG_LINES)
+    for (uint8_t index = 0; index < rowCount; index++)
     {
-      //-- Scroll: every stored line moves up one row and the oldest one
-      //-- leaves the log for good.
-      memmove(&board.bootLog[0], &board.bootLog[1],
-              (BOARD_BOOT_LOG_LINES - 1u) * sizeof board.bootLog[0]);
-      board.bootLogCount = (uint8_t)(BOARD_BOOT_LOG_LINES - 1u);
+      if (board.bootLogCount >= BOARD_BOOT_LOG_LINES)
+      {
+        //-- Scroll: every stored row moves up one row and the oldest one
+        //-- leaves the log for good.
+        memmove(&board.bootLog[0], &board.bootLog[1],
+                (BOARD_BOOT_LOG_LINES - 1u) * sizeof board.bootLog[0]);
+        board.bootLogCount = (uint8_t)(BOARD_BOOT_LOG_LINES - 1u);
+      }
+
+      snprintf(board.bootLog[board.bootLogCount], sizeof board.bootLog[0], "%s", rows[index]);
+      board.bootLogCount++;
     }
 
-    snprintf(board.bootLog[board.bootLogCount], sizeof board.bootLog[0], "%s", line);
-    board.bootLogCount++;
     board.redrawRequested = true;
   }
 
@@ -2313,13 +2385,19 @@ void loggerBoardNoteTelegram(uint32_t sequence)
   bootLogAppend(line, true);
 }
 
-void loggerBoardWifiPortal(const char* url)
+void loggerBoardWifiPortal(const char* apSsid, const char* url)
 {
-  bootLogAppend("wifi   : portal open", false);
+  //-- Three short lines that fit the panel width: the setup state, the
+  //-- access point to join and the address to open. A longer access point
+  //-- name wraps into the rows below instead of being clipped.
+  bootLogAppend("wifi : setup portal open", false);
 
-  char ipLine[BOARD_TEXT_MAX];
-  snprintf(ipLine, sizeof ipLine, "ip     : %s", (url != NULL) ? url : "http://192.168.4.1/");
-  bootLogAppend(ipLine, false);
+  char line[BOARD_TEXT_MAX];
+  snprintf(line, sizeof line, "ap : %s", (apSsid != NULL) ? apSsid : "lastDSMRlogger-Setup");
+  bootLogAppend(line, false);
+
+  snprintf(line, sizeof line, "open %s", (url != NULL) ? url : "http://192.168.4.1/");
+  bootLogAppend(line, false);
 }
 
 void loggerBoardWifiConnected(const char* ssid, const char* ip)
@@ -2329,11 +2407,13 @@ void loggerBoardWifiConnected(const char* ssid, const char* ip)
     return;
   }
 
+  //-- Short lines that fit the panel width: the joined access point and
+  //-- the plain address (no URL prefix), so the whole IP stays on one row.
   char line[BOARD_TEXT_MAX];
-  snprintf(line, sizeof line, "wifi   : joined %s", (ssid != NULL) ? ssid : "?");
+  snprintf(line, sizeof line, "wifi   : %s", (ssid != NULL) ? ssid : "?");
   bootLogAppend(line, false);
 
-  snprintf(line, sizeof line, "ip     : http://%s", (ip != NULL) ? ip : "?");
+  snprintf(line, sizeof line, "ip     : %s", (ip != NULL) ? ip : "?");
   bootLogAppend(line, false);
 
   //-- Plain SSID and IP for the system information view.
