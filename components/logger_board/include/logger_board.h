@@ -21,10 +21,12 @@
 //-- PHASE POWER screen per phase plus a TOTAL screen (each showing only
 //-- the active direction of its channel: the direction word, the watts of
 //-- that direction as 90 px digit bitmaps with the unit W behind them and
-//-- the running cost line) and seven SYSTEM INFO screens (every fact as a
+//-- the running cost line), seven SYSTEM INFO screens (every fact as a
 //-- title-case label on its own line in the 20 px face with its value
 //-- indented three characters on the line below, so no fact is ever cut
-//-- short). Every screen has a dark blue heading row with
+//-- short) and, after the System Info screens, a scrolling log screen
+//-- showing the newest log lines with no heading and no status rows.
+//-- Every screen except the log screen has a dark blue heading row with
 //-- the screen name left and its function right in white, a dark blue
 //-- status row at the bottom carrying the accepted telegram counter only
 //-- (`Telgrms <n>`, in white) and a fully
@@ -91,13 +93,12 @@ void loggerBoardSetDisplayTimeoutMinutes(uint16_t minutes);
 //-- Boot log (the scrolling lines before the first telegram)
 //-- --------------------------------------------------------------------------
 
-//-- Appends one line to the scrolling boot log shown before the first
-//-- accepted telegram: the newest lines stand at the bottom of the panel
-//-- and older ones scroll off the top once the log is full. A line longer
-//-- than the panel width wraps into the rows below (whole words moved to
-//-- the next row), so no joined SSID or IP loses its tail; while the power
-//-- screens are active the line is dropped (the boot log no longer has a
-//-- screen). A NULL or empty line appends nothing.
+//-- Appends one line to the scrolling log: the newest lines stand at the
+//-- bottom of the panel and older ones scroll off the top once the log is
+//-- full. A line longer than the panel width wraps into the rows below
+//-- (whole words moved to the next row). The log keeps collecting after
+//-- the power screens take over — the log screen keeps showing the newest
+//-- lines. A NULL or empty line appends nothing.
 void loggerBoardBootLog(const char* line);
 
 //-- Shows the name of the screen the browser is currently on as a boot

@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.2.2";
+static const char* PROG_VERSION = "v1.2.3";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1428,8 +1428,9 @@ static void receiverStartTask(void* argument)
   else
   {
     //-- The last boot line before the first telegram takes the screen over:
-    //-- the panel keeps this log until then.
-    loggerBoardBootLog("p1 up, waiting telegram");
+    //-- the panel keeps this log until then, and the log screen keeps it
+    //-- alive afterwards (issue #18).
+    loggerBoardBootLog("Waiting for Telegram");
   }
 
   vTaskDelete(NULL);
@@ -1542,6 +1543,11 @@ void app_main(void)
   else
   {
     LOGGER_LOGI(tag, "no valid stored settings, awaiting configuration");
+
+    //-- The boot still ends on the same final line: with no stored
+    //-- configuration the receiver task never starts, and without this
+    //-- line the boot log would end mid-sequence (issue #18).
+    loggerBoardBootLog("Waiting for Telegram");
   }
 
   //-- The settings view notifies this application after a complete save so
