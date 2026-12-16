@@ -267,6 +267,7 @@ typedef enum
   BOARD_SCREEN_SYSTEM_5,
   BOARD_SCREEN_SYSTEM_6,
   BOARD_SCREEN_SYSTEM_7,
+  BOARD_SCREEN_LOG, //-- the scrolling log lines, after the last System Info screen
   BOARD_SCREEN_COUNT
 } BoardScreen;
 
@@ -504,14 +505,15 @@ static uint8_t bootLogWrapLines(const char* text, char rows[][BOARD_TEXT_MAX])
   return count;
 }
 
-//-- Appends one line to the scrolling boot log under the drawing mutex:
-//-- the line is wrapped into the physical rows the panel width carries and
-//-- the oldest rows make room when the log is full, while the board task
-//-- renders the scrolled log on its own stack. While the power screens are
-//-- active (or no panel exists) the line is dropped: the boot log has no
-//-- screen anymore. Telegram lines (telegramLine true) also stay out while
-//-- the pre-takeover pause runs: the pause exists to read the boot lines
-//-- and a telegram per second would scroll them off the glass.
+//-- Appends one line to the scrolling log under the drawing mutex: the
+//-- line is wrapped into the physical rows the panel width carries and the
+//-- oldest rows make room when the log is full, while the board task
+//-- renders the scrolled log on its own stack. The log keeps collecting
+//-- after the power screens take over, because the log screen keeps
+//-- showing the newest lines (issue #18). Telegram lines (telegramLine
+//-- true) stay out while the pre-takeover pause runs: the pause exists to
+//-- read the boot lines and a telegram per second would scroll them off
+//-- the glass.
 static void bootLogAppend(const char* line, bool telegramLine)
 {
   if ((line == NULL) || (line[0] == '\0') || !boardEnsurePrepared())
@@ -529,7 +531,7 @@ static void bootLogAppend(const char* line, bool telegramLine)
 
   xSemaphoreTake(board.mutex, portMAX_DELAY);
 
-  if (board.available && !board.panelActive)
+  if (board.available)
   {
     if (telegramLine && board.bootPauseArmed &&
         ((int32_t)(xTaskGetTickCount() - board.bootPauseUntilTick) < 0))
@@ -1922,6 +1924,14 @@ static void drawActiveView(void)
   if (board.currentScreen == BOARD_SCREEN_SYSTEM_7)
   {
     drawSystemMqtt2View();
+    return;
+  }
+
+  if (board.currentScreen == BOARD_SCREEN_LOG)
+  {
+    //-- The log screen carries no heading row and no status row: the log
+    //-- lines use the whole panel, newest at the bottom.
+    refreshDebugLines();
     return;
   }
 

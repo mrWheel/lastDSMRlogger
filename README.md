@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [99] - 15-12-2026 - 17:13
+fileVersion: [100] - 16-12-2026 - 13:17
 
-Buildnumber: 69
-Last update-date: 2026-12-15
+Buildnumber: 70
+Last update-date: 2026-12-16
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -61,9 +61,9 @@ What the logger offers, in short — every topic is covered in its own section:
   months) with `ring2csv` export and `populate` import, plus an in-browser
   editor that repairs keys and consumption in one durable transaction
   (section 6);
-- **On-device TFT panel** — ten user screens (watt bars, per-minute
+- **On-device TFT panel** — fourteen user screens (watt bars, per-minute
   import/export history, per-phase import/export with live price boxes,
-  system info) browsed with the rotary
+  system info and the scrolling log) browsed with the rotary
   encoder; piggyback-board mode only (section 6);
 - **OTA firmware upload** — push a fresh build over the local network, no
   screwdriver needed (section 2);
