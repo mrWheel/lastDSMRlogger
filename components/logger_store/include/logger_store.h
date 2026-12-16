@@ -528,6 +528,30 @@ typedef bool (*loggerStoreFileVisitor)(const char* name, bool isDirectory, bool 
 //-- the volume directory could not be opened and ESP_OK otherwise.
 esp_err_t loggerStoreListFiles(loggerStoreFileVisitor visitor, void* userData);
 
+//-- True when the volume file is one of the three live ring files the
+//-- store task keeps open (hours.rfs, days.rfs, months.rfs) — a system
+//-- file. littlefs refuses to unlink a live file (EBUSY), so the
+//-- console's delete asks one more confirmation before it removes such
+//-- a file through loggerStoreRemoveSystemFile(). The name may carry the
+//-- mount point; the comparison is case-insensitive.
+bool loggerStoreIsSystemFile(const char* fileName);
+
+//-- Removes one live ring file on the operator's confirmed order (the
+//-- console's system-file delete): the store task releases the handle,
+//-- unlinks the ring file and its .rfs.lck lock file, then freezes write
+//-- access to the ring for one minute — no snapshot, commit or reopen
+//-- touches it in that window, so a replacement file can be uploaded
+//-- over the SMB share. When the freeze expires the ring reopens with
+//-- its retained records, or is created empty on the empty volume and
+//-- reseeded from the next telegram. Blocks until the store task has
+//-- answered (bounded at 75 s). Returns ESP_OK on success,
+//-- ESP_ERR_NOT_FOUND when the name is no ring file,
+//-- ESP_ERR_INVALID_STATE when the store is not running, the ring is not
+//-- open or another store writer holds the locks, and ESP_ERR_TIMEOUT
+//-- when the store task did not answer in time. outReason (optional)
+//-- receives a human-readable failure detail.
+esp_err_t loggerStoreRemoveSystemFile(const char* fileName, char* outReason, size_t reasonSize);
+
 //-- VFS mount point of the LittleFS storage volume, published for the SMB
 //-- network share (the component exposes an already mounted VFS path and
 //-- the store task owns this mount). Returns the absolute mount point while

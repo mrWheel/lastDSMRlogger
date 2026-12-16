@@ -201,6 +201,31 @@ static SemaphoreHandle_t storeWriterMutex;
 //-- task runs the whole transaction between two snapshots).
 static QueueHandle_t editorQueue;
 
+//-- System file removal (the console's confirmed delete of a live ring
+//-- file): systemRemovePending names a request the store task picks up
+//-- between two snapshots (the wake semaphore pulls the task out of its
+//-- minute sleep), systemRemoveDoneSem releases the waiting console and
+//-- systemRemoveOutcome / systemRemoveReason carry the answer. One
+//-- console holds the slot, so one request at a time is enough.
+static volatile bool systemRemovePending = false;
+static volatile loggerMeterRing_t systemRemoveRing;
+static SemaphoreHandle_t systemRemoveDoneSem;
+static volatile esp_err_t systemRemoveOutcome;
+
+//-- The failure detail of the last system file removal, copied to the
+//-- waiting console's reason buffer when the store task answers. A fixed
+//-- buffer keeps a late answer from ever writing into a caller stack
+//-- frame the wait already gave up on.
+static char systemRemoveReason[160];
+
+//-- The one-minute write freeze a removed ring file gets: until the
+//-- deadline the store neither reopens nor commits that ring, so the
+//-- operator can upload a replacement over the SMB share. The deadline
+//-- is a millisecond stamp on the store task's tick clock, 0 when the
+//-- ring is not frozen (or the freeze expired and the ring reopened).
+#define STORE_SYSTEM_FREEZE_MS 60000u
+static uint64_t ringFreezeUntilMs[LOGGER_RING_COUNT];
+
 void loggerStoreSetPricingHooks(const loggerStorePricingHooks* hooks)
 {
   if (hooks == NULL)
@@ -245,6 +270,13 @@ static MeterRing rings[LOGGER_RING_COUNT] = {
     {"months", STORE_MOUNT_POINT "/months.rfs", RING_FILE_SCHEMA_YYMM, 25u, 10000ULL, NULL},
 };
 
+//-- True once the store task has the volume mounted with all three rings
+//-- open (the startup path unregisters the mount again when a ring refuses
+//-- to open). Consumers read this flag instead of a ring handle: a ring
+//-- whose system file was removed under its one-minute freeze stays closed
+//-- while the volume — and everything served from it — stays available.
+static volatile bool volumeMounted = false;
+
 const char* loggerStoreRingName(loggerMeterRing_t ring)
 {
   if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT))
@@ -279,6 +311,43 @@ bool loggerStoreRingFromName(const char* name, loggerMeterRing_t* outRing)
   }
 
   return false;
+}
+
+//-- Resolves a volume file name (with or without the mount point) to the
+//-- ring whose live ring file it is. The three ring files are the system
+//-- files: littlefs refuses to unlink them while the store task holds
+//-- them open (EBUSY), so the console's delete asks one more question
+//-- before releasing and removing one through the store task. False for
+//-- NULL, the empty string and any other name.
+static bool systemFileRingFromName(const char* fileName, loggerMeterRing_t* outRing)
+{
+  if ((fileName == NULL) || (outRing == NULL) || (fileName[0] == '\0'))
+  {
+    return false;
+  }
+
+  const char* base = strrchr(fileName, '/');
+  base = (base != NULL) ? base + 1 : fileName;
+
+  for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+  {
+    const char* slash = strrchr(rings[ring].path, '/');
+    const char* ringFile = (slash != NULL) ? slash + 1 : rings[ring].path;
+
+    if (strcasecmp(base, ringFile) == 0)
+    {
+      *outRing = ring;
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool loggerStoreIsSystemFile(const char* fileName)
+{
+  loggerMeterRing_t ring;
+  return systemFileRingFromName(fileName, &ring);
 }
 
 //-- --------------------------------------------------------------------------
@@ -1001,6 +1070,10 @@ static bool openMeterRings(void)
     }
   }
 
+  //-- The mount and the three rings are up: from here on the volume stays
+  //-- published, even while one ring's system file is removed under its
+  //-- freeze (the ring reopens by itself when the freeze expires).
+  volumeMounted = true;
   return true;
 }
 
@@ -4020,6 +4093,16 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
 
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
+    //-- A ring with no open handle (its system file was removed and its
+    //-- one-minute freeze runs, or a reopen keeps failing) is skipped
+    //-- whole: no seed, no finalization and no upsert against a closed
+    //-- ring. The pricing bucket keeps accumulating and reaches the ring
+    //-- at the first snapshot after it reopens.
+    if (rings[ring].handle == NULL)
+    {
+      continue;
+    }
+
     //-- The tariff amounts belong to the ring's own period: every ring gets
     //-- its own copy of the snapshot, its amounts from the pricing engine's
     //-- open bucket for this ring's period.
@@ -4133,6 +4216,14 @@ static void syncRings(uint64_t hourKey)
 {
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
+    //-- A ring with no open handle (its system file was removed and its
+    //-- one-minute freeze runs, or a reopen keeps failing) has nothing to
+    //-- commit; the other rings still do.
+    if (rings[ring].handle == NULL)
+    {
+      continue;
+    }
+
     esp_err_t result = ringFileSync(rings[ring].handle);
 
     if (result != ESP_OK)
@@ -4147,6 +4238,89 @@ static void syncRings(uint64_t hourKey)
   //-- The verbose console hears the same news the serial log gets.
   loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
                             "store: all ring files synchronized (hour %08" PRIu64 ")", hourKey);
+}
+
+//-- --------------------------------------------------------------------------
+//-- System file removal (the console's confirmed delete of a live ring file)
+//-- --------------------------------------------------------------------------
+
+//-- Writes the failure detail of a system file removal into the fixed
+//-- reason buffer the waiting console reads when the store task answers.
+static void systemRemoveFail(const char* fmt, ...)
+{
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(systemRemoveReason, sizeof systemRemoveReason, fmt, args);
+  va_end(args);
+}
+
+//-- The confirmed removal of one live ring file, on the store task between
+//-- two snapshots: flush and close the handle so littlefs lets the unlink
+//-- through, remove the ring file and its lock file, then freeze the ring
+//-- for one minute — no snapshot, commit or reopen touches it in that
+//-- window, so the operator can upload a replacement over the SMB share.
+//-- When the freeze expires the ring reopens with its retained records, or
+//-- is created empty on the empty volume and reseeded from the next
+//-- telegram. Runs under the editor locks so no walk or import meets the
+//-- closing handle.
+static esp_err_t runSystemRemove(loggerMeterRing_t ring)
+{
+  MeterRing* active = &rings[ring];
+
+  if (active->handle == NULL)
+  {
+    systemRemoveFail("the ring file is not open (the store is not running)");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  if (!storeTakeLocks(pdMS_TO_TICKS(60000)))
+  {
+    systemRemoveFail("another store writer (an editor Save or an import) is still running; "
+                     "try again");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  //-- Flush what the ring staged, then release the handle: from here on
+  //-- littlefs lets both files go.
+  (void)ringFileSync(active->handle);
+  ringFileClose(active->handle);
+  active->handle = NULL;
+
+  int removeErrno = 0;
+
+  if (unlink(active->path) != 0)
+  {
+    removeErrno = errno;
+  }
+
+  //-- ringFileClose already unlinked the lock file; a leftover goes too.
+  char lockPath[EDITOR_PATH_BYTES];
+  snprintf(lockPath, sizeof lockPath, "%s.lck", active->path);
+  (void)unlink(lockPath);
+
+  if (removeErrno != 0)
+  {
+    //-- The file would not go: reopen at once so the ring keeps logging
+    //-- and let the console report the failure (no freeze started).
+    openMeterRing(active);
+    storeReleaseLocks();
+    systemRemoveFail("the ring file could not be removed (errno %d)", removeErrno);
+    return ESP_FAIL;
+  }
+
+  ringFreezeUntilMs[ring] =
+      ((uint64_t)xTaskGetTickCount() * portTICK_PERIOD_MS) + STORE_SYSTEM_FREEZE_MS;
+  storeReleaseLocks();
+
+  LOGGER_LOGW(tag,
+              "system file %s removed on the operator's order: the %s ring stays write-free for "
+              "one minute (a replacement may be uploaded now)",
+              active->path, active->name);
+  loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
+                            "store: system file %s removed; the %s ring is write-free for one "
+                            "minute",
+                            active->path, active->name);
+  return ESP_OK;
 }
 
 static void storeTask(void* argument)
@@ -4190,6 +4364,57 @@ static void storeTask(void* argument)
     {
       runEditorJob(editorJob);
       xSemaphoreGive(editorJob->done);
+    }
+
+    //-- The confirmed system file removal (the console's delete of a live
+    //-- ring file): the store task releases the handle, removes the ring
+    //-- file and its lock file and starts the one-minute freeze; the
+    //-- waiting console is released with the outcome.
+    if (systemRemovePending)
+    {
+      systemRemovePending = false;
+      systemRemoveOutcome = runSystemRemove(systemRemoveRing);
+
+      if (systemRemoveDoneSem != NULL)
+      {
+        xSemaphoreGive(systemRemoveDoneSem);
+      }
+    }
+
+    //-- A ring whose one-minute system file freeze has expired reopens:
+    //-- the uploaded replacement comes back with its records, the empty
+    //-- volume gets a freshly created ring file. While a freeze runs (or
+    //-- a reopen keeps failing) the ring stays closed and the snapshot
+    //-- and the commit skip it.
+    uint64_t freezeNowMs = (uint64_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+    for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+    {
+      if ((rings[ring].handle != NULL) || (ringFreezeUntilMs[ring] == 0u) ||
+          (freezeNowMs < ringFreezeUntilMs[ring]))
+      {
+        continue;
+      }
+
+      ringFreezeUntilMs[ring] = 0u;
+
+      if (openMeterRing(&rings[ring]))
+      {
+        LOGGER_LOGI(tag,
+                    "the %s ring's write freeze expired: the ring file reopened (or was created "
+                    "empty)",
+                    rings[ring].name);
+        loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
+                                  "store: the %s ring reopened after its write freeze",
+                                  rings[ring].name);
+      }
+      else
+      {
+        ringFreezeUntilMs[ring] = freezeNowMs + STORE_SYSTEM_FREEZE_MS;
+        LOGGER_LOGE(tag,
+                    "the %s ring could not be reopened after its freeze: retrying in one minute",
+                    rings[ring].name);
+      }
     }
 
     uint64_t timeStamp = 0u;
@@ -4255,15 +4480,16 @@ static void storeTask(void* argument)
 
 const char* loggerStoreMountPoint(void)
 {
-  //-- The handles are published once the volume is mounted and all three
-  //-- rings are open, so one of them doubles as the "volume available" flag
-  //-- for the SMB share.
-  return (rings[LOGGER_RING_HOURS].handle != NULL) ? STORE_MOUNT_POINT : NULL;
+  //-- The mount is published once the volume is up with all three rings
+  //-- open (the store task's "volume available" flag for the SMB share and
+  //-- every path builder); a ring under its system-file freeze does not
+  //-- take the volume down with it.
+  return volumeMounted ? STORE_MOUNT_POINT : NULL;
 }
 
 bool loggerStoreVolumeInfo(size_t* totalBytes, size_t* usedBytes)
 {
-  if (rings[LOGGER_RING_HOURS].handle == NULL)
+  if (!volumeMounted)
   {
     return false;
   }
@@ -4292,8 +4518,7 @@ bool loggerStoreRfsWearInfo(uint32_t* totalBlocks, uint32_t* blockWritesPerSync,
   size_t total = 0u;
   size_t used = 0u;
 
-  if ((rings[LOGGER_RING_HOURS].handle == NULL) ||
-      (esp_littlefs_info(STORE_PARTITION_LABEL, &total, &used) != ESP_OK) ||
+  if ((!volumeMounted) || (esp_littlefs_info(STORE_PARTITION_LABEL, &total, &used) != ESP_OK) ||
       (total < STORE_LITTLEFS_BLOCK_SIZE))
   {
     return false;
@@ -4389,6 +4614,20 @@ esp_err_t loggerStoreInit(void)
     }
   }
 
+  //-- The completion token of a system file removal (created once, kept
+  //-- for life): the store task gives it once the waiting console's
+  //-- removal has run, whatever its outcome.
+  if (systemRemoveDoneSem == NULL)
+  {
+    systemRemoveDoneSem = xSemaphoreCreateBinary();
+
+    if (systemRemoveDoneSem == NULL)
+    {
+      LOGGER_LOGE(tag, "could not create the store system-remove semaphore");
+      return ESP_ERR_NO_MEM;
+    }
+  }
+
   //-- The editor transaction guards and the Save job queue (created once,
   //-- kept for life; see the RFS history editor section).
   if (storeAccessMutex == NULL)
@@ -4438,8 +4677,9 @@ esp_err_t loggerStoreInit(void)
 
 bool loggerStoreRequestSync(void)
 {
-  //-- The store task must be up with its rings open for a commit to happen.
-  if ((storeWakeSem == NULL) || (rings[LOGGER_RING_HOURS].handle == NULL))
+  //-- The store task must be up with its volume mounted for a commit to
+  //-- happen; a ring under its system-file freeze simply skips that commit.
+  if ((storeWakeSem == NULL) || (!volumeMounted))
   {
     return false;
   }
@@ -4453,7 +4693,7 @@ bool loggerStoreRequestSyncAndWait(uint32_t timeoutMs)
 {
   //-- Same entry conditions as the plain request; the completion token must
   //-- exist too (the store task gives it after every commit).
-  if ((storeWakeSem == NULL) || (syncDoneSem == NULL) || (rings[LOGGER_RING_HOURS].handle == NULL))
+  if ((storeWakeSem == NULL) || (syncDoneSem == NULL) || (!volumeMounted))
   {
     return false;
   }
@@ -4474,6 +4714,56 @@ bool loggerStoreRequestSyncAndWait(uint32_t timeoutMs)
   return (xSemaphoreTake(syncDoneSem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
 }
 
+//-- The bound the system file removal waits for the store task's answer:
+//-- the removal itself waits up to 60 s for the store writer locks (an
+//-- editor Save or an import in flight), plus the removal work itself.
+#define SYSTEM_REMOVE_TIMEOUT_MS 75000u
+
+esp_err_t loggerStoreRemoveSystemFile(const char* fileName, char* outReason, size_t reasonSize)
+{
+  if (outReason != NULL && (reasonSize > 0u))
+  {
+    outReason[0] = '\0';
+  }
+
+  loggerMeterRing_t ring;
+
+  if (!systemFileRingFromName(fileName, &ring))
+  {
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  //-- The store task must be up with the ring open: with no handle there
+  //-- is nothing to release, and a plain delete would have succeeded on
+  //-- the file anyway.
+  if ((storeWakeSem == NULL) || (systemRemoveDoneSem == NULL) || (rings[ring].handle == NULL))
+  {
+    systemRemoveFail("the ring file is not open (the store is not running)");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  //-- Drop a token an earlier removal may have left behind: only a removal
+  //-- completing from this moment on may release the wait below.
+  xSemaphoreTake(systemRemoveDoneSem, 0);
+
+  systemRemoveReason[0] = '\0';
+  systemRemoveRing = ring;
+  systemRemovePending = true;
+  xSemaphoreGive(storeWakeSem);
+
+  if (xSemaphoreTake(systemRemoveDoneSem, pdMS_TO_TICKS(SYSTEM_REMOVE_TIMEOUT_MS)) != pdTRUE)
+  {
+    return ESP_ERR_TIMEOUT;
+  }
+
+  if ((outReason != NULL) && (reasonSize > 0u))
+  {
+    snprintf(outReason, reasonSize, "%s", systemRemoveReason);
+  }
+
+  return systemRemoveOutcome;
+}
+
 //-- The bound the open-period correction waits for a commit, the same bound
 //-- the console's restart waits for before it reboots.
 #define SET_OPEN_PERIOD_SYNC_TIMEOUT_MS 10000u
@@ -4491,10 +4781,12 @@ esp_err_t loggerStoreSetOpenPeriodAmount(loggerMeterRing_t ring, loggerStorePeri
     return ESP_ERR_NOT_SUPPORTED;
   }
 
-  //-- The store task must be up with its rings open: the period key comes
-  //-- from the ring's own schema and century modulus, and the commit below
-  //-- needs the rings.
-  if ((storeWakeSem == NULL) || (rings[LOGGER_RING_HOURS].handle == NULL))
+  //-- The store task must be up with its volume mounted: the period key
+  //-- comes from the ring's own schema and century modulus, and the commit
+  //-- below needs the store. A target ring under its system-file freeze
+  //-- skips that commit; the corrected bucket stays the engine's source of
+  //-- truth and the mirror reaches the ring when it reopens.
+  if ((storeWakeSem == NULL) || (!volumeMounted))
   {
     return ESP_ERR_INVALID_STATE;
   }

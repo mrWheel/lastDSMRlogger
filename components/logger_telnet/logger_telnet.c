@@ -183,6 +183,12 @@ static bool fsAwaitingNewName = false;
 static bool fsAwaitingShowName = false;
 static bool fsAwaitingConfirm = false;
 static bool fsConfirmIsRename = false;
+
+//-- The second question of a delete that met a live ring file: littlefs
+//-- refuses the unlink of a file the store task holds open (EBUSY), so
+//-- the operator confirms once more before the store task releases,
+//-- removes and freezes the file. fsPendingName holds its file.
+static bool fsAwaitingSystemConfirm = false;
 static char fsPendingName[TELNET_LINE_MAX];
 static char fsPendingNewName[TELNET_LINE_MAX];
 static bool settingsAwaitingSaveName = false;
@@ -599,6 +605,10 @@ static void printHelp(int fd)
           "                     LittleFS volume: list files with sizes, capacity\r\n"
           "                     and free space; delete and rename ask the file\r\n"
           "                     names (and an Are you sure (N/y) confirmation);\r\n"
+          "                     deleting a live ring file (the logger holds it\r\n"
+          "                     open) asks one more question and then removes\r\n"
+          "                     it and freezes the ring for a minute, so a\r\n"
+          "                     replacement can be uploaded;\r\n"
           "                     show prints a file's contents skipping control\r\n"
           "                     characters except tab, CR and LF (shown as-is);\r\n"
           "                     the file may follow the command directly\r\n"
@@ -2698,7 +2708,25 @@ static bool handleLine(int fd, char* line)
         }
         else
         {
-          telnetPrintf(fd, "delete of '%s' failed (errno %d)\r\n", fsPendingName, errno);
+          int removeErrno = errno;
+
+          //-- A live ring file: littlefs refuses the unlink while the
+          //-- store task holds it open (EBUSY). The operator gets one
+          //-- more question before the store task releases, removes and
+          //-- freezes the file; any other failed delete reports as of old.
+          if ((removeErrno == EBUSY) && loggerStoreIsSystemFile(fsPendingName))
+          {
+            fsAwaitingSystemConfirm = true;
+            loggerControlConsoleSetPrompt(NULL);
+            telnetPrintf(fd,
+                         "\r\n'%s' is a live ring file: the logger holds it open.\r\n"
+                         "Are you sure to remove this system file? ",
+                         fsPendingName);
+          }
+          else
+          {
+            telnetPrintf(fd, "delete of '%s' failed (errno %d)\r\n", fsPendingName, removeErrno);
+          }
         }
       }
       else
@@ -2720,6 +2748,52 @@ static bool handleLine(int fd, char* line)
     else
     {
       telnetPrintf(fd, "cancelled\r\n");
+    }
+
+    //-- The system-file question of a live ring file replaces the prompt
+    //-- like every other open question does.
+    if (!fsAwaitingSystemConfirm)
+    {
+      telnetShowPrompt(fd);
+    }
+
+    return true;
+  }
+
+  //-- The system-file confirmation of a live ring file: only y/yes takes
+  //-- it — the store task releases the handle, removes the ring file and
+  //-- its lock file and freezes the ring for one minute, so a replacement
+  //-- can be uploaded over the share. Anything else leaves the file in
+  //-- place, like every other confirmation.
+  if (fsAwaitingSystemConfirm)
+  {
+    fsAwaitingSystemConfirm = false;
+
+    if ((strcasecmp(line, "y") == 0) || (strcasecmp(line, "yes") == 0))
+    {
+      char reason[160];
+      reason[0] = '\0';
+
+      esp_err_t outcome = loggerStoreRemoveSystemFile(fsPendingName, reason, sizeof reason);
+
+      if (outcome == ESP_OK)
+      {
+        telnetPrintf(fd,
+                     "\r\ndeleted '%s' from the volume\r\nthe ring file and its lock file "
+                     "are removed and the ring stays write-free for one minute\r\nupload a "
+                     "replacement now: when the freeze expires the ring reopens with its "
+                     "records, or is rebuilt empty and reseeded from the next telegram\r\n",
+                     fsPendingName);
+      }
+      else
+      {
+        telnetPrintf(fd, "\r\ndelete of '%s' failed: %s%s%s\r\n", fsPendingName,
+                     esp_err_to_name(outcome), (reason[0] != '\0') ? " - " : "", reason);
+      }
+    }
+    else
+    {
+      telnetPrintf(fd, "cancelled - '%s' stays on the volume\r\n", fsPendingName);
     }
 
     telnetShowPrompt(fd);
@@ -3603,6 +3677,7 @@ static void telnetTaskLoop(void* argument)
         fsAwaitingNewName = false;
         fsAwaitingShowName = false;
         fsAwaitingConfirm = false;
+        fsAwaitingSystemConfirm = false;
         settingsAwaitingSaveName = false;
         settingsAwaitingLoadName = false;
 
