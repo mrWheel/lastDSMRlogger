@@ -886,7 +886,8 @@ static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro
 //-- --------------------------------------------------------------------------
 
 //-- The prices one feed prices with: the manual fallbacks always, the
-//-- dynamic table switch as the mode selector.
+//-- dynamic table switch as the mode selector - and while it is off the
+//-- switch also retires an installed contract (issue #68).
 typedef struct
 {
   bool haveSettings;
@@ -935,17 +936,19 @@ static bool pendingGasLogged;
 
 //-- Values one slice of one gap: the slice's share of every channel delta
 //-- (the spread inside the gap is unknown, so it follows the elapsed
-//-- seconds). With an installed contract every channel resolves through the
-//-- active revision's plan at the slice's start: register plans price per
-//-- register (Import = dT1 × rateT1 + dT2 × rateT2; the tariff indicator
-//-- never prices a historical delta), fixed and schedule plans price with
-//-- their one normalized rate, a dynamic plan hands the channel back to the
-//-- tariff feed intervals (the one interval price of a direction applies to
-//-- the whole delta of that direction, resolved at the slice's start; a
-//-- slice the table does not cover keeps the manual tariff 1 price), and a
-//-- channel the contract does not price stays at zero. Without a contract
-//-- the legacy NVS path stands unchanged (dynamic switch or per-register
-//-- manual prices). The per-unit charges of a channel ride on top, and a
+//-- seconds). While Dynamic Tariffs is enabled an installed contract makes
+//-- every channel resolve through the active revision's plan at the slice's
+//-- start: register plans price per register (Import = dT1 × rateT1 + dT2 ×
+//-- rateT2; the tariff indicator never prices a historical delta), fixed and
+//-- schedule plans price with their one normalized rate, a dynamic plan
+//-- hands the channel back to the tariff feed intervals (the one interval
+//-- price of a direction applies to the whole delta of that direction,
+//-- resolved at the slice's start; a slice the table does not cover keeps
+//-- the manual tariff 1 price), and a channel the contract does not price
+//-- stays at zero. With Dynamic Tariffs disabled the manual NVS prices price
+//-- every channel whatever the contract holds, and without a contract the
+//-- legacy NVS path stands unchanged (dynamic switch or per-register manual
+//-- prices). The per-unit charges of a channel ride on top, and a
 //-- fallback-priced slice flags estimated. The fan-out lands the slice in
 //-- the three buckets.
 static void priceSlice(uint64_t fromUnix, uint64_t toUnix, double frac, double deltaEdT1Wh,
@@ -964,7 +967,11 @@ static void priceSlice(uint64_t fromUnix, uint64_t toUnix, double frac, double d
   loggerContractLock();
   const loggerContract* contract = loggerContractActive();
 
-  if (contract != NULL)
+  //-- The contract is authoritative only while the dynamic tariff switch
+  //-- runs: with Dynamic Tariffs off the manual prices price every channel
+  //-- (operator ruling 17-12-2026, issue #68), so an installed but stale
+  //-- contract can never override freshly entered manual prices.
+  if ((contract != NULL) && dynamic)
   {
     loggerContractResolvedChannel rates;
     loggerTariffInterval active;

@@ -160,6 +160,7 @@ function bindElements()
                "inpMqttClientId", "inpMqttSubTopic",
                "inpMqttInterval", "inpHostname", "inpFixedIp",
                "inpRfsSync", "rfsWearEstimate", "inpDynamicTariffs",
+               "dynOffLabel", "dynOnLabel",
                "inpTariff1", "inpTariff2", "inpTariff1Export", "inpTariff2Export",
                "inpTariffGas", "inpNetworkCosts",
                "inpTariff1Scheduled", "inpTariff1From",
@@ -840,6 +841,14 @@ function updateBoardModeLabels()
   const isNone = el.displayBoardToggle.checked;
   el.boardPiggybackLabel.classList.toggle("active", !isNone);
   el.boardNoneLabel.classList.toggle("active", isNone);
+}
+
+//-- Highlights the end matching the Dynamic Tariffs switch position.
+function updateDynamicTariffsLabels()
+{
+  const isOn = el.inpDynamicTariffs.checked;
+  el.dynOffLabel.classList.toggle("active", !isOn);
+  el.dynOnLabel.classList.toggle("active", isOn);
 }
 
 //-- Shows only the fields of one settings section: the radio bar on top of
@@ -2124,6 +2133,7 @@ function renderSettings(message)
   el.inpNetworkCosts.value =
       (settings && Number.isFinite(settings.networkCostsPerMonthEuro)) ? String(settings.networkCostsPerMonthEuro) : "0";
   el.inpDynamicTariffs.checked = !!(settings && settings.dynamicTariffsEnabled);
+  updateDynamicTariffsLabels();
   updateRfsWearEstimate();
 
   fillSelect(el.selCountry, choices.countries);
@@ -8890,6 +8900,7 @@ function boot()
 
   el.srcToggle.addEventListener("change", updateSourceLabels);
   el.rxPolarityToggle.addEventListener("change", updatePolarityLabels);
+  el.inpDynamicTariffs.addEventListener("change", updateDynamicTariffsLabels);
   el.txPolarityToggle.addEventListener("change", updateTxPolarityLabels);
   el.displayBoardToggle.addEventListener("change", updateBoardModeLabels);
   el.displayRotationToggle.addEventListener("change", updateRotationLabels);
