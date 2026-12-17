@@ -593,6 +593,36 @@ static const char* stateName(loggerReceiverState state)
   }
 }
 
+//-- The bare-[Enter] list: every command with its option words and
+//-- placeholders, one per line, without the explanations — the typed
+//-- `help` command keeps the full display. The verbose line carries the
+//-- reporting level currently set, like the full list does.
+static void printCommandList(int fd)
+{
+  telnetSendText(fd, "\r\navailable commands:\r\n"
+                     "  help\r\n"
+                     "  status {short|long}\r\n"
+                     "  version\r\n"
+                     "  telegram\r\n"
+                     "  raw\r\n"
+                     "  power\r\n"
+                     "  showring {month|days|hours}\r\n"
+                     "  ring2csv {month|days|hours} [csv]\r\n"
+                     "  populate {hours|days|months} [overwrite|update] [file]\r\n"
+                     "  filesystem {list|delete|rename|show} [file]\r\n"
+                     "  settings {save|load} [file]\r\n"
+                     "  contract load [file]\r\n"
+                     "  sync\r\n");
+
+  telnetPrintf(fd, "  verbose %d {0,1,2,3}\r\n", (int)loggerControlVerboseLevel());
+
+  telnetSendText(fd, "  restart\r\n"
+                     "  zerocounters\r\n"
+                     "  bucketfix {hours|days|months} {import|export|gas} <euro>\r\n"
+                     "  wifi {erase|show}\r\n"
+                     "  quit\r\n");
+}
+
 static void printHelp(int fd)
 {
   telnetSendText(
@@ -2995,12 +3025,14 @@ static bool handleLine(int fd, char* line)
     return true;
   }
 
-  //-- A bare [Enter] answers the help list: the console never sits silent on
-  //-- an empty line (while a question is open the empty line was already
-  //-- taken as the answer above).
+  //-- A bare [Enter] answers the compact command list (the commands with
+  //-- their parameters only, no explanations): the console never sits
+  //-- silent on an empty line (while a question is open the empty line was
+  //-- already taken as the answer above). The typed `help` command keeps
+  //-- the full display.
   if (*line == '\0')
   {
-    printHelp(fd);
+    printCommandList(fd);
     telnetShowPrompt(fd);
     return true;
   }
@@ -3885,10 +3917,11 @@ static void telnetTaskLoop(void* argument)
                                getAppVersion(), peerIp) &&
                   greeted;
         greeted =
-            telnetSendText(clientFd,
-                           "This session takes the telnet console slot: the previous telnet\r\n"
-                           "session, if any, is closed. An open web page keeps its own control.\r\n"
-                           "Type help for the command list, an empty line shows it too.\r\n") &&
+            telnetSendText(
+                clientFd,
+                "This session takes the telnet console slot: the previous telnet\r\n"
+                "session, if any, is closed. An open web page keeps its own control.\r\n"
+                "Type help for the command list, an empty line shows just the commands.\r\n") &&
             greeted;
         greeted = telnetShowPrompt(clientFd) && greeted;
 
