@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [109] - 17-12-2026 - 10:40
+fileVersion: [110] - 17-12-2026 - 10:46
 
-Buildnumber: 79
+Buildnumber: 80
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -691,8 +691,9 @@ net)` → `SYSTEM INFO (Device)` → `SYSTEM INFO (Mqtt)` and back. The **AUX bu
 switches a screen: it only lights a panel the idle timeout has darkened —
 and it carries the physical **restart gesture**: one long AUX press arms
 it — the panel is emptied and shows **Restart** with **Are you sure?**
-(30 px) below it — and a short or medium press within **five seconds**
-completes it: the panel shows **Syncing..** while the ring files
+(30 px) below it and the hint **Press Short to Restart** in a slightly
+smaller face (24 px) under that — and a short or medium press within
+**five seconds** completes it: the panel shows **Syncing..** while the ring files
 synchronise (bounded, like the telnet `restart`) and the device reboots.
 When AUX is not pressed within the five seconds the previous screen comes
 back and normal operation resumes; while the question is armed the panel
