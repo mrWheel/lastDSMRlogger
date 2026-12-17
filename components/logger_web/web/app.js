@@ -896,8 +896,12 @@ function contractMessage(text)
 //-- are refreshed with the explanation of the chosen option.
 function contractUpdateBasicVisibility()
 {
-  el.contractImportRate1Row.hidden = (el.contractImportMode.value !== "fixed1");
-  el.contractImportRate2Row.hidden = (el.contractImportMode.value !== "fixed2");
+  //-- The dual import mode prices both registers (Import € = ΔT1 × rate 1 +
+  //-- ΔT2 × rate 2), so it shows both import rate rows exactly like the
+  //-- export side shows its two rates for a fixed dual plan (issue #72).
+  const importMode = el.contractImportMode.value;
+  el.contractImportRate1Row.hidden = !(importMode === "fixed1" || importMode === "fixed2");
+  el.contractImportRate2Row.hidden = (importMode !== "fixed2");
   el.contractExportRate1Row.hidden = (el.contractExportMode.value === "none" ||
                                           el.contractExportMode.value === "dynamic");
   el.contractExportRate2Row.hidden = (el.contractExportMode.value !== "fixed2");
@@ -993,14 +997,133 @@ function contractRender(data)
 
   //-- The document box carries the stored text; an unsaved edit survives a
   //-- reload only while the text still matches what was loaded (the busy
-  //-- guard keeps a save from racing this).
+  //-- guard keeps a save from racing this). The basic setup is restored
+  //-- from the same document so saved values never have to be re-entered
+  //-- (issue #72).
   if (!contract.busy)
   {
     el.contractIni.value = data.ini || "";
+    contractRestoreBasicSetup(data);
   }
 
   contract.loaded = true;
   renderTariffContractNotice();
+}
+
+//-- Restores the Contract group's basic setup from the stored document
+//-- (issue #72): the currency, the active revision's effective-from, the
+//-- three plan drop-downs and the rate inputs. The plans are read from
+//-- the ini text this panel (and the device's Seed) writes: a "register"
+//-- plan carries its registers in order, a "fixed" plan its rateId and a
+//-- "dynamic" plan no rates at all. A channel's mode follows the plan's
+//-- shape, not its id — a seeded "ImportFixed" in register mode with two
+//-- registers is the dual mode. The restore runs only on an explicit
+//-- load (the busy guard above), so it never clobbers an in-flight edit.
+function contractRestoreBasicSetup(data)
+{
+  const revisions = data.revisions || [];
+  const active = revisions.find((revision) => revision.active) || revisions[0] || null;
+
+  //-- Flat ini map: a [Section] line followed by key = value lines.
+  const sections = {};
+  let current = null;
+
+  (data.ini || "").split("\n").forEach((rawLine) =>
+  {
+    const line = rawLine.trim();
+
+    if ((line.length === 0) || line.startsWith(";"))
+    {
+      return;
+    }
+
+    if (line.startsWith("[") && line.endsWith("]"))
+    {
+      current = line.slice(1, -1);
+      sections[current] = {};
+      return;
+    }
+
+    const eq = line.indexOf("=");
+
+    if ((eq > 0) && current)
+    {
+      sections[current][line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+    }
+  });
+
+  const contractSection = sections["Contract"];
+
+  if (contractSection && contractSection.contractCurrency)
+  {
+    el.contractCurrency.value = contractSection.contractCurrency;
+  }
+
+  if (active === null)
+  {
+    return;
+  }
+
+  const fromText = active.effectiveFrom || "";
+  el.contractEffectiveFrom.value = fromText.replace(" ", "T");
+
+  const rateOf = (rateId) =>
+  {
+    const rate = sections["Rate." + rateId];
+    return (rate && rate.unitRate) ? rate.unitRate : "";
+  };
+
+  const registerRate = (registerId) =>
+  {
+    const register = sections["Register." + registerId];
+    return register ? rateOf(register.rateId) : "";
+  };
+
+  //-- Fills one channel's rate inputs from its plan and reports the mode
+  //-- the plan's shape stands for.
+  const restoreChannel = (planId, rate1El, rate2El) =>
+  {
+    if (!planId)
+    {
+      return "none";
+    }
+
+    const plan = sections["Plan." + planId];
+    const mode = plan ? plan.pricingMode : "";
+    const registerIds = (plan && plan.registerIds)
+        ? plan.registerIds.split(",").map((entry) => entry.trim())
+                       .filter((entry) => entry.length > 0)
+        : [];
+
+    if (mode === "dynamic")
+    {
+      return "dynamic";
+    }
+
+    if (mode === "register")
+    {
+      rate1El.value = registerIds[0] ? registerRate(registerIds[0]) : "";
+      rate2El.value = registerIds[1] ? registerRate(registerIds[1]) : "";
+      return (registerIds.length > 1) ? "fixed2" : "fixed1";
+    }
+
+    rate1El.value = rateOf(plan ? plan.rateId : "");
+
+    if (rate2El !== null)
+    {
+      rate2El.value = "";
+    }
+
+    return "fixed1";
+  };
+
+  el.contractImportMode.value = restoreChannel(active.importPlan, el.contractImportRate1,
+                                               el.contractImportRate2);
+  el.contractExportMode.value = restoreChannel(active.exportPlan, el.contractExportRate1,
+                                               el.contractExportRate2);
+  el.contractGasMode.value = restoreChannel(active.gasPlan, el.contractGasRate, null);
+
+  contractUpdateBasicVisibility();
 }
 
 //-- The Tariffs-group notice (issue #6, wording of issue #70): an installed
