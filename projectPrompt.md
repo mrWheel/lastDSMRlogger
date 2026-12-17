@@ -1,9 +1,9 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [68] - 17-12-2026 - 07:58
+fileVersion: [69] - 17-12-2026 - 08:29
 
-Buildnumber: 95
+Buildnumber: 96
 Last update-date: 2026-12-17
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
@@ -81,7 +81,7 @@ In M-Bus **Auto** mode the application shall use the device type reported in the
 
 5. Single-page application
 
-The SPA shall be served from the same origin as the API over one WebSocket (`/ws`) that carries every push and command. The device pushes a status frame every second, telegram updates when the accepted count changes, and a power frame with every accepted telegram; pushes go only to the browser that holds the web control slot. All responses shall carry `Cache-Control: no-store`. The twelve views:
+The SPA shall be served from the same origin as the API over one WebSocket (`/ws`) that carries every push and command. The device pushes a status frame every second, telegram updates when the accepted count changes, and a power frame with every accepted telegram; pushes go only to the browser that holds the web control slot. All responses shall carry `Cache-Control: no-store`. The browser tab carries the device's configured hostname as its title: every status frame names the hostname the device announces (the built-in default when the settings store none), so the tab follows a rename in the Settings view without a reload, and until the first status frame arrives it shows the product name. The twelve views:
 
 - **Settings**: the seven groups of section 4 behind a group bar (**P1 port, Display, M-Bus, MQTT, Network, Store, Tariffs**) plus the **Contract** group — the energy-contract panel (installed state, active revision and revision summary; a basic setup whose import/export/gas plan drop-downs each carry a hint row explaining the chosen option's calculation; the hidden document box with Validate, Download .ini and Seed from current rates) — the settings Save below the groups is the contract's Save on this group too: one press rebuilds the document from the basic setup, saves it and re-shows the active configuration; settings inputs use the shared fieldset/row style throughout (never ad-hoc styling). The Contract panel carries a **[Help]** button opening the contract help document in English (default) or Dutch behind radio buttons (`GET /api/v3/help?doc=contractHelp_en|contractHelp_nl`): the storage-volume copy when the volume carries one, else the built-in default embedded in the firmware; the popup renders the markdown and remembers the chosen language.
 - **Telegrams**: opens directly with the decoded summary of the newest accepted record — the record list was dropped; its header line carries the sequence number, meter time, profile, meter-reported version and a CRC verdict — and the exact raw bytes with original line endings and trailer, rendered as text and never as HTML (the summary covers available electricity measurements and enabled M-Bus channels of that same telegram). A follow toggle (default on, a Pause/Show button on the view title row) pins the view to the newest record; while paused new arrivals leave the shown record frozen until it ages out of the retained memory, and Show returns to the latest. Wall-clock times render only once the clock is synchronised; until then uptime-relative ages are shown explicitly.
