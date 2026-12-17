@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [107] - 17-12-2026 - 09:05
+fileVersion: [108] - 17-12-2026 - 09:41
 
-Buildnumber: 77
+Buildnumber: 78
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -59,8 +59,10 @@ What the logger offers, in short — every topic is covered in its own section:
   `how2GetTariffs.md`);
 - **Meter store and history editor** — three ring files (hours, days,
   months) with `ring2csv` export and `populate` import, plus an in-browser
-  editor that repairs keys and consumption in one durable transaction
-  (section 6);
+  editor (the **Edit** view header marks it experimental) that repairs keys
+  and consumption in one durable transaction; while the ring is written its
+  **Save** raises a *Saving in progress...* popup that lifts when the save
+  answer lands (section 6);
 - **On-device TFT panel** — fourteen user screens (watt bars, per-minute
   import/export history, per-phase import/export with live price boxes,
   system info and the scrolling log of **serious events only** — a
