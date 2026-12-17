@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.2.15";
+static const char* PROG_VERSION = "v1.2.16";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -41,6 +41,7 @@ static const char* PROG_VERSION = "v1.2.15";
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_random.h"
@@ -103,8 +104,15 @@ static const char* tag = "appMain";
 //-- recovery for longer than this.
 #define WIFI_RECONCILE_MS 30000
 
-//-- The captive portal access point of the first-boot setup.
-#define WIFI_PROV_AP_SSID "lastDSMRlogger-Setup"
+//-- The captive portal access point of the first-boot setup: one name per
+//-- device, built from the last three bytes of the factory MAC (issue #39)
+//-- — dsmr-BBCCDD-Setup for MAC 80:25:AA:BB:CC:DD, 17 characters well
+//-- inside the 32-byte SSID limit, so two loggers in setup range show two
+//-- different access points. wifiBuildPortalApSsid() fills it once per boot
+//-- before the provisioner starts; the status reporters read it through
+//-- wifiManagerPortalApSsid().
+#define WIFI_PROV_AP_SSID_MAX 24
+static char wifiPortalApSsid[WIFI_PROV_AP_SSID_MAX];
 
 //-- After a completed portal setup the device restarts into the regular
 //-- boot path: the staged ring records reach storage first (bounded), then
@@ -1020,6 +1028,25 @@ static void onWifiConnected(void)
   postWifiManagerEvent(WIFI_MGR_HANDOFF, 0);
 }
 
+//-- Builds the per-device portal access point name from the factory MAC
+//-- (issue #39): the last three bytes as uppercase hex — dsmr-BBCCDD-Setup.
+//-- The efuse read cannot fail in practice; the fallback still keeps the
+//-- access point nameable if it ever does.
+static void wifiBuildPortalApSsid(void)
+{
+  uint8_t mac[6];
+
+  if (esp_read_mac(mac, ESP_MAC_EFUSE_FACTORY) == ESP_OK)
+  {
+    snprintf(wifiPortalApSsid, sizeof wifiPortalApSsid, "dsmr-%02X%02X%02X-Setup", mac[3], mac[4],
+             mac[5]);
+  }
+  else
+  {
+    snprintf(wifiPortalApSsid, sizeof wifiPortalApSsid, "dsmr-Setup");
+  }
+}
+
 static void onWifiPortalStart(void)
 {
   //-- The operator must see this on the serial monitor (the WARN level
@@ -1027,11 +1054,11 @@ static void onWifiPortalStart(void)
   //-- portal is the only way to enter the Wi-Fi credentials. The flag arms
   //-- the restart that follows the join through the portal.
   wifiPortalUsed = true;
-  loggerBoardWifiPortal(WIFI_PROV_AP_SSID, "http://192.168.4.1/");
+  loggerBoardWifiPortal(wifiPortalApSsid, "http://192.168.4.1/");
   LOGGER_LOGW(tag,
               "WIFI SETUP: captive portal open - join access point '%s' and open "
               "http://192.168.4.1/ to enter the Wi-Fi credentials",
-              WIFI_PROV_AP_SSID);
+              wifiPortalApSsid);
 }
 
 //-- The AUX restart gesture (issue #23, expanded by issue #36): one long
@@ -1055,6 +1082,10 @@ static void onAuxGestureRestart(void)
 static void wifiTask(void* argument)
 {
   (void)argument;
+
+  //-- The portal access point name is built once per boot, before anything
+  //-- can read it (issue #39).
+  wifiBuildPortalApSsid();
 
   wifiManagerQueue = xQueueCreate(WIFI_MANAGER_QUEUE_LEN, sizeof(wifiManagerEvent));
 
@@ -1096,7 +1127,7 @@ static void wifiTask(void* argument)
       IP_EVENT, IP_EVENT_STA_LOST_IP, &wifiManagerEventHandler, NULL, &ipLostHandler));
 
   wifi_prov_config_t provisionerConfig = WIFI_PROV_DEFAULT_CONFIG();
-  provisionerConfig.ap_ssid = WIFI_PROV_AP_SSID;
+  provisionerConfig.ap_ssid = wifiPortalApSsid;
   provisionerConfig.on_connected = onWifiConnected;
   provisionerConfig.on_portal_start = onWifiPortalStart;
 
@@ -1184,6 +1215,15 @@ bool wifiManagerStationHasIp(void)
 bool wifiManagerPortalActive(void)
 {
   return wifiPortalUsed;
+}
+
+//-- Read-only per-device portal access point name for the status reporters
+//-- (issue #39): dsmr-<last 3 MAC bytes>-Setup, built by wifiTask before the
+//-- provisioner starts. The telnet `wifi erase` text names the device's own
+//-- access point through it.
+const char* wifiManagerPortalApSsid(void)
+{
+  return wifiPortalApSsid;
 }
 
 //-- --------------------------------------------------------------------------
