@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [106] - 17-12-2026 - 08:53
+fileVersion: [107] - 17-12-2026 - 09:05
 
-Buildnumber: 76
+Buildnumber: 77
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -900,7 +900,7 @@ synchronises the ring files and reboots into the setup portal):
 |`verbose {0..3}`  |set console event reporting: 0 no debug lines, 1 events + errors, 2 + telegram related, 3 + info + warnings (see below) |
 |`zerocounters`   |zero the accepted, rejected, sent, boot and mqtt counters (asks `zero the accepted, rejected, sent, boot and mqtt counters? are you sure (N/y)?`, anything but `y`/`yes` cancels; the last reset reason is kept) |
 |`restart`        |synchronise the ring files and reboot the device (asks `restart the device now? are you sure (N/y)?`, anything but `y`/`yes` cancels) |
-|`wifi <action>`  |`show` reports the live Wi-Fi picture: the connection state (connected / captive portal / not connected), the SSID the driver holds, the IP while joined and whether Wi-Fi credentials are stored (the password is never shown); `erase` explains in English that the credentials must be entered again through the setup portal and that the device stays unreachable on the network until then, asks `erase the Wi-Fi credentials and restart? are you sure (N/y)?` — yes erases only the stored Wi-Fi credentials (settings, counters and history are kept), synchronises the ring files and reboots into the captive portal; anything else cancels |
+|`wifi <action>`  |`show` reports the live Wi-Fi picture: the connection state (connected / captive portal / not connected), the SSID the driver holds, the IP while joined, whether Wi-Fi credentials are stored, and the radio facts read live from the driver — the joined access point's BSSID, channel and band, the negotiated PHY mode, the signal strength (RSSI), the device's own station MAC, the power-save mode and, while a drop is recorded, the 802.11 reason code of the most recent one (the password is never shown); `erase` explains in English that the credentials must be entered again through the setup portal and that the device stays unreachable on the network until then, asks `erase the Wi-Fi credentials and restart? are you sure (N/y)?` — yes erases only the stored Wi-Fi credentials (settings, counters and history are kept), synchronises the ring files and reboots into the captive portal; anything else cancels |
 |`bucketfix <ring> <amount> <euro>`|replace one amount of the **open period** of one ring with the typed value: the ring `hours`, `days` or `months`, the amount `import`, `export` or `gas`, and the euro value. The newest row of a ring is rewritten by the store every minute, so the Edit view locks it and a wrong amount in an open period cannot be repaired by editing that row; the correction goes into the pricing engine's open bucket and the ring files are committed right after, so it reaches storage and survives a reboot inside the period |
 |`quit`           |close the session (`exit` is the synonym)                          |
 

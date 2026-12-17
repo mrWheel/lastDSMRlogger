@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.2.19";
+static const char* PROG_VERSION = "v1.2.20";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -127,6 +127,12 @@ static volatile bool wifiEverConnected = false;
 //-- through it: the join that follows a portal setup ends in a restart so
 //-- the device comes up the way every boot does (issue #16).
 static volatile bool wifiPortalUsed = false;
+
+//-- The 802.11 reason code of the most recent station drop, for the telnet
+//-- `wifi show` command (issue #47): the recovery manager stores it when
+//-- the station comes down and clears it when the station associates again.
+//-- 0 means no drop is recorded.
+static volatile uint8_t lastDropReason = 0;
 
 //-- Set when the stored display mode is "No Display": the panel comes up
 //-- for a reliable boot and the tear-down follows the first join (see
@@ -811,7 +817,9 @@ static void wifiManagerProcessEvent(const wifiManagerEvent* event)
     break;
 
   case WIFI_MGR_STATION_UP:
-    //-- Associated, the address is next: start the IP deadline.
+    //-- Associated, the address is next: start the IP deadline. The old
+    //-- drop reason is history from now on (issue #47).
+    lastDropReason = 0;
     stationAssociated = true;
     connectRequested = false;
     ipDeadlineMs = now + WIFI_IP_DEADLINE_MS;
@@ -820,6 +828,10 @@ static void wifiManagerProcessEvent(const wifiManagerEvent* event)
 
   case WIFI_MGR_STATION_DOWN:
   {
+    //-- The reason rides along for the telnet `wifi show` command
+    //-- (issue #47), also while the provisioner still owns the retries.
+    lastDropReason = event->reason;
+
     bool wasAssociated = stationAssociated;
     bool hadIp = stationHasIp;
 
@@ -1224,6 +1236,15 @@ bool wifiManagerPortalActive(void)
 const char* wifiManagerPortalApSsid(void)
 {
   return wifiPortalApSsid;
+}
+
+//-- Read-only last drop reason for the status reporters (issue #47): the
+//-- 802.11 reason code of the most recent station down, cleared when the
+//-- station associates again; 0 means none recorded. The telnet `wifi show`
+//-- command names it while a drop is recorded.
+uint8_t wifiManagerLastDropReason(void)
+{
+  return lastDropReason;
 }
 
 //-- --------------------------------------------------------------------------
