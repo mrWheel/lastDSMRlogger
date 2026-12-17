@@ -1003,11 +1003,11 @@ function contractRender(data)
   renderTariffContractNotice();
 }
 
-//-- The Tariffs-group notice (issue #6): an installed energy contract is
-//-- the authoritative pricing source, so the manual prices of that group
-//-- only price what the contract does not cover. The notice names the
-//-- active revision and points at the Contract group; it stays hidden
-//-- while no contract is installed (the manual prices then stand alone).
+//-- The Tariffs-group notice (issue #6, wording of issue #70): an installed
+//-- energy contract no longer prices the records - the group's own live
+//-- prices do, in both dynamic-tariff states. The notice names the active
+//-- revision and states that the contract is a stored document; it stays
+//-- hidden while no contract is installed.
 function renderTariffContractNotice()
 {
   if (!el.tariffContractNotice)
@@ -1024,10 +1024,10 @@ function renderTariffContractNotice()
 
   const revision = contract.activeRevisionId ? (" (" + contract.activeRevisionId + ")") : "";
   el.tariffContractNotice.textContent =
-      "An energy contract" + revision + " is installed and is the authoritative pricing " +
-      "source: the manual prices below only price what the contract does not cover. To " +
-      "change what the records are priced with, edit the contract in the Contract group " +
-      "or press Seed from current rates there to rebuild it from the prices below.";
+      "An energy contract" + revision + " is installed and stored on the device. The " +
+      "records are priced with the manual prices below (and their Effective-from " +
+      "changes) in both dynamic-tariff states; the contract document is kept for " +
+      "export and audit and does not price the records.";
   el.tariffContractNotice.hidden = false;
 }
 

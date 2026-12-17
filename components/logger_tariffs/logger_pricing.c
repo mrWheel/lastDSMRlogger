@@ -2,14 +2,16 @@
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_pricing.c - single energy pricing path for the meter rings
 //-- Date: 2026-12-12 · Build: 3
-//--
 //-- One collector and pricing path for the meter rings (see logger_pricing.h
 //-- for the design): every accepted telegram feeds the baselines through
 //-- the receiver reading hook, each validated channel delta is calculated
 //-- once and priced in slices that split at the local hour boundaries (the
-//-- day and month boundaries travel with them) and, while the dynamic
-//-- tariffs are on, at the boundaries of the tariff table intervals the gap
-//-- crosses. Every priced slice fans out to the hour, day and month bucket
+//-- day and month boundaries travel with them). Every slice prices with
+//-- the live prices of the Tariffs settings group - the operator ruling of
+//-- 17-12-2026: the records carry the group's prices in both dynamic-
+//-- tariff states, so neither an installed contract nor the dynamic
+//-- tariff table overrides them - and fans out to the hour, day and month
+//-- bucket at once, before retention can discard anything.
 //-- at once, before retention can discard anything.
 //--
 //-- The engine runs on its own mutex: the pricing task prices the queued
@@ -301,118 +303,6 @@ static uint64_t periodEndFor(loggerMeterRing_t ring, uint64_t startUnix)
   }
 
   return (uint64_t)end;
-}
-
-//-- Collects the tariff interval boundaries (starts and ends) inside
-//-- (from, limit) for nextPriceBoundary().
-typedef struct
-{
-  uint64_t from;
-  uint64_t limit;
-  bool found;
-  uint64_t boundary;
-} BoundarySearch;
-
-static bool collectBoundary(const loggerTariffInterval* interval, void* userData)
-{
-  BoundarySearch* search = (BoundarySearch*)userData;
-  int64_t candidates[2] = {interval->startEpochS, interval->endEpochS};
-
-  for (int index = 0; index < 2; index++)
-  {
-    int64_t candidate = candidates[index];
-
-    if ((candidate > (int64_t)search->from) && (candidate < (int64_t)search->limit) &&
-        (!search->found || (candidate < (int64_t)search->boundary)))
-    {
-      search->found = true;
-      search->boundary = (uint64_t)candidate;
-    }
-  }
-
-  return true;
-}
-
-//-- The first instant inside (from, limit) where the dynamic tariff table
-//-- changes (an interval starts or ends): the point a slice must not cross
-//-- without a split. False when the table holds no boundary inside the
-//-- window (the slice then prices at the manual price or at the one
-//-- interval standing over the whole gap).
-static bool nextPriceBoundary(uint64_t from, uint64_t limit, uint64_t* outBoundary)
-{
-  if (limit <= from)
-  {
-    return false;
-  }
-
-  BoundarySearch search;
-  search.from = from;
-  search.limit = limit;
-  search.found = false;
-  search.boundary = 0u;
-
-  if (loggerTariffsForEachRaw((time_t)from, (time_t)limit, collectBoundary, &search) != ESP_OK)
-  {
-    return false;
-  }
-
-  if (!search.found)
-  {
-    return false;
-  }
-
-  *outBoundary = search.boundary;
-  return true;
-}
-
-//-- The first contract revision boundary inside (from, limit): the instant
-//-- a slice must not cross, because the contract resolves at the slice's
-//-- start and a revision change mid-slice would price the whole slice with
-//-- the revision that stood at its start. False when no contract is
-//-- installed or no revision starts inside the window.
-static bool nextContractBoundary(uint64_t from, uint64_t limit, uint64_t* outBoundary)
-{
-  if (limit <= from)
-  {
-    return false;
-  }
-
-  loggerContractLock();
-  const loggerContract* contract = loggerContractActive();
-  bool found = false;
-  uint64_t boundary = 0u;
-
-  if (contract != NULL)
-  {
-    for (uint8_t index = 0; index < contract->revisionCount; index++)
-    {
-      const loggerContractRevision* revision = &contract->revisions[index];
-
-      if (!revision->hasEffectiveFrom)
-      {
-        continue;
-      }
-
-      int64_t candidate = revision->effectiveFromUnix;
-
-      if ((candidate > (int64_t)from) && (candidate < (int64_t)limit) &&
-          (!found || ((uint64_t)candidate < boundary)))
-      {
-        found = true;
-        boundary = (uint64_t)candidate;
-      }
-    }
-  }
-
-  loggerContractUnlock();
-
-  if (!found)
-  {
-    return false;
-  }
-
-  *outBoundary = boundary;
-  return true;
 }
 
 //-- --------------------------------------------------------------------------
@@ -885,13 +775,12 @@ static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro
 //-- Prices
 //-- --------------------------------------------------------------------------
 
-//-- The prices one feed prices with: the manual fallbacks always, the
-//-- dynamic table switch as the mode selector - and while it is off the
-//-- switch also retires an installed contract (issue #68).
+//-- The prices one feed prices with: the Tariffs-group live prices of the
+//-- settings (the operator ruling of 17-12-2026 prices every record with
+//-- them, issue #70).
 typedef struct
 {
   bool haveSettings;
-  bool dynamic;
   double rateT1Import;
   double rateT2Import;
   double rateT1Export;
@@ -911,7 +800,6 @@ static bool loadPriceSource(PriceSource* out)
   }
 
   out->haveSettings = true;
-  out->dynamic = settings.dynamicTariffsEnabled;
   out->rateT1Import = (double)settings.tariff1ImportPricePerKwh;
   out->rateT2Import = (double)settings.tariff2ImportPricePerKwh;
   out->rateT1Export = (double)settings.tariff1ExportPricePerKwh;
@@ -919,217 +807,29 @@ static bool loadPriceSource(PriceSource* out)
   out->rateGas = (double)settings.tariffGasPricePerM3;
   return true;
 }
-
-//-- A contract rate per kWh (the MWh figure rides down; the gas billing
-//-- unit keeps its own scale and prices through the billable units).
-static double contractRatePerKwh(double rate, loggerContractUnit_t unit)
-{
-  return (unit == LOGGER_CONTRACT_UNIT_MWH) ? rate * 1000.0 : rate;
-}
-
-//-- The "this channel prices nothing yet" notice fires once per channel per
-//-- boot: a revision without a plan of the channel, or a schedule plan whose
-//-- missingPricePolicy keeps the price pending, leaves the amount at zero.
-static bool pendingImportLogged;
-static bool pendingExportLogged;
-static bool pendingGasLogged;
-
 //-- Values one slice of one gap: the slice's share of every channel delta
 //-- (the spread inside the gap is unknown, so it follows the elapsed
-//-- seconds). While Dynamic Tariffs is enabled an installed contract makes
-//-- every channel resolve through the active revision's plan at the slice's
-//-- start: register plans price per register (Import = dT1 × rateT1 + dT2 ×
-//-- rateT2; the tariff indicator never prices a historical delta), fixed and
-//-- schedule plans price with their one normalized rate, a dynamic plan
-//-- hands the channel back to the tariff feed intervals (the one interval
-//-- price of a direction applies to the whole delta of that direction,
-//-- resolved at the slice's start; a slice the table does not cover keeps
-//-- the manual tariff 1 price), and a channel the contract does not price
-//-- stays at zero. With Dynamic Tariffs disabled the manual NVS prices price
-//-- every channel whatever the contract holds, and without a contract the
-//-- legacy NVS path stands unchanged (dynamic switch or per-register manual
-//-- prices). The per-unit charges of a channel ride on top, and a
-//-- fallback-priced slice flags estimated. The fan-out lands the slice in
-//-- the three buckets.
+//-- seconds). Every slice prices with the live prices of the Tariffs
+//-- settings group - the operator ruling of 17-12-2026 (issue #70): the
+//-- records carry the group's prices in both dynamic-tariff states, so
+//-- neither an installed contract nor the dynamic tariff table overrides
+//-- them. The fan-out lands the slice in the three buckets.
 static void priceSlice(uint64_t fromUnix, uint64_t toUnix, double frac, double deltaEdT1Wh,
                        double deltaEdT2Wh, double deltaErT1Wh, double deltaErT2Wh,
-                       double deltaGasMilliM3, bool dynamic, const PriceSource* source,
-                       bool estimated)
+                       double deltaGasMilliM3, const PriceSource* source, bool estimated)
 {
   double importWh = (deltaEdT1Wh + deltaEdT2Wh) * frac;
   double exportWh = (deltaErT1Wh + deltaErT2Wh) * frac;
   double gasMilliM3 = deltaGasMilliM3 * frac;
-  double importEuro = 0.0;
-  double exportEuro = 0.0;
-  double gasEuro = 0.0;
-  bool sliceEstimated = estimated;
 
-  loggerContractLock();
-  const loggerContract* contract = loggerContractActive();
-
-  //-- The contract is authoritative only while the dynamic tariff switch
-  //-- runs: with Dynamic Tariffs off the manual prices price every channel
-  //-- (operator ruling 17-12-2026, issue #68), so an installed but stale
-  //-- contract can never override freshly entered manual prices.
-  if ((contract != NULL) && dynamic)
-  {
-    loggerContractResolvedChannel rates;
-    loggerTariffInterval active;
-    bool haveInterval = loggerTariffsActiveInterval((time_t)fromUnix, &active);
-
-    if (loggerContractResolveChannel(contract, LOGGER_CONTRACT_CHANNEL_IMPORT, (int64_t)fromUnix,
-                                     &rates))
-    {
-      if (rates.hasRegisterRate)
-      {
-        importEuro =
-            ((deltaEdT1Wh * frac) / 1000.0) *
-                contractRatePerKwh(rates.registerRate[0], rates.unit) +
-            ((deltaEdT2Wh * frac) / 1000.0) * contractRatePerKwh(rates.registerRate[1], rates.unit);
-      }
-      else
-      {
-        importEuro = (importWh / 1000.0) * contractRatePerKwh(rates.ratePerUnit, rates.unit);
-      }
-
-      if (rates.hasUnitCharge)
-      {
-        importEuro += (importWh / 1000.0) * rates.unitChargeRate;
-      }
-
-      sliceEstimated = sliceEstimated || rates.estimated;
-    }
-    else if (rates.dynamic)
-    {
-      double priceImport = source->rateT1Import;
-
-      if (haveInterval && active.hasImport)
-      {
-        priceImport = (double)active.importPricePerKwh;
-      }
-
-      importEuro = (importWh / 1000.0) * priceImport;
-    }
-    else if (!pendingImportLogged)
-    {
-      pendingImportLogged = true;
-      LOGGER_LOGW(tag, "contract prices no import yet; import amounts stay zero");
-    }
-
-    if (loggerContractResolveChannel(contract, LOGGER_CONTRACT_CHANNEL_EXPORT, (int64_t)fromUnix,
-                                     &rates))
-    {
-      if (rates.hasRegisterRate)
-      {
-        exportEuro =
-            ((deltaErT1Wh * frac) / 1000.0) *
-                contractRatePerKwh(rates.registerRate[2], rates.unit) +
-            ((deltaErT2Wh * frac) / 1000.0) * contractRatePerKwh(rates.registerRate[3], rates.unit);
-      }
-      else
-      {
-        exportEuro = (exportWh / 1000.0) * contractRatePerKwh(rates.ratePerUnit, rates.unit);
-      }
-
-      if (rates.hasUnitCharge)
-      {
-        exportEuro += (exportWh / 1000.0) * rates.unitChargeRate;
-      }
-
-      sliceEstimated = sliceEstimated || rates.estimated;
-    }
-    else if (rates.dynamic)
-    {
-      double priceExport = source->rateT1Export;
-
-      if (haveInterval && active.hasExport)
-      {
-        priceExport = (double)active.exportPricePerKwh;
-      }
-
-      exportEuro = (exportWh / 1000.0) * priceExport;
-    }
-    else if (!pendingExportLogged)
-    {
-      pendingExportLogged = true;
-      LOGGER_LOGW(tag, "contract prices no export yet; export amounts stay zero");
-    }
-
-    if (loggerContractResolveChannel(contract, LOGGER_CONTRACT_CHANNEL_GAS, (int64_t)fromUnix,
-                                     &rates))
-    {
-      //-- The corrected volume in billing units (m3 times the correction
-      //-- factor times the energy per corrected m3), priced per billing unit.
-      double billableUnits =
-          (gasMilliM3 / 1000.0) * rates.gasCorrectionFactor * rates.gasEnergyPerUnit;
-      gasEuro = billableUnits * rates.ratePerUnit;
-
-      if (rates.hasUnitCharge)
-      {
-        gasEuro += billableUnits * rates.unitChargeRate;
-      }
-
-      sliceEstimated = sliceEstimated || rates.estimated;
-    }
-    else if (rates.dynamic)
-    {
-      double priceGas = source->rateGas;
-
-      if (haveInterval && active.hasGas)
-      {
-        priceGas = (double)active.gasPricePerM3;
-      }
-
-      gasEuro = (gasMilliM3 / 1000.0) * priceGas;
-    }
-    else if (!pendingGasLogged)
-    {
-      pendingGasLogged = true;
-      LOGGER_LOGW(tag, "contract prices no gas yet; gas amounts stay zero");
-    }
-  }
-  else if (dynamic)
-  {
-    loggerTariffInterval active;
-    double priceImport = source->rateT1Import;
-    double priceExport = source->rateT1Export;
-    double priceGas = source->rateGas;
-
-    if (loggerTariffsActiveInterval((time_t)fromUnix, &active))
-    {
-      if (active.hasImport)
-      {
-        priceImport = (double)active.importPricePerKwh;
-      }
-
-      if (active.hasExport)
-      {
-        priceExport = (double)active.exportPricePerKwh;
-      }
-
-      if (active.hasGas)
-      {
-        priceGas = (double)active.gasPricePerM3;
-      }
-    }
-
-    importEuro = (importWh / 1000.0) * priceImport;
-    exportEuro = (exportWh / 1000.0) * priceExport;
-    gasEuro = (gasMilliM3 / 1000.0) * priceGas;
-  }
-  else
-  {
-    importEuro = ((deltaEdT1Wh * frac) / 1000.0) * source->rateT1Import +
-                 ((deltaEdT2Wh * frac) / 1000.0) * source->rateT2Import;
-    exportEuro = ((deltaErT1Wh * frac) / 1000.0) * source->rateT1Export +
-                 ((deltaErT2Wh * frac) / 1000.0) * source->rateT2Export;
-    gasEuro = ((deltaGasMilliM3 * frac) / 1000.0) * source->rateGas;
-  }
-
-  loggerContractUnlock();
+  double importEuro = ((deltaEdT1Wh * frac) / 1000.0) * source->rateT1Import +
+                      ((deltaEdT2Wh * frac) / 1000.0) * source->rateT2Import;
+  double exportEuro = ((deltaErT1Wh * frac) / 1000.0) * source->rateT1Export +
+                      ((deltaErT2Wh * frac) / 1000.0) * source->rateT2Export;
+  double gasEuro = ((deltaGasMilliM3 * frac) / 1000.0) * source->rateGas;
 
   addPricedSlice(fromUnix, toUnix, importEuro, exportEuro, gasEuro, importWh, exportWh, gasMilliM3,
-                 sliceEstimated);
+                 estimated);
 }
 
 //-- --------------------------------------------------------------------------
@@ -1137,15 +837,13 @@ static void priceSlice(uint64_t fromUnix, uint64_t toUnix, double frac, double d
 //-- --------------------------------------------------------------------------
 
 //-- Prices one validated channel delta over the gap it grew in: the gap
-//-- splits at every local hour boundary, at every contract revision
-//-- boundary it crosses (the contract resolves at the slice's start, so a
-//-- slice must never span a revision change) and (dynamic mode) at every
-//-- tariff table interval boundary it crosses. Each slice fans out to the
-//-- three buckets, and a gap the slice bound cannot walk prices its
-//-- remainder as one estimated slice. The energies stay whole: the split
-//-- only decides which price values each slice's share.
+//-- splits at every local hour boundary (the day and month boundaries
+//-- travel with them). Each slice prices with the Tariffs-group live
+//-- prices and fans out to the three buckets, and a gap the slice bound
+//-- cannot walk prices its remainder as one estimated slice. The energies
+//-- stay whole: the split only decides each slice's share.
 static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, double deltaEdT2Wh,
-                     double deltaErT1Wh, double deltaErT2Wh, double deltaGasMilliM3, bool dynamic,
+                     double deltaErT1Wh, double deltaErT2Wh, double deltaGasMilliM3,
                      const PriceSource* source)
 {
   if ((toUnix <= fromUnix) || (fromUnix < PRICING_CLOCK_FLOOR))
@@ -1168,30 +866,11 @@ static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, dou
       sliceEnd = hourBoundary;
     }
 
-    //-- A revision boundary inside the slice: the contract resolves at the
-    //-- slice's start, so the slice ends where the new revision takes over.
-    uint64_t revisionBoundary = 0u;
-
-    if (nextContractBoundary(cursor, sliceEnd, &revisionBoundary))
-    {
-      sliceEnd = revisionBoundary;
-    }
-
-    if (dynamic)
-    {
-      uint64_t priceBoundary = 0u;
-
-      if (nextPriceBoundary(cursor, sliceEnd, &priceBoundary))
-      {
-        sliceEnd = priceBoundary;
-      }
-    }
-
     uint64_t sliceSec = sliceEnd - cursor;
     double frac = (double)sliceSec / (double)gapSec;
 
     priceSlice(cursor, sliceEnd, frac, deltaEdT1Wh, deltaEdT2Wh, deltaErT1Wh, deltaErT2Wh,
-               deltaGasMilliM3, dynamic, source, estimated);
+               deltaGasMilliM3, source, estimated);
 
     cursor = sliceEnd;
     sliceCount++;
@@ -1206,7 +885,7 @@ static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, dou
     double frac = (double)sliceSec / (double)gapSec;
 
     priceSlice(cursor, toUnix, frac, deltaEdT1Wh, deltaEdT2Wh, deltaErT1Wh, deltaErT2Wh,
-               deltaGasMilliM3, dynamic, source, true);
+               deltaGasMilliM3, source, true);
   }
 }
 
@@ -1542,12 +1221,12 @@ static void processReading(const loggerTelegramReading* reading)
   if (haveSource && anyEd)
   {
     priceGap(fromEd, reading->timeUnix, (double)deltaEdT1, (double)deltaEdT2, (double)deltaErT1,
-             (double)deltaErT2, 0.0, source.dynamic, &source);
+             (double)deltaErT2, 0.0, &source);
   }
 
   if (haveSource && anyGas)
   {
-    priceGap(fromGas, gasTime, 0.0, 0.0, 0.0, 0.0, (double)deltaGas, source.dynamic, &source);
+    priceGap(fromGas, gasTime, 0.0, 0.0, 0.0, 0.0, (double)deltaGas, &source);
   }
 
   xSemaphoreGive(pricingMutex);
