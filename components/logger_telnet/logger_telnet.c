@@ -12,7 +12,9 @@
 //-- settings field as a plain ascii ini file on the volume and read one
 //-- back into NVS),
 //-- sync (commits all ring files at once), restart (first synchronises the
-//-- ring files and then reboots the device) and zerocounters (sets the
+//-- ring files and then reboots the device), wifi erase (after a typed
+//-- confirmation erases the stored Wi-Fi credentials, synchronises the ring
+//-- files and reboots into the setup portal) and zerocounters (sets the
 //-- accepted, rejected, sent, boot and mqtt counters to zero), all after a typed
 //-- confirmation), and bucketfix (replaces one amount of a ring's open
 //-- period and commits the ring files right after). The verbose {0,1,2,3}
@@ -80,6 +82,7 @@
 #include "logger_receiver.h"
 #include "logger_settings.h"
 #include "logger_store.h"
+#include "nvs.h"
 #include "wifi_provisioner.h"
 
 //-- The program version string is defined (static) by the application entry
@@ -91,6 +94,12 @@ extern const char* getAppVersion(void);
 //-- entry (main/app_main.c): the provisioner's own state latches, this one
 //-- follows the station.
 extern bool wifiManagerStationHasIp(void);
+
+//-- Live captive-portal state from the same owner: true while the
+//-- provisioner's setup portal is the only way in (no credentials, or a
+//-- stored network it cannot join), cleared when the station joins through
+//-- the portal. The wifi show command reports it.
+extern bool wifiManagerPortalActive(void);
 
 //-- Boot statistics owned by the application entry (main/app_main.c) and
 //-- kept in NVS: how often the logger has started since the counters were
@@ -165,6 +174,12 @@ static bool exportAwaitingName = false;
 static loggerMeterRing_t exportRing = LOGGER_RING_HOURS;
 static bool restartAwaitingConfirm = false;
 
+//-- Pending wifi erase confirmation: while set the next typed line is the
+//-- (N/y) answer of the credential-erase question and never a command; the
+//-- question defaults to no, anything but y/yes (empty line included)
+//-- cancels like the restart question does.
+static bool wifiAwaitingEraseConfirm = false;
+
 //-- Pending zerocounters confirmation: while set the next typed line is the
 //-- (N/y) answer of the counter-zeroing question and never a command; the
 //-- question defaults to no, anything but y/yes (empty line included)
@@ -206,7 +221,7 @@ static char pendingQuestion[TELNET_LINE_MAX];
 static const char* const telnetCommands[] = {
     "help",     "status",     "version",  "telegram",     "raw",       "power",    "showring",
     "ringfile", "filesystem", "settings", "populate",     "quit",      "exit",     "ring2csv",
-    "sync",     "verbose",    "restart",  "zerocounters", "bucketfix", "contract",
+    "sync",     "verbose",    "restart",  "zerocounters", "bucketfix", "contract", "wifi",
 };
 
 //-- The option words of the commands that take them: the unique leading-part
@@ -215,6 +230,7 @@ static const char* const telnetCommands[] = {
 static const char* const filesystemActions[] = {"list", "delete", "rename", "show"};
 static const char* const settingsActions[] = {"save", "load"};
 static const char* const contractActions[] = {"load"};
+static const char* const wifiActions[] = {"erase", "show"};
 static const char* const ringSelections[] = {"hours", "days", "months"};
 static const char* const populateModeNames[] = {"overwrite", "update"};
 static const char* const verboseLevelNames[] = {"0", "1", "2", "3"};
@@ -641,6 +657,11 @@ static void printHelp(int fd)
                  "                     value (bucketfix months gas 63.19); the ring files\r\n"
                  "                     are committed right after, so the correction survives\r\n"
                  "                     a reboot inside the period\r\n"
+                 "  wifi {erase|show}  erase the stored Wi-Fi credentials: explains the\r\n"
+                 "                     portal re-entry, asks for confirmation, then\r\n"
+                 "                     synchronises the ring files and reboots into the\r\n"
+                 "                     setup portal; show reports the live Wi-Fi state,\r\n"
+                 "                     SSID, IP and whether credentials are stored\r\n"
                  "  quit               close this session\r\n\n");
 }
 
@@ -1589,6 +1610,66 @@ static void printStore(int fd)
 }
 
 //-- --------------------------------------------------------------------------
+//-- The wifi command
+//-- --------------------------------------------------------------------------
+
+//-- Answers wifi show with the live Wi-Fi picture: the connection state
+//-- (the recovery manager's live association, the portal flag), the SSID
+//-- the driver holds, the address while joined and whether Wi-Fi
+//-- credentials are stored. The stored-credentials probe only checks the
+//-- presence of the provisioner's SSID key — the pinned component keeps
+//-- the credentials in the "wifi_prov" namespace; the password is never
+//-- read or shown.
+static void printWifiStatus(int fd)
+{
+  const char* state = "not connected";
+
+  if (wifiManagerStationHasIp())
+  {
+    state = "connected";
+  }
+  else if (wifiManagerPortalActive())
+  {
+    state = "captive portal";
+  }
+
+  wifi_config_t stationConfig;
+  memset(&stationConfig, 0, sizeof stationConfig);
+  const char* ssid = "?";
+
+  if (esp_wifi_get_config(WIFI_IF_STA, &stationConfig) == ESP_OK)
+  {
+    if (stationConfig.sta.ssid[0] != '\0')
+    {
+      ssid = (const char*)stationConfig.sta.ssid;
+    }
+  }
+
+  esp_netif_ip_info_t ipInfo;
+  char ip[16] = "-";
+
+  if (wifiManagerStationHasIp() && (wifi_prov_get_ip_info(&ipInfo) == ESP_OK))
+  {
+    snprintf(ip, sizeof ip, IPSTR, IP2STR(&ipInfo.ip));
+  }
+
+  bool stored = false;
+  nvs_handle_t handle;
+
+  if (nvs_open("wifi_prov", NVS_READONLY, &handle) == ESP_OK)
+  {
+    size_t ssidLength = 0;
+    stored = (nvs_get_str(handle, "ssid", NULL, &ssidLength) == ESP_OK);
+    nvs_close(handle);
+  }
+
+  telnetPrintf(fd, "wifi state   : %s\r\n", state);
+  telnetPrintf(fd, "wifi ssid    : '%s'\r\n", ssid);
+  telnetPrintf(fd, "wifi ip      : %s\r\n", ip);
+  telnetPrintf(fd, "wifi creds   : %s\r\n", stored ? "stored" : "none");
+}
+
+//-- --------------------------------------------------------------------------
 //-- Volume file helpers (the filesystem and settings commands)
 //-- --------------------------------------------------------------------------
 
@@ -2250,6 +2331,15 @@ static void handleTab(int fd, char* line, size_t* linePos)
           fileCompletion = true;
         }
       }
+      else if (strcmp(command, "wifi") == 0)
+      {
+        //-- The wifi command takes only its action word: no file completion.
+        if (wordIndex == 1u)
+        {
+          tableNames = wifiActions;
+          tableNameCount = sizeof wifiActions / sizeof wifiActions[0];
+        }
+      }
       else if (strcmp(command, "populate") == 0)
       {
         if (wordIndex == 1u)
@@ -2591,6 +2681,58 @@ static bool handleLine(int fd, char* line)
     }
 
     telnetPrintf(fd, "restart cancelled\r\n");
+    telnetShowPrompt(fd);
+    return true;
+  }
+
+  //-- The wifi erase confirmation awaits a typed yes like the restart
+  //-- question does: on yes the stored credentials go first, then the ring
+  //-- files synchronise (bounded) and the device reboots into the setup
+  //-- portal; anything but y/yes (an empty line included) cancels.
+  if (wifiAwaitingEraseConfirm)
+  {
+    wifiAwaitingEraseConfirm = false;
+
+    if ((strcasecmp(line, "y") == 0) || (strcasecmp(line, "yes") == 0))
+    {
+      esp_err_t erased = wifi_prov_erase_credentials();
+
+      if (erased != ESP_OK)
+      {
+        telnetPrintf(fd, "\r\nerasing the Wi-Fi credentials failed: %s\r\n",
+                     esp_err_to_name(erased));
+      }
+      else
+      {
+        telnetPrintf(fd, "\r\nthe Wi-Fi credentials are erased\r\n"
+                         "restarting lastDSMRlogger ...\r\n");
+
+        //-- The files synchronise first (bounded, like the restart command):
+        //-- the staged ring records must reach storage before the reboot
+        //-- tears the stack down.
+        telnetSendText(fd, "synchronising the ring files ...\r\n");
+
+        if (loggerStoreRequestSyncAndWait(TELNET_RESTART_SYNC_TIMEOUT_MS))
+        {
+          telnetSendText(fd, "ring files synchronized\r\n");
+        }
+        else
+        {
+          telnetSendText(fd, "ring synchronisation did not confirm in time "
+                             "(is the meter store running?)\r\n");
+        }
+
+        //-- A short grace period so the farewell really leaves the socket
+        //-- before the reboot takes the stack down.
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
+      }
+    }
+    else
+    {
+      telnetPrintf(fd, "wifi erase cancelled\r\n");
+    }
+
     telnetShowPrompt(fd);
     return true;
   }
@@ -3043,6 +3185,48 @@ static bool handleLine(int fd, char* line)
     telnetPrintf(fd, "\r\nzero the accepted, rejected, sent, boot and mqtt counters? "
                      "are you sure (N/y)? ");
     return true; //-- the answer replaces the next prompt
+  }
+  else if (strcmp(command, "wifi") == 0)
+  {
+    //-- The action word picks the Wi-Fi operation (it shortens like the
+    //-- command words: wi e names wifi erase): show reports the live Wi-Fi
+    //-- picture, erase explains the portal re-entry and, after the typed
+    //-- confirmation, erases the stored credentials before a bounded sync
+    //-- and the reboot (the answer block above takes it).
+    char* cursor = (arguments != NULL) ? arguments : (char*)"";
+    char* actionText = nextArgument(&cursor);
+    const char* action =
+        (actionText != NULL)
+            ? resolveOption(fd, actionText, wifiActions, sizeof wifiActions / sizeof wifiActions[0],
+                            "wifi action")
+            : NULL;
+
+    if (actionText == NULL)
+    {
+      telnetPrintf(fd, "usage: wifi {erase|show}\r\n");
+    }
+    else if (action == NULL)
+    {
+      //-- resolveOption reported the unknown or ambiguous action.
+    }
+    else if (strcmp(action, "show") == 0)
+    {
+      printWifiStatus(fd);
+    }
+    else
+    {
+      wifiAwaitingEraseConfirm = true;
+      loggerControlConsoleSetPrompt(NULL);
+      telnetPrintf(fd, "\r\nthis erases the stored Wi-Fi credentials.\r\n"
+                       "After the restart the logger can no longer join your network and is\r\n"
+                       "unreachable on it until you enter the credentials again through the\r\n"
+                       "setup portal (join access point 'lastDSMRlogger-Setup' and open\r\n"
+                       "http://192.168.4.1/).\r\n"
+                       "The settings, the counters and the stored history are kept.\r\n"
+                       "erase the Wi-Fi credentials and restart? are you sure (N/y)? ");
+    }
+
+    return true;
   }
   else if (strcmp(command, "bucketfix") == 0)
   {
@@ -3671,6 +3855,7 @@ static void telnetTaskLoop(void* argument)
         populateMode = LOGGER_POPULATE_MERGE;
         exportAwaitingName = false;
         restartAwaitingConfirm = false;
+        wifiAwaitingEraseConfirm = false;
         zeroAwaitingConfirm = false;
         fsAwaitingDeleteName = false;
         fsAwaitingOldName = false;

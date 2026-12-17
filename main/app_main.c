@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.2.14";
+static const char* PROG_VERSION = "v1.2.15";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1174,6 +1174,16 @@ const char* getAppVersion(void)
 bool wifiManagerStationHasIp(void)
 {
   return stationHasIp;
+}
+
+//-- Read-only captive-portal state for the status reporters: true from the
+//-- moment the provisioner opens the setup portal until the station joins
+//-- through it (the portal-setup restart follows the join). The telnet
+//-- `wifi show` command answers from this instead of the provisioner's
+//-- latched flag (recoveryWiFi.md section 3).
+bool wifiManagerPortalActive(void)
+{
+  return wifiPortalUsed;
 }
 
 //-- --------------------------------------------------------------------------
