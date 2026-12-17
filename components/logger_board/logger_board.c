@@ -2174,9 +2174,15 @@ static void gotoScreen(BoardScreen next)
 
   board.currentScreen = next;
 
-  char line[BOARD_TEXT_MAX];
-  snprintf(line, sizeof line, "screen : %s", boardScreenNames[next]);
-  bootLogAppendLocked(line, false);
+  //-- The walk to the LOG screen itself stays out of the log (issue #62):
+  //-- the line would land on the very glass the operator is already
+  //-- reading. Every other screen change logs.
+  if (next != BOARD_SCREEN_LOG)
+  {
+    char line[BOARD_TEXT_MAX];
+    snprintf(line, sizeof line, "screen : %s", boardScreenNames[next]);
+    bootLogAppendLocked(line, false);
+  }
 
   drawActiveViewCleared();
 }

@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [111] - 17-12-2026 - 12:27
+fileVersion: [112] - 17-12-2026 - 12:54
 
-Buildnumber: 81
+Buildnumber: 82
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -66,8 +66,9 @@ What the logger offers, in short — every topic is covered in its own section:
 - **On-device TFT panel** — fourteen user screens (watt bars, per-minute
   import/export history, per-phase import/export with live price boxes,
   system info and the scrolling log of **serious events only** — panel
-  and web screen changes, state transitions, diagnostics and the MQTT
-  broker link — the newest line at the bottom row, older ones shifting
+  and web screen changes (never the walk to the log screen itself),
+  state transitions, diagnostics and the MQTT broker link — the newest
+  line at the bottom row, older ones shifting
   up one row per new line, unchanged rows never redrawn; a per-telegram
   line is not logged, the accepted counter rides the status row of every
   screen) browsed with the rotary encoder; piggyback-board mode only
