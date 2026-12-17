@@ -401,6 +401,13 @@ class _ForwardHandler(socketserver.BaseRequestHandler):
             self.request.close()
             return
 
+        #-- The connect guard must not leak into the transfer: a long device
+        #-- operation (a ring save can take minutes on a degraded link) answers
+        #-- long after the request went out, and the 15 s socket timeout would
+        #-- cut the connection mid-answer — the browser then sees "Failed to
+        #-- fetch" while the device completes the write anyway (issue #57).
+        upstream.settimeout(None)
+
         def pipe(source, sink):
             try:
                 while True:
