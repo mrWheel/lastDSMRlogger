@@ -279,7 +279,7 @@ function hideWaitingOverlay()
 // again when the answer lands (see the per-view request sites). The state
 // line of the view carries the same message underneath; the popup keeps the
 // loading visible while a slow screen (a ring walk of 1-3 s) paints nothing.
-function showScreenLoading(text)
+function showScreenLoading(text, heading)
 {
   if (el.waitingModal === null)
   {
@@ -287,7 +287,9 @@ function showScreenLoading(text)
   }
 
   el.waitingModal.hidden = false;
-  el.waitingModal.querySelector("h2").textContent = "Loading data...";
+  // The heading defaults to the screen-loading wording; the ring editor's
+  // save raises the same popup under "Saving in progress..." (issue #50).
+  el.waitingModal.querySelector("h2").textContent = heading || "Loading data...";
   el.waitingModal.querySelector("p").textContent = text;
 
   // The [Retry] button only rides the load-failure popup (see the loader in
@@ -4246,6 +4248,13 @@ function ringEditSave()
   ringEditUpdateSaveButtons(0);
   setRingEditState("Saving the " + ring + " ring...");
 
+  // The write can take a very long time (the store rebuilds, journals and
+  // swaps the ring): raise the popup the moment the request goes out, so a
+  // frozen editor never looks like a stuck page (issue #50).
+  showScreenLoading("The store rebuilds the " + ring + " ring, journals it and " +
+                    "swaps it into place — this can take a while.",
+                    "Saving in progress...");
+
   fetch("/api/v3/ringedit", {method: "POST", cache: "no-store",
                              headers: {"Content-Type": "application/json"}, body: body})
     .then((response) =>
@@ -4262,9 +4271,10 @@ function ringEditSave()
     })
     .then(() =>
     {
-      // The store answers success only after the new ring is durably in
-      // place: clear the draft and return the view to its empty screen,
-      // ready for the next Load.
+      // The store answered: the ring is durably in place — retire the
+      // saving popup first, then clear the draft and return the view to
+      // its empty screen, ready for the next Load.
+      hideWaitingOverlay();
       ringEditor.drafts[ring] = null;
       ringEditor.saving = false;
       ringEditShowEmpty("The " + ring + " ring was saved (" + request.records.length +
@@ -4280,6 +4290,9 @@ function ringEditSave()
       ringEditor.saving = false;
       ringEditor.confirmForce = false;
       ringEditSetBusy(false);
+      // A refused save lifts the popup as well: the reason stays reported
+      // in the status line below (issue #50).
+      hideWaitingOverlay();
       renderRingEditorTable();
 
       // A descent refusal for a candidate the browser itself validated as
