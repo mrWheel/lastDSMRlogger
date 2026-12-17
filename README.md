@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [105] - 17-12-2026 - 08:43
+fileVersion: [106] - 17-12-2026 - 08:53
 
-Buildnumber: 75
+Buildnumber: 76
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -885,7 +885,7 @@ synchronises the ring files and reboots into the setup portal):
 
 |Command          |Shows                                                            |
 |-----------------|-----------------------------------------------------------------|
-|`help`           |the command list                                                 |
+|`help`           |the command list with every command's options and explanations (a bare [Enter] on an empty line shows just the commands with their parameters) |
 |`status {short\|long}` |reception state, the P1 pins with their polarity (`rx gpio` with `normal`/`inverted`, `tx gpio` with `normal`/`inverted`), counters (accepted, rejected — CRC failures only —, sent over the TX pin, data loss), the boot counter (how often the logger has started since the counters were last zeroed, kept in NVS) and the last reset reason (the ESP-IDF reset reason of the latest boot; a crash reads as `PANIC` or a watchdog reason), the MQTT broker link and published-message count (only while a broadcast interval is configured), clock, Wi-Fi, control owner and the firmware version (`short`, the default) — `long` adds the device state block (copyright, hostname, firmware and toolchain versions, memory and flash sizes scaled to bytes/Kbytes/Mbytes, hexadecimal chip id); uptime reads `<n> d, hh:mm:ss.mmm`; the retained telegrams are no longer listed here |
 |`version`        |firmware, parserDSMR and component versions (the table also names the vendored `esp32_s3_piggyback` board component) |
 |`telegram`       |decoded fields of the most recently accepted telegram (there is no `[seq]` argument any more) |
