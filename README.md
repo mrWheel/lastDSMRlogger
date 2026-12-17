@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [108] - 17-12-2026 - 09:41
+fileVersion: [109] - 17-12-2026 - 10:40
 
-Buildnumber: 78
+Buildnumber: 79
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -65,10 +65,11 @@ What the logger offers, in short — every topic is covered in its own section:
   answer lands (section 6);
 - **On-device TFT panel** — fourteen user screens (watt bars, per-minute
   import/export history, per-phase import/export with live price boxes,
-  system info and the scrolling log of **serious events only** — a
-  per-telegram line is not logged, the accepted counter rides the status
-  row of every screen) browsed with the rotary encoder; piggyback-board
-  mode only (section 6);
+  system info and the scrolling log of **serious events only** — the
+  newest line at the bottom row, older ones shifting up one row per new
+  line, and unchanged rows never redrawn; a per-telegram line is not
+  logged, the accepted counter rides the status row of every screen)
+  browsed with the rotary encoder; piggyback-board mode only (section 6);
 - **OTA firmware upload** — push a fresh build over the local network, no
   screwdriver needed (section 2);
 - **Wi-Fi provisioning and recovery** — captive-portal first boot and a
