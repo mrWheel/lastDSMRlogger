@@ -462,10 +462,13 @@ static void drawLine(uint8_t row, const char* text)
   //-- The text engine paints only the cells of the text it draws, so the
   //-- tail of a longer previous line would stay on the glass beside a
   //-- shorter one (issue #24). Clear the remainder of the row - from the
-  //-- end of the new text to the panel's right edge - with the log's
-  //-- background: a partial clear per row, never a full repaint.
+  //-- end of the NEW TEXT to the panel's right edge - with the log's
+  //-- background: a partial clear per row, never a full repaint. The end
+  //-- is the drawn text's own end (issue #60): starting the clear at the
+  //-- clip width left every line shorter than the panel carrying the
+  //-- previous row's tail beside it.
   int advance = fontAdvancePx(BOARD_BOOT_LOG_FONT_PX);
-  int textEnd = BOARD_LEFT_X + chars * advance;
+  int textEnd = BOARD_LEFT_X + (int)strlen(line) * advance;
   int right = (int)tft_ec11_width();
   int y = (int)(row * BOARD_LINE_PITCH);
   int height = BOARD_LINE_PITCH;
@@ -2151,12 +2154,9 @@ static void restoreScreenAfterGesture(void)
 //-- (issue #56): short lowercase words, like the web view names the SPA
 //-- reports through loggerBoardShowScreen. Indexed by BoardScreen.
 static const char* const boardScreenNames[BOARD_SCREEN_COUNT] = {
-    "phase load",       "actual",
-    "phase power 1",    "phase power 2",
-    "phase power 3",    "phase power total",
-    "system reception", "system p1 input",
-    "system meter net", "system device",
-    "system device 2",  "system mqtt",
+    "phase load",       "actual",        "phase power 1",    "phase power 2",
+    "phase power 3",    "phase total",   "system reception", "system p1 input",
+    "system meter net", "system device", "system device 2",  "system mqtt",
     "system mqtt 2",    "log",
 };
 

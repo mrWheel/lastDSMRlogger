@@ -355,8 +355,9 @@ static void mqttEventHandler(void* argument, esp_event_base_t eventBase, int32_t
 
     //-- The panel log collects the broker link as a serious event (issue
     //-- #56): one line when the connection comes up, at boot and on every
-    //-- reconnect. The password is never involved.
-    loggerBoardBootLog("mqtt : connected to the broker");
+    //-- reconnect. The wording fits the panel's single line (issue #60:
+    //-- the longer text wrapped). The password is never involved.
+    loggerBoardBootLog("mqtt : connected");
 
     //-- A fresh connection broadcasts at once: a subscriber that just
     //-- appeared sees the latest telegram without waiting a whole interval.
