@@ -560,6 +560,21 @@ fieldset.iosGroup legend
   opacity: 1;
 }
 
+/* The five "Effective from" rows carry two fields (the scheduled rate and
+   the local date-time): the rate keeps a fixed width and the date field
+   takes the remaining width, so neither overflows the card (issue #68). */
+.iosRow.scheduleRow > input[type="number"]
+{
+  flex: none;
+  width: 150px;
+}
+
+.iosRow.scheduleRow > input[type="datetime-local"]
+{
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .iosRow:focus-within
 {
   background: color-mix(in srgb, var(--accent) 6%, transparent);
@@ -718,6 +733,9 @@ fieldset.iosGroup legend
   border-color: var(--hairline);
 }
 
+/* The one Save of the settings screen sticks to the bottom of the viewport
+   while the form scrolls, so every group - the long Tariffs group included -
+   reaches it without scrolling past the group content (issue #68). */
 #saveSettings
 {
   grid-column: 2;
@@ -734,6 +752,9 @@ fieldset.iosGroup legend
   cursor: pointer;
   box-shadow: 0 1px 4px rgba(0, 122, 255, 0.35);
   transition: background 0.15s ease, transform 0.1s ease;
+  position: sticky;
+  bottom: 12px;
+  z-index: 5;
 }
 
 #saveSettings:hover

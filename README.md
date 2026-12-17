@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [113] - 17-12-2026 - 13:58
+fileVersion: [114] - 17-12-2026 - 18:00
 
-Buildnumber: 83
+Buildnumber: 84
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -409,13 +409,17 @@ restart, with the popup saying so.
   rates** act on it (a save on a stale generation is refused and the panel
   reloads the current document). The single **Save** button below the
   groups is the contract's Save on this group too: one press rebuilds the
-  document from the basic setup and saves it beside the settings save. The
+  document from the basic setup and saves it beside the settings save; it
+  sticks to the bottom of the settings view so every group — the long
+  Tariffs group included — reaches it without scrolling. The
   panel's **[Help]** button opens the contract help document in English or
   Dutch — the storage-volume copy when the volume carries one, else the
   built-in default that ships with the firmware — explaining every field
-  and how the amounts are calculated. Once a contract is installed it
-  prices the ring amounts; the legacy Tariffs prices keep pricing until a
-  save installs the contract. Save validates and
+  and how the amounts are calculated. An installed contract prices the
+  ring amounts only while Dynamic Tariffs is enabled; with Dynamic Tariffs
+  off the manual Tariffs prices price every channel whatever the contract
+  holds. Until a save installs a contract the legacy Tariffs prices price.
+  Save validates and
   applies the complete configuration as one operation and stores it in NVS;
   on any failure the active configuration is preserved and the reason is
   shown.
