@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [114] - 17-12-2026 - 18:00
+fileVersion: [115] - 17-12-2026 - 20:13
 
-Buildnumber: 84
+Buildnumber: 85
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -53,10 +53,10 @@ What the logger offers, in short — every topic is covered in its own section:
   (section 6);
 - **MQTT** — the newest accepted telegram published on an interval, the
   dynamic tariff schedule subscribed retained (section 6);
-- **Dynamic pricing** — every minute of use valued against the supplier
-  prices you publish yourself; the `tools/` scripts turn a day-ahead feed
-  into a tariff document (section 6, `dynamicPricing.md`,
-  `how2GetTariffs.md`);
+- **Dynamic pricing** — every minute of use valued against the Tariffs-group
+  prices you enter (the dynamic tariff schedule stays published and
+  queryable; the `tools/` scripts turn a day-ahead feed into a tariff
+  document) (section 6, `dynamicPricing.md`, `how2GetTariffs.md`);
 - **Meter store and history editor** — three ring files (hours, days,
   months) with `ring2csv` export and `populate` import, plus an in-browser
   editor (the **Edit** view header marks it experimental) that repairs keys
@@ -415,11 +415,11 @@ restart, with the popup saying so.
   panel's **[Help]** button opens the contract help document in English or
   Dutch — the storage-volume copy when the volume carries one, else the
   built-in default that ships with the firmware — explaining every field
-  and how the amounts are calculated. An installed contract prices the
-  ring amounts only while Dynamic Tariffs is enabled; with Dynamic Tariffs
-  off the manual Tariffs prices price every channel whatever the contract
-  holds. Until a save installs a contract the legacy Tariffs prices price.
-  Save validates and
+  and how the amounts are calculated. An installed contract no longer
+  prices the records: the ring amounts carry the Tariffs-group prices in
+  both dynamic-tariff states (operator ruling 17-12-2026, issue #70); the
+  contract document stays on the device for export and audit, and the
+  Seed action rebuilds it from the Tariffs prices. Save validates and
   applies the complete configuration as one operation and stores it in NVS;
   on any failure the active configuration is preserved and the reason is
   shown.

@@ -248,10 +248,13 @@ h3
   margin: 18px 0 8px;
 }
 
+/* The first column may shrink below its content width: a long unwrapped
+   sentence inside a group (the installed-contract notice) must never
+   stretch the grid past the form (issue #70). */
 form
 {
   display: grid;
-  grid-template-columns: max-content 220px;
+  grid-template-columns: minmax(0, max-content) 220px;
   gap: 10px 14px;
   align-items: center;
   max-width: 520px;
@@ -671,6 +674,10 @@ fieldset.iosGroup legend
    in index.html): secondary text that spans the full form width under the
    group legend — app.js shows it only while an energy contract is
    installed. */
+/* Inline-size containment keeps the notice out of the max-content chain
+   of the settings grid (its single-line width would stretch the first
+   column), and word breaking wraps long sentences inside the card
+   (issue #70). */
 .tariffContractNotice
 {
   grid-column: 1 / 3;
@@ -678,6 +685,8 @@ fieldset.iosGroup legend
   font-size: 0.8rem;
   line-height: 1.45;
   color: var(--secondary);
+  contain: inline-size;
+  overflow-wrap: anywhere;
 }
 
 .contractTextarea
