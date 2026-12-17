@@ -14,7 +14,7 @@ idf_component_register(
   SRCS "logger_telnet.c"
   INCLUDE_DIRS "include"
   REQUIRES logger_control logger_mqtt logger_receiver logger_settings logger_store
-           lwip esp_netif esp_wifi esp-idf-wifi-provisioner
+           lwip esp_netif esp_wifi nvs_flash esp-idf-wifi-provisioner
            esp_system esp_hw_support esp_timer heap spi_flash app_update bootloader_support
 )
 

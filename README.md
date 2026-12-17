@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [102] - 17-12-2026 - 06:57
+fileVersion: [103] - 17-12-2026 - 07:30
 
-Buildnumber: 72
+Buildnumber: 73
 Last update-date: 2026-12-16
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -873,8 +873,10 @@ from the volume into the contract store through the same parser and save
 path as the SPA's contract panel, `sync`, which commits the ring files to storage,
 `zerocounters`, which zeroes the reception, boot and MQTT counters after a typed
 confirmation, `bucketfix`, which replaces one amount of a ring's open period
-and commits the ring files, and `restart`, which synchronises the ring files
-and reboots the device after a typed confirmation):
+and commits the ring files, `restart`, which synchronises the ring files
+and reboots the device after a typed confirmation, and `wifi erase`, which
+erases the stored Wi-Fi credentials after a typed confirmation and then
+synchronises the ring files and reboots into the setup portal):
 
 |Command          |Shows                                                            |
 |-----------------|-----------------------------------------------------------------|
@@ -893,6 +895,7 @@ and reboots the device after a typed confirmation):
 |`verbose {0..3}`  |set console event reporting: 0 no debug lines, 1 events + errors, 2 + telegram related, 3 + info + warnings (see below) |
 |`zerocounters`   |zero the accepted, rejected, sent, boot and mqtt counters (asks `zero the accepted, rejected, sent, boot and mqtt counters? are you sure (N/y)?`, anything but `y`/`yes` cancels; the last reset reason is kept) |
 |`restart`        |synchronise the ring files and reboot the device (asks `restart the device now? are you sure (N/y)?`, anything but `y`/`yes` cancels) |
+|`wifi <action>`  |`show` reports the live Wi-Fi picture: the connection state (connected / captive portal / not connected), the SSID the driver holds, the IP while joined and whether Wi-Fi credentials are stored (the password is never shown); `erase` explains in English that the credentials must be entered again through the setup portal and that the device stays unreachable on the network until then, asks `erase the Wi-Fi credentials and restart? are you sure (N/y)?` — yes erases only the stored Wi-Fi credentials (settings, counters and history are kept), synchronises the ring files and reboots into the captive portal; anything else cancels |
 |`bucketfix <ring> <amount> <euro>`|replace one amount of the **open period** of one ring with the typed value: the ring `hours`, `days` or `months`, the amount `import`, `export` or `gas`, and the euro value. The newest row of a ring is rewritten by the store every minute, so the Edit view locks it and a wrong amount in an open period cannot be repaired by editing that row; the correction goes into the pricing engine's open bucket and the ring files are committed right after, so it reaches storage and survives a reboot inside the period |
 |`quit`           |close the session (`exit` is the synonym)                          |
 
@@ -900,8 +903,8 @@ Commands are case-insensitive and may be shortened to any leading part that
 names exactly one command (`show` and `showri` both mean `showring`); a word
 that matches nothing is unknown and one that matches several commands is
 reported as ambiguous. `ringfile` stays available as the old synonym of
-`showring`. The option words of the commands (ring selectors, the filesystem
-and settings actions, the populate mode and the amount kinds) shorten the same
+`showring`. The option words of the commands (ring selectors, the filesystem,
+settings and wifi actions, the populate mode and the amount kinds) shorten the same
 way — `popu m`
 names `populate months` — and a file name a command would ask for may follow
 the command directly (`filesystem show RINGmonths.csv`,
