@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [100] - 16-12-2026 - 13:17
+fileVersion: [101] - 16-12-2026 - 21:01
 
-Buildnumber: 70
+Buildnumber: 71
 Last update-date: 2026-12-16
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -883,7 +883,7 @@ and reboots the device after a typed confirmation):
 |`showring <ring>`|stored records of one meter ring: `month`, `days` or `hours` (hours by default; `ringfile` stays as the old synonym) |
 |`ring2csv <ring> [csv]`|writes one meter ring to the volume; the ring selector is required (exporting is a write), the csv file name is asked unless it follows the command (empty = `YYMMDDhhmm-<ring>.csv`, newest period first) (see below) |
 |`populate <ring> [mode] [file]`|imports a LittleFS csv file into one meter ring: `hours`, `days` or `months`, mode `merge` (the default), `overwrite` or `update`; the file may follow the command directly (see below) |
-|`filesystem <action> [file]`|LittleFS volume: `list` shows files with sizes, capacity and free space (the old `store` command); `delete` asks `delete what file: ` and, when the file exists, `Are you sure (N/y)?`; `rename` asks the old name, the new name and `Are you sure (N/y)?`; `show` asks `show what file` and prints its contents skipping every control character (only visible characters); the file name may follow the action directly |
+|`filesystem <action> [file]`|LittleFS volume: `list` shows files with sizes, capacity and free space (the old `store` command); `delete` asks `delete what file: ` and, when the file exists, `Are you sure (N/y)?` — deleting a **live ring file** (`hours.rfs`, `days.rfs` or `months.rfs`, which the logger holds open and littlefs refuses to unlink with EBUSY) asks one more question, `Are you sure to remove this system file?`; yes releases the file in the store task, removes the ring file and its `.rfs.lck` lock file and freezes write access to that ring for one minute, so a replacement can be uploaded over the SMB share — when the freeze expires the ring reopens with its retained records, or is rebuilt empty on the empty volume and reseeded from the next telegram; anything else cancels; `rename` asks the old name, the new name and `Are you sure (N/y)?`; `show` asks `show what file` and prints its contents skipping every control character (only visible characters); the file name may follow the action directly |
 |`settings <action> [file]`|`save` asks the ini file name (empty = `YYMMDDhhmm-settings.ini`, a plain name gets the `.ini` suffix) and writes every NVS entry to the volume; `load` asks the file and stores its values back into NVS (a restart applies them); the file name may follow the action directly |
 |`sync`           |write all ring files to storage at once and restart the synchronisation interval |
 |`verbose {0..3}`  |set console event reporting: 0 no debug lines, 1 events + errors, 2 + telegram related, 3 + info + warnings (see below) |
