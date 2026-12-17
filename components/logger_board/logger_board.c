@@ -523,7 +523,10 @@ static void refreshDebugLines(void)
   uint8_t first = (board.bootLogCount > (uint8_t)rows) ? (uint8_t)(board.bootLogCount - rows) : 0u;
   int topRow = panelRows - rows;
 
-  for (int row = topRow; row < panelRows; row++)
+  //-- The rows redraw bottom-up (issue #56): the sweep follows the block
+  //-- that grows upward — the newest line lands first, the shifted rows
+  //-- resolve above it.
+  for (int row = panelRows - 1; row >= topRow; row--)
   {
     const char* text = board.bootLog[first + (uint8_t)(row - topRow)];
 
@@ -586,18 +589,18 @@ static uint8_t bootLogWrapLines(const char* text, char rows[][BOARD_TEXT_MAX])
   return count;
 }
 
-//-- Appends one line to the scrolling log under the drawing mutex: the
-//-- line is wrapped into the physical rows the panel width carries and the
-//-- oldest rows make room when the log is full, while the board task
-//-- renders the scrolled log on its own stack. The log keeps collecting
-//-- after the power screens take over, because the log screen keeps
-//-- showing the newest lines (issue #18). Telegram lines (telegramLine
-//-- true) stay out while the pre-takeover pause runs: the pause exists to
-//-- read the boot lines and a telegram per second would scroll them off
-//-- the glass.
-static void bootLogAppend(const char* line, bool telegramLine)
+//-- The append body, called with the drawing mutex held: the line is
+//-- wrapped into the physical rows the panel width carries and the oldest
+//-- rows make room when the log is full, while the board task renders the
+//-- scrolled log on its own stack. The public reporters reach it through
+//-- bootLogAppend (which takes the mutex); the encoder navigation in
+//-- gotoScreen already holds it and calls this directly (issue #56).
+//-- Telegram lines (telegramLine true) stay out while the pre-takeover
+//-- pause runs: the pause exists to read the boot lines and a telegram per
+//-- second would scroll them off the glass.
+static void bootLogAppendLocked(const char* line, bool telegramLine)
 {
-  if ((line == NULL) || (line[0] == '\0') || !boardEnsurePrepared())
+  if ((line == NULL) || (line[0] == '\0') || !board.available)
   {
     return;
   }
@@ -610,35 +613,42 @@ static void bootLogAppend(const char* line, bool telegramLine)
     return;
   }
 
-  xSemaphoreTake(board.mutex, portMAX_DELAY);
-
-  if (board.available)
+  if (telegramLine && board.bootPauseArmed &&
+      ((int32_t)(xTaskGetTickCount() - board.bootPauseUntilTick) < 0))
   {
-    if (telegramLine && board.bootPauseArmed &&
-        ((int32_t)(xTaskGetTickCount() - board.bootPauseUntilTick) < 0))
-    {
-      xSemaphoreGive(board.mutex);
-      return;
-    }
-
-    for (uint8_t index = 0; index < rowCount; index++)
-    {
-      if (board.bootLogCount >= BOARD_BOOT_LOG_LINES)
-      {
-        //-- Scroll: every stored row moves up one row and the oldest one
-        //-- leaves the log for good.
-        memmove(&board.bootLog[0], &board.bootLog[1],
-                (BOARD_BOOT_LOG_LINES - 1u) * sizeof board.bootLog[0]);
-        board.bootLogCount = (uint8_t)(BOARD_BOOT_LOG_LINES - 1u);
-      }
-
-      snprintf(board.bootLog[board.bootLogCount], sizeof board.bootLog[0], "%s", rows[index]);
-      board.bootLogCount++;
-    }
-
-    board.redrawRequested = true;
+    return;
   }
 
+  for (uint8_t index = 0; index < rowCount; index++)
+  {
+    if (board.bootLogCount >= BOARD_BOOT_LOG_LINES)
+    {
+      //-- Scroll: every stored row moves up one row and the oldest one
+      //-- leaves the log for good.
+      memmove(&board.bootLog[0], &board.bootLog[1],
+              (BOARD_BOOT_LOG_LINES - 1u) * sizeof board.bootLog[0]);
+      board.bootLogCount = (uint8_t)(BOARD_BOOT_LOG_LINES - 1u);
+    }
+
+    snprintf(board.bootLog[board.bootLogCount], sizeof board.bootLog[0], "%s", rows[index]);
+    board.bootLogCount++;
+  }
+
+  board.redrawRequested = true;
+}
+
+//-- Appends one line to the scrolling log under the drawing mutex: the log
+//-- keeps collecting after the power screens take over, because the log
+//-- screen keeps showing the newest lines (issue #18).
+static void bootLogAppend(const char* line, bool telegramLine)
+{
+  if (!boardEnsurePrepared())
+  {
+    return;
+  }
+
+  xSemaphoreTake(board.mutex, portMAX_DELAY);
+  bootLogAppendLocked(line, telegramLine);
   xSemaphoreGive(board.mutex);
 }
 
@@ -2137,8 +2147,24 @@ static void restoreScreenAfterGesture(void)
 
 //-- Screen navigation helpers; every caller holds the drawing mutex.
 
+//-- The names the panel screens join the logged screen changes with
+//-- (issue #56): short lowercase words, like the web view names the SPA
+//-- reports through loggerBoardShowScreen. Indexed by BoardScreen.
+static const char* const boardScreenNames[BOARD_SCREEN_COUNT] = {
+    "phase load",       "actual",
+    "phase power 1",    "phase power 2",
+    "phase power 3",    "phase power total",
+    "system reception", "system p1 input",
+    "system meter net", "system device",
+    "system device 2",  "system mqtt",
+    "system mqtt 2",    "log",
+};
+
 //-- Switch to the given screen; the rotary encoder is the only means to
-//-- browse, so there is no history to remember.
+//-- browse, so there is no history to remember. The screen change joins
+//-- the logged serious events (issue #56): the navigation already holds
+//-- the drawing mutex, so the locked append runs directly (bootLogAppend
+//-- would deadlock on the mutex the caller holds).
 static void gotoScreen(BoardScreen next)
 {
   if (next == board.currentScreen)
@@ -2147,6 +2173,11 @@ static void gotoScreen(BoardScreen next)
   }
 
   board.currentScreen = next;
+
+  char line[BOARD_TEXT_MAX];
+  snprintf(line, sizeof line, "screen : %s", boardScreenNames[next]);
+  bootLogAppendLocked(line, false);
+
   drawActiveViewCleared();
 }
 

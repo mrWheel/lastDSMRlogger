@@ -37,6 +37,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "logger_board.h"
 #include "logger_control.h"
 #include "logger_receiver.h"
 #include "logger_tariffs.h"
@@ -351,6 +352,11 @@ static void mqttEventHandler(void* argument, esp_event_base_t eventBase, int32_t
     LOGGER_LOGI(tag, "connected to the broker");
     loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
                               "mqtt: connected to the broker");
+
+    //-- The panel log collects the broker link as a serious event (issue
+    //-- #56): one line when the connection comes up, at boot and on every
+    //-- reconnect. The password is never involved.
+    loggerBoardBootLog("mqtt : connected to the broker");
 
     //-- A fresh connection broadcasts at once: a subscriber that just
     //-- appeared sees the latest telegram without waiting a whole interval.
