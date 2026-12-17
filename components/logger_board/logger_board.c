@@ -243,8 +243,12 @@ static const char* tag = "loggerBoard";
 
 //-- The armed restart question ("Restart" / "Are you sure?") and the
 //-- syncing notice of the AUX gesture (issue #36) draw in the largest
-//-- exposed face — the same 30 px the phase power unit W uses.
+//-- exposed face — the same 30 px the phase power unit W uses. The
+//-- completing-press hint "Press Short to Restart" under the question
+//-- (issue #52) draws one step smaller: its 21 characters stay inside
+//-- the 320-pixel panel width with margin to spare.
 #define BOARD_GESTURE_FONT_PX 30
+#define BOARD_GESTURE_HINT_FONT_PX 24
 
 //-- Bar scale ladder: the smallest step that fits the largest absolute
 //-- watt of the frame. The steps roughly double and stay on round numbers,
@@ -1678,15 +1682,17 @@ static void systemBodyFill(int panelWidth, int panelHeight)
 //-- --------------------------------------------------------------------------
 
 //-- The question of the armed gesture: "Restart" with "Are you sure?"
-//-- below it, centred on the cleared glass in the 30 px face — white on
-//-- the black clear, like the boot log. The texts stand alone: the armed
-//-- question carries no heading or status row.
+//-- below it and the hint "Press Short to Restart" in the smaller face
+//-- under that (issue #52), centred on the cleared glass as one block —
+//-- white on the black clear, like the boot log. The texts stand alone:
+//-- the armed question carries no heading or status row.
 static void drawGestureQuestion(void)
 {
   int width = (int)tft_ec11_width();
   int height = (int)tft_ec11_height();
   int gap = BOARD_GESTURE_FONT_PX / 2;
-  int y = (height - (2 * BOARD_GESTURE_FONT_PX + gap)) / 2;
+  int blockHeight = 2 * BOARD_GESTURE_FONT_PX + BOARD_GESTURE_HINT_FONT_PX + 2 * gap;
+  int y = (height - blockHeight) / 2;
 
   if (y < 0)
   {
@@ -1696,6 +1702,8 @@ static void drawGestureQuestion(void)
   drawCenteredText(y, width, "Restart", BOARD_GESTURE_FONT_PX, TFT_EC11_BLACK, TFT_EC11_WHITE);
   drawCenteredText(y + BOARD_GESTURE_FONT_PX + gap, width, "Are you sure?", BOARD_GESTURE_FONT_PX,
                    TFT_EC11_BLACK, TFT_EC11_WHITE);
+  drawCenteredText(y + 2 * BOARD_GESTURE_FONT_PX + 2 * gap, width, "Press Short to Restart",
+                   BOARD_GESTURE_HINT_FONT_PX, TFT_EC11_BLACK, TFT_EC11_WHITE);
 }
 
 //-- The long press that arms the gesture: the panel is emptied and the
