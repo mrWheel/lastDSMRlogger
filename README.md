@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [103] - 17-12-2026 - 07:30
+fileVersion: [104] - 17-12-2026 - 07:58
 
-Buildnumber: 73
-Last update-date: 2026-12-16
+Buildnumber: 74
+Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -238,11 +238,13 @@ the TX pin during a forwarding burst (see *UART0 TX forwarding*).
 ## 5. Wi-Fi first-boot setup
 
 1. Flash and monitor. On first boot (no stored credentials) the device opens
-   the captive portal access point `lastDSMRlogger-Setup` (open network). The
-   serial monitor states it straight away — a `WIFI SETUP: captive portal
-   open` line at warning level, visible under the quiet default — and the
-   board display shows the setup state, the access point to join and the
-   address to open.
+   the captive portal access point `dsmr-<last 3 hex bytes of the MAC>-Setup`
+   (for example `dsmr-BBCCDD-Setup` for MAC `80:25:AA:BB:CC:DD`; open
+   network) — one name per device, so two loggers in setup range stay
+   distinguishable. The serial monitor states it straight away — a
+   `WIFI SETUP: captive portal open` line at warning level, visible under
+   the quiet default — and the board display shows the setup state, the
+   access point to join and the address to open.
 2. Connect a phone or laptop to that AP and open `http://192.168.4.1/`.
 3. Submit your SSID and password. The device stores the credentials, joins
    the network and then **restarts itself** into the regular boot path with

@@ -2637,7 +2637,7 @@ void loggerBoardWifiPortal(const char* apSsid, const char* url)
   bootLogAppend("wifi : setup portal open", false);
 
   char line[BOARD_TEXT_MAX];
-  snprintf(line, sizeof line, "ap : %s", (apSsid != NULL) ? apSsid : "lastDSMRlogger-Setup");
+  snprintf(line, sizeof line, "ap : %s", (apSsid != NULL) ? apSsid : "?");
   bootLogAppend(line, false);
 
   snprintf(line, sizeof line, "open %s", (url != NULL) ? url : "http://192.168.4.1/");

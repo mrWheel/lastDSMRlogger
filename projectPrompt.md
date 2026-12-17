@@ -1,10 +1,10 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [67] - 17-12-2026 - 07:30
+fileVersion: [68] - 17-12-2026 - 07:58
 
-Buildnumber: 94
-Last update-date: 2026-12-16
+Buildnumber: 95
+Last update-date: 2026-12-17
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
 -->
@@ -151,7 +151,7 @@ Through the board component the panel shall show a **scrolling boot log** until 
 
 14. Wi-Fi first boot and link recovery
 
-The Wi-Fi link is essential to the product: it is the route to the SPA, the API, the telnet console, the SMB share and MQTT publication. Station connection shall run through the provisioner (saved credentials, captive-portal fallback `lastDSMRlogger-Setup` when none are stored or the stored network cannot be joined), documented so first boot needs no firmware recompilation; the logger shall keep processing P1 telegrams while Wi-Fi is down and serve the SPA again after reconnecting. The `recoveryWiFi.md` design guide shall be followed; the following requirements are normative.
+The Wi-Fi link is essential to the product: it is the route to the SPA, the API, the telnet console, the SMB share and MQTT publication. Station connection shall run through the provisioner (saved credentials, captive-portal fallback on the per-device access point `dsmr-<last 3 hex bytes of the MAC>-Setup` when none are stored or the stored network cannot be joined), documented so first boot needs no firmware recompilation; the logger shall keep processing P1 telegrams while Wi-Fi is down and serve the SPA again after reconnecting. The `recoveryWiFi.md` design guide shall be followed; the following requirements are normative.
 
 1. Startup and handoff. The recovery manager (one owner task: the Wi-Fi task) registers its persistent station and IP event handlers before the provisioner starts connecting, and runtime reconnect actions stay disabled until the provisioner's connected callback hands the link over by message. The manager reads the live association and IP state when it handles the handoff: the first GOT_IP may have arrived before it, and the link may already have dropped since.
 2. Connection ownership. One task owns the desired station state, the current connection attempt and the retry timer. Event callbacks stay short: they copy the signal and its disconnect reason into a queue and the owner task serialises reconnects, deadlines and session starts. While the provisioning library is retrying (initial attempts and the captive portal), that library keeps execution of those retries and the manager does not duplicate them.

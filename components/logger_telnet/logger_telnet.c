@@ -101,6 +101,11 @@ extern bool wifiManagerStationHasIp(void);
 //-- the portal. The wifi show command reports it.
 extern bool wifiManagerPortalActive(void);
 
+//-- The per-device captive-portal access point name from the same owner
+//-- (issue #39): dsmr-<last 3 MAC bytes>-Setup, built from the factory MAC
+//-- before the provisioner starts. The wifi erase text names it.
+extern const char* wifiManagerPortalApSsid(void);
+
 //-- Boot statistics owned by the application entry (main/app_main.c) and
 //-- kept in NVS: how often the logger has started since the counters were
 //-- last zeroed (the zerocounters command zeroes it) and the reason this
@@ -3215,15 +3220,21 @@ static bool handleLine(int fd, char* line)
     }
     else
     {
+      char setupLine[96];
+
       wifiAwaitingEraseConfirm = true;
       loggerControlConsoleSetPrompt(NULL);
-      telnetPrintf(fd, "\r\nthis erases the stored Wi-Fi credentials.\r\n"
-                       "After the restart the logger can no longer join your network and is\r\n"
-                       "unreachable on it until you enter the credentials again through the\r\n"
-                       "setup portal (join access point 'lastDSMRlogger-Setup' and open\r\n"
-                       "http://192.168.4.1/).\r\n"
-                       "The settings, the counters and the stored history are kept.\r\n"
-                       "erase the Wi-Fi credentials and restart? are you sure (N/y)? ");
+      snprintf(setupLine, sizeof setupLine, "setup portal (join access point '%s' and open\r\n",
+               wifiManagerPortalApSsid());
+      telnetPrintf(fd,
+                   "\r\nthis erases the stored Wi-Fi credentials.\r\n"
+                   "After the restart the logger can no longer join your network and is\r\n"
+                   "unreachable on it until you enter the credentials again through the\r\n"
+                   "%s"
+                   "http://192.168.4.1/).\r\n"
+                   "The settings, the counters and the stored history are kept.\r\n"
+                   "erase the Wi-Fi credentials and restart? are you sure (N/y)? ",
+                   setupLine);
     }
 
     return true;
