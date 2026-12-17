@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_receiver.c - P1 receiver, parser state and telegram history
-//-- Date: 2026-12-03 · Build: 23
+//-- Date: 2026-12-17 · Build: 24
 //--
 //-- The parserDSMR adapter task owns the parser instance while it runs. The
 //-- event callback copies the complete accepted frame and the decoded fields
@@ -13,14 +13,20 @@
 //-- Every frame that is read is also forwarded on the UART0 TX pin by a
 //-- small dedicated task: every accepted and every interval-skipped frame
 //-- schedules one burst, the bursts queue behind each other, and every
-//-- burst sends the exact frame once. A burst suspends reception
-//-- for its whole duration: the live path joins the adapter receive task,
-//-- the test generator discards its frames meanwhile, bytes arriving on the
-//-- RX pin are dropped uncounted, the parser discards its partial frame and
-//-- reception resumes through the parser's own start-of-telegram detection.
-//-- The P1 Tx polarity (Forwarding Data) setting drives the copy; outside
-//-- a burst TX idles at the polarity of the P1 Rx polarity setting. Test mode
-//-- installs its own TX driver because it opens no receive UART.
+//-- burst sends the exact frame once. UART0 keeps one driver installed for
+//-- the whole run and no burst installs, reconfigures or removes it: the
+//-- live path transmits through the parserDSMR adapter's driver (its TX
+//-- ring of size zero makes uart_write_bytes() block until the whole frame
+//-- reached the FIFO and uart_wait_tx_done() confirms the wire), the test
+//-- path keeps its own TX driver installed across bursts.
+//-- The P1 Rx and P1 Tx polarity settings are independent and combine into
+//-- one line-inverse mask that is applied at UART initialization and only
+//-- changed when a setting changes, so GPIO43 keeps its configured TX idle
+//-- level at all times - the TX idle no longer follows the RX polarity.
+//-- A telegram that completes while a burst - plus a short echo guard -
+//-- owns the wire is ignored: on the shared meter port that is the logger's
+//-- own forwarded copy coming back on its RX, which must never be accepted
+//-- or forwarded again.
 //-- ==========================================================================
 
 #include "logger_receiver.h"
@@ -76,41 +82,38 @@ static const char* tag = "loggerReceiver";
 #define LOGGER_FORWARD_TASK_STACK_BYTES 4096
 #define LOGGER_FORWARD_TASK_PRIORITY 4
 
-//-- TX ring of the driver a burst installs: sized to the frame plus slack,
-//-- so the full copy is buffered in one call and the ISR drains it at line
-//-- rate; uart_write_bytes() returns once the bytes are queued and
-//-- uart_wait_tx_done() confirms the copy left the pin. Sizing the ring to
-//-- the frame instead of the DSMR maximum keeps the heap free for the web
-//-- requests running alongside a burst.
+//-- TX ring of the test-mode TX driver the receiver installs itself (the
+//-- live path transmits through the adapter's driver, whose TX ring of size
+//-- zero makes uart_write_bytes() block until the frame reached the FIFO):
+//-- sized to the frame plus slack, so the full copy is buffered in one call
+//-- and the ISR drains it at line rate; uart_wait_tx_done() confirms the
+//-- copy left the pin either way.
 #define LOGGER_FORWARD_TX_SLACK_BYTES 512
 
-//-- RX ring of that driver: bytes arriving on the RX pin while reception is
-//-- suspended land here and are discarded; they never reach the parser.
+//-- RX ring of the test-mode TX driver: test mode opens no receive path, so
+//-- the ring only absorbs noise on the floating RX pin; those bytes are
+//-- never read and never reach the parser.
 #define LOGGER_FORWARD_RX_BUFFER_BYTES 256
 
 //-- Budget for one copy to finish on the wire: a 13000-byte copy takes
 //-- about 1.5 s at 115200 baud, the margin absorbs ISR jitter. A timeout
-//-- aborts the burst safely and reception resumes.
+//-- aborts the burst safely; reception was never suspended and simply
+//-- carries on.
 #define LOGGER_FORWARD_TX_WAIT_MS 5000
 
 //-- Budget for the test generator to leave a running dsmrParserFeed() call
-//-- when a burst suspends the parser.
+//-- before a burst touches the parser state.
 #define LOGGER_FORWARD_FEED_JOIN_MS 2000
 
-//-- Retries of the adapter restart after a burst: a failed allocation (an
-//-- ESP_ERR_NO_MEM during a memory peak, for instance a web or MQTT burst
-//-- alongside) must NEVER park telegram processing. The retry runs on
-//-- until the adapter is back: the first attempts use the short fixed delay
-//-- and are logged in full, after that the delay doubles up to the cap and
-//-- only every LOGGER_RESUME_LOG_EVERY_N-th attempt reaches the console.
-//-- The control mutex is released while waiting, so a settings save can
-//-- restart the receiver with its new configuration first; the retry then
-//-- stands down as soon as the receiver runs again. Every attempt records
-//-- the error and the free heap in the receiver state shown by the SPA.
-#define LOGGER_RESUME_LOG_ATTEMPTS 3u
-#define LOGGER_RESUME_LOG_EVERY_N 16u
-#define LOGGER_RESUME_RETRY_DELAY_MS 500u
-#define LOGGER_RESUME_MAX_DELAY_MS 5000u
+//-- Echo guard after a burst: the logger's TX rides back onto the meter
+//-- port its own RX listens to, so the forwarded copy arrives on RX while
+//-- the burst runs. Telegrams completing inside the burst are ignored by
+//-- the event callback; this guard keeps that ignore window open a little
+//-- past the end of the transmission, covering the receive task's latency
+//-- to feed the last echo bytes into the parser. Meter telegram periods
+//-- (at least one second) are far longer than burst plus guard, so no
+//-- legitimate frame ever falls into the window.
+#define LOGGER_FORWARD_ECHO_GUARD_MS 250u
 
 //-- Delay slice of the test data generator so a stop joins the task quickly
 //-- even with a 600 s interval.
@@ -197,23 +200,28 @@ typedef struct
   bool forwardPending;
   uint16_t forwardFrameLength;
 
-  //-- True while the receiver itself owns the UART0 driver (test mode keeps
-  //-- it installed across bursts). The live path installs the driver only
-  //-- while a burst runs; between bursts the parserDSMR adapter owns it.
+  //-- True while the receiver's own TX driver is installed on UART0 - test
+  //-- mode only: that path opens no receive UART, so the receiver installs
+  //-- the driver once at start and keeps it installed across bursts. In
+  //-- live mode the parserDSMR adapter's driver serves reception and
+  //-- forwarding alike and this flag stays false.
   bool ownsTxDriver;
 
-  //-- True while a burst owns UART0. The test generator discards the frames
-  //-- it builds meanwhile: they must never reach the parser, update logger
-  //-- data or trigger another burst.
+  //-- True while a burst owns the wire, and during the echo guard that
+  //-- follows it. Telegrams completing inside this window are ignored by
+  //-- the event callback (the logger's own forwarded copy on the shared
+  //-- meter port), and the test generator discards the frames it builds
+  //-- meanwhile: they must never reach the parser, update logger data or
+  //-- trigger another burst.
   bool forwarding;
 
   //-- True while the test generator is inside dsmrParserFeed(); a burst
   //-- waits for it to clear before touching the parser state.
   volatile bool generatorFeeding;
 
-  //-- Line-inverse mask currently applied to the receiver-owned UART0
-  //-- driver, or -1 when unknown (freshly installed drivers start with the
-  //-- mask cleared). Identical consecutive masks skip the hardware update.
+  //-- Line-inverse mask currently applied to UART0, or -1 when unknown
+  //(freshly installed drivers start with the mask cleared). Identical
+  //-- consecutive masks skip the hardware update.
   int appliedInverseMask;
 
   //-- Wakes the forwarding task after the callback selected a frame.
@@ -274,6 +282,16 @@ static loggerTelegramRecord* stagingRecord;
 //-- out, and staging the next frame cannot mix bytes into a running burst.
 static uint8_t* forwardFrameBuffer;
 static uint8_t* forwardBurstBuffer;
+
+//-- UART0 driver lifecycle and line-inversion diagnostics: every install,
+//-- removal and mask change is counted and logged exactly once, so a long
+//-- forwarding test can prove from the console that neither driver churn
+//-- nor polarity switching happens per telegram. Every lifecycle operation
+//-- runs serialized under the control mutex, so the counters need no lock
+//-- of their own.
+static uint32_t uartInstallCount;
+static uint32_t uartRemoveCount;
+static uint32_t maskChangeCount;
 
 //-- Carves one of the big telegram buffers (parser workspace, staging
 //-- record, retained history, forward frame), preferring PSRAM: they are
@@ -1087,10 +1105,23 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
     //-- frame; the record is built first so the skip line can show the same
     //-- meter time, size, CRC verdict and profile as an accepted one.
     xSemaphoreTake(self->mutex, portMAX_DELAY);
-    bool tooEarly =
-        self->hasLastAccepted && ((uint32_t)(result->receiveTimeMs - self->lastAcceptedUptimeMs) <
-                                  (self->activeConfig.intervalSeconds * 1000u));
+    bool ignoreDuringForwarding = self->forwarding;
+    bool tooEarly = !ignoreDuringForwarding && self->hasLastAccepted &&
+                    ((uint32_t)(result->receiveTimeMs - self->lastAcceptedUptimeMs) <
+                     (self->activeConfig.intervalSeconds * 1000u));
     xSemaphoreGive(self->mutex);
+
+    //-- A telegram that completes while a burst - plus its echo guard -
+    //-- owns the wire is ignored: on the shared meter port that is the
+    //-- logger's own forwarded copy arriving back on its RX, and a frame
+    //-- overlapping the burst is skipped whole, exactly like the reception
+    //-- suspension of the earlier design did. The parser has already
+    //-- consumed the bytes and re-armed for the next frame; no counter,
+    //-- history slot or new burst is touched.
+    if (ignoreDuringForwarding)
+    {
+      return;
+    }
 
     memset(stagingRecord, 0, sizeof *stagingRecord);
     stagingRecord->meta.receivedUptimeMs = result->receiveTimeMs;
@@ -1621,11 +1652,14 @@ static void stopTestGenerator(void)
 //-- UART0 TX forwarding (dedicated task)
 //-- --------------------------------------------------------------------------
 
-//-- Line-inverse mask while a burst transmits: the RX bit the P1 Rx polarity
-//-- setting requires plus the TX bit the P1 Tx polarity (Forwarding Data)
-//-- setting selects. uart_set_line_inverse() replaces the whole mask, so the
-//-- RX bit must be carried along on every call or reception would flip.
-static uint32_t forwardBurstMask(bool rxInverted, bool txInverted)
+//-- Line-inverse mask of the configured polarities: the RX bit the P1 Rx
+//-- polarity setting requires, combined with the TX bit the P1 Tx polarity
+//-- (Forwarding Data) setting selects. The two settings are independent and
+//-- this is the only mask the receiver ever applies - there is no separate
+//-- burst or idle mask and the TX idle never follows the RX polarity.
+//-- uart_set_line_inverse() replaces the whole mask, so both bits must
+//-- always travel together or the other side would flip.
+static uint32_t lineInverseMask(bool rxInverted, bool txInverted)
 {
   uint32_t mask = rxInverted ? (uint32_t)UART_SIGNAL_RXD_INV : 0u;
 
@@ -1637,18 +1671,13 @@ static uint32_t forwardBurstMask(bool rxInverted, bool txInverted)
   return mask;
 }
 
-//-- Line-inverse mask outside a burst: TX idles at the polarity the P1 Rx
-//-- polarity setting selects so both sides of the interface agree.
-static uint32_t forwardIdleMask(bool rxInverted)
-{
-  return rxInverted ? (uint32_t)(UART_SIGNAL_RXD_INV | UART_SIGNAL_TXD_INV) : 0u;
-}
-
-//-- Applies a full line-inverse mask to the receiver-owned UART0 driver.
-//-- Identical consecutive masks skip the hardware update; the tracked mask
-//-- becomes unknown whenever a driver is installed or deleted, because a
-//-- fresh driver starts with the inversion cleared.
-static void applyForwardMask(LoggerReceiver* self, uint32_t mask)
+//-- Applies the complete line-inverse mask to UART0. Identical consecutive
+//-- masks skip the hardware update; the tracked mask becomes unknown
+//-- whenever a driver is installed or deleted, because a fresh driver
+//-- starts with the inversion cleared. Every actual change is counted and
+//-- logged, so the console proves that the polarity never switches per
+//-- telegram.
+static void applyLineInverseMask(LoggerReceiver* self, uint32_t mask)
 {
   if (!uart_is_driver_installed(LOGGER_P1_UART_PORT))
   {
@@ -1669,15 +1698,20 @@ static void applyForwardMask(LoggerReceiver* self, uint32_t mask)
     return;
   }
 
+  LOGGER_LOGI(tag, "UART0 line inversion %d -> 0x%02" PRIX32 " (change #%u)",
+              self->appliedInverseMask, mask, (unsigned)++maskChangeCount);
   self->appliedInverseMask = (int)mask;
 }
 
-//-- Installs the receiver's own driver on UART0 when none is installed. The
-//-- line settings follow the resolved profile, mirroring the adapter
-//-- configuration. Test mode keeps this driver installed across bursts (it
-//-- opens no receive UART); the live path installs it after the adapter
-//-- stopped and deletes it again when the burst has been written.
-static void ensureForwardTxDriver(LoggerReceiver* self, bool rxInverted, uint16_t frameLength)
+//-- Installs the receiver's own TX driver on UART0 when none is installed.
+//-- The line settings follow the resolved profile, mirroring the adapter
+//-- configuration. Only the test path uses this: it opens no receive UART,
+//-- so the receiver installs the driver once at start and keeps it
+//-- installed across bursts. The live path never calls this - the
+//-- parserDSMR adapter's driver serves reception and forwarding alike and
+//-- stays installed for the whole run.
+static void ensureForwardTxDriver(LoggerReceiver* self, bool rxInverted, bool txInverted,
+                                  uint16_t frameLength)
 {
   if (uart_is_driver_installed(LOGGER_P1_UART_PORT))
   {
@@ -1737,9 +1771,17 @@ static void ensureForwardTxDriver(LoggerReceiver* self, bool rxInverted, uint16_
   self->appliedInverseMask = 0;
   xSemaphoreGive(self->mutex);
 
-  applyForwardMask(self, forwardIdleMask(rxInverted));
+  uartInstallCount++;
+  LOGGER_LOGI(tag, "UART0 driver installed (install #%u)", (unsigned)uartInstallCount);
+
+  //-- The fresh driver starts with the inversion cleared: apply the
+  //-- combined mask of both polarity settings and keep it for the whole
+  //-- run.
+  applyLineInverseMask(self, lineInverseMask(rxInverted, txInverted));
 }
 
+//-- Removes the test-mode TX driver the receiver installed. Only a real
+//-- configuration change reaches this; no burst ever removes a driver.
 static void releaseForwardTxDriver(LoggerReceiver* self)
 {
   xSemaphoreTake(self->mutex, portMAX_DELAY);
@@ -1751,22 +1793,29 @@ static void releaseForwardTxDriver(LoggerReceiver* self)
   if (owned && uart_is_driver_installed(LOGGER_P1_UART_PORT))
   {
     uart_driver_delete(LOGGER_P1_UART_PORT);
+    uartRemoveCount++;
+    LOGGER_LOGI(tag, "UART0 driver removed (remove #%u)", (unsigned)uartRemoveCount);
   }
 }
 
-//-- Marks the UART0 line-inverse mask as unknown after the driver was
-//-- deleted from under the burst task (the adapter deletes it on stop).
+//-- Marks the UART0 line-inverse mask as unknown after the adapter deleted
+//-- its driver on stop, and counts the removal for the driver lifecycle
+//-- diagnostics: a removal only ever happens at a configuration change.
 static void forgetForwardMask(LoggerReceiver* self)
 {
   xSemaphoreTake(self->mutex, portMAX_DELAY);
   self->appliedInverseMask = -1;
   xSemaphoreGive(self->mutex);
+  uartRemoveCount++;
+  LOGGER_LOGI(tag, "UART0 driver removed (remove #%u)", (unsigned)uartRemoveCount);
 }
 
-//-- Starts the live adapter task on UART0 with the given configuration and
-//-- brings TX to its idle polarity. The adapter itself only applies the RX
-//-- inverse, so the tracked mask starts from what it sets and TX is aligned
-//-- here: TX idles at the polarity selected by the P1 Rx polarity setting.
+//-- Starts the live adapter task on UART0 with the given configuration.
+//-- The adapter installs the driver and applies only the RX inverse, so the
+//-- tracked mask starts from what it sets; the logger completes the
+//-- line-inverse mask here with the TX bit of the P1 Tx polarity setting
+//-- and keeps it for the whole run: TX idles at its own configured
+//-- polarity and never switches before, during or after a burst.
 static esp_err_t startLiveAdapter(LoggerReceiver* self, const loggerSettingsConfig* config)
 {
   dsmrUartConfig uartConfig;
@@ -1788,7 +1837,7 @@ static esp_err_t startLiveAdapter(LoggerReceiver* self, const loggerSettingsConf
 
   LOGGER_LOGI(tag, "P1 RX on UART0 gpio %d, polarity %s, tx idles at %s", config->rxGpio,
               config->rxInverted ? "inverted" : "normal",
-              config->rxInverted ? "inverted" : "normal");
+              config->txInverted ? "inverted" : "normal");
 
   esp_err_t result = dsmrUartStart(&self->uart, &self->parser, &uartConfig, onParserEvent, self);
 
@@ -1799,7 +1848,13 @@ static esp_err_t startLiveAdapter(LoggerReceiver* self, const loggerSettingsConf
 
   if (result == ESP_OK)
   {
-    applyForwardMask(self, forwardIdleMask(config->rxInverted));
+    uartInstallCount++;
+    LOGGER_LOGI(tag, "UART0 driver installed (install #%u)", (unsigned)uartInstallCount);
+
+    //-- The adapter applied its RX inverse; the logger completes the mask
+    //-- with the TX bit of the P1 Tx polarity setting. The combined mask
+    //-- stays for the whole run: no burst ever changes it.
+    applyLineInverseMask(self, lineInverseMask(config->rxInverted, config->txInverted));
 
     //-- The driver is fresh; drop anything left in the hardware FIFO from
     //-- before the (re)start so the parser sees only new bytes.
@@ -1822,29 +1877,19 @@ static void forwardJoinTestFeed(LoggerReceiver* self)
   }
 }
 
-//-- The parser discards its partial frame on purpose when a burst ends:
-//-- that intentional drop must not update the receive counters or the
-//-- console, so the notification goes to this sink instead of the SPA
-//-- callback. The parser's own start-of-telegram detection then re-arms, so
-//-- reception resumes cleanly even when the meter is already partway
-//-- through a telegram: the overlapping frame is skipped whole.
-static void forwardDiscardCallback(const dsmrParser* parser, const dsmrParserEvent* event,
-                                   void* userData)
-{
-  (void)parser;
-  (void)event;
-  (void)userData;
-}
-
-//-- Queues one copy of the selected frame and waits until it has finished
-//-- transmitting on the wire. The payload points into the forwarding task's
-//-- private burst copy, which stays untouched until the burst ends.
+//-- Writes one copy of the selected frame to the already configured UART0
+//-- driver and waits until it has finished transmitting on the wire. The
+//-- payload points into the forwarding task's private burst copy, which
+//-- stays untouched until the burst ends. The driver's TX ring decides how
+//-- uart_write_bytes() behaves - a blocking write that ends when the whole
+//-- frame reached the FIFO (the adapter's zero-sized ring in live mode) or
+//-- a queueing write that returns once the bytes are enqueued (the
+//-- frame-sized ring of the test driver) - and uart_wait_tx_done() confirms
+//-- the physical completion either way. No line configuration is touched:
+//-- the mask of the polarity settings has been in place since initialization.
 //-- Returns false on a partial write or timeout.
-static bool forwardCopy(LoggerReceiver* self, const uint8_t* payload, uint16_t length,
-                        bool rxInverted, bool txInverted)
+static bool forwardCopy(const uint8_t* payload, uint16_t length)
 {
-  applyForwardMask(self, forwardBurstMask(rxInverted, txInverted));
-
   int written = uart_write_bytes(LOGGER_P1_UART_PORT, (const char*)payload, length);
 
   if (written != (int)length)
@@ -1868,11 +1913,15 @@ static bool forwardCopy(LoggerReceiver* self, const uint8_t* payload, uint16_t l
 
 //-- Sends every selected burst once on the UART0 TX pin. The whole sequence
 //-- runs under the control mutex, so a settings update or another task
-//-- cannot interrupt the polarity and parser sequence: a save arriving
-//-- during a burst waits and applies to the next operation, while the
-//-- copy of the current telegram keeps one polarity. The console never
-//-- touches UART0 (it runs on USB-Serial-JTAG), so logging during a burst
-//-- is safe. Blocking writes run in this task only, never in reception.
+//-- cannot interrupt it: a save arriving during a burst waits and applies
+//-- to the next operation. The burst itself never touches the UART driver,
+//-- the line configuration or the parser state: it writes the staged copy
+//-- to the already configured UART, waits for the wire to finish and keeps
+//-- the ignore window - the forwarding flag plus the echo guard - open
+//-- until the logger's own copy can no longer come back on RX. The console
+//-- never touches UART0 (it runs on USB-Serial-JTAG), so logging during a
+//-- burst is safe. Blocking writes run in this task only, never in
+//-- reception.
 static void forwardTaskLoop(void* argument)
 {
   LoggerReceiver* self = (LoggerReceiver*)argument;
@@ -1901,10 +1950,8 @@ static void forwardTaskLoop(void* argument)
       length = self->forwardFrameLength;
     }
 
-    bool rxInverted = self->hasActiveConfig && self->activeConfig.rxInverted;
     bool txInverted = self->hasActiveConfig && self->activeConfig.txInverted;
     bool testMode = self->hasActiveConfig && loggerSettingsIsTestGpio(self->activeConfig.rxGpio);
-    loggerSettingsConfig resume = self->activeConfig;
     bool configured = self->hasActiveConfig;
 
     if (length > 0u)
@@ -1922,141 +1969,38 @@ static void forwardTaskLoop(void* argument)
 
     uint32_t startMs = uptimeMs();
 
-    //-- Suspend normal reception before the first byte leaves the pin. The
-    //-- live path joins the adapter receive task, which is the only task
-    //-- allowed to feed the parser: no byte can reach the parser while the
-    //-- burst runs. The test generator observes the forwarding flag and the
-    //-- burst waits for a frame already inside the parser.
+    //-- Test mode: wait for the generator to leave a dsmrParserFeed() call
+    //-- already in progress, so the burst's wire window opens with the
+    //-- parser idle. The live path needs no join: reception keeps running
+    //-- through the whole burst - the UART driver's RX path is independent
+    //-- of the blocking TX write - and telegrams completing inside the
+    //-- ignore window are dropped by the event callback instead.
     if (testMode)
     {
       forwardJoinTestFeed(self);
     }
-    else
-    {
-      dsmrUartStop(&self->uart);
-      forgetForwardMask(self);
-    }
-
-    ensureForwardTxDriver(self, rxInverted, length);
 
     bool ok = uart_is_driver_installed(LOGGER_P1_UART_PORT);
 
     if (ok)
     {
-      ok = forwardCopy(self, payload, length, rxInverted, txInverted);
+      ok = forwardCopy(payload, length);
     }
-
-    //-- TX idle again (or the burst was safely stopped): TX returns to the
-    //-- polarity selected by the current P1 Rx polarity setting; the full
-    //-- replacement mask keeps the RX bit of that same setting.
-    applyForwardMask(self, forwardIdleMask(rxInverted));
-
-    //-- Drop every byte the RX pin captured while reception was suspended so
-    //-- stale data can never reach the parser after the resume, then discard
-    //-- the parser's partial frame; its start-of-telegram detection re-arms
-    //-- reception on the next complete frame.
-    if (uart_is_driver_installed(LOGGER_P1_UART_PORT))
+    else
     {
-      uart_flush_input(LOGGER_P1_UART_PORT);
+      LOGGER_LOGW(tag, "UART0 driver is not installed, burst skipped");
     }
 
-    dsmrParserNotifyDataLoss(&self->parser, forwardDiscardCallback, NULL);
+    uint32_t sentMs = uptimeMs();
 
-    if (!testMode)
-    {
-      releaseForwardTxDriver(self);
-
-      esp_err_t resumed = startLiveAdapter(self, &resume);
-
-      //-- A failed restart is retried until it succeeds: telegram processing
-      //-- must never stop for good over one failed allocation. The
-      //-- dsmrUartStart failure paths leave the UART driver deleted, so
-      //-- every attempt starts from a clean slate. While waiting the
-      //-- control mutex is released so a settings save can restart the
-      //-- receiver with its new configuration first; the retry then stands
-      //-- down as soon as the receiver runs again.
-      uint32_t attempt = 0u;
-      uint32_t delayMs = LOGGER_RESUME_RETRY_DELAY_MS;
-
-      while (resumed != ESP_OK)
-      {
-        attempt++;
-
-        xSemaphoreTake(self->mutex, portMAX_DELAY);
-        self->receiverRunning = false;
-        snprintf(self->lastError, sizeof self->lastError,
-                 "receiver could not resume after forwarding: %s (retry %u, free heap %u)",
-                 esp_err_to_name(resumed), (unsigned)attempt, (unsigned)esp_get_free_heap_size());
-
-        //-- The burst flag drops before the control mutex is released: a
-        //-- receiver restarted by a settings save in the meantime must have
-        //-- its frames processed, not discarded as burst leftovers.
-        self->forwarding = false;
-        xSemaphoreGive(self->mutex);
-
-        char errorText[sizeof self->lastError];
-        copyBounded(errorText, sizeof errorText, self->lastError);
-
-        if ((attempt <= LOGGER_RESUME_LOG_ATTEMPTS) ||
-            ((attempt % LOGGER_RESUME_LOG_EVERY_N) == 0u))
-        {
-          LOGGER_LOGW(tag, "%s, retrying in %u ms", errorText, (unsigned)delayMs);
-        }
-
-        xSemaphoreGive(self->controlMutex);
-        vTaskDelay(pdMS_TO_TICKS(delayMs));
-
-        if (delayMs < LOGGER_RESUME_MAX_DELAY_MS)
-        {
-          delayMs *= 2u;
-        }
-
-        xSemaphoreTake(self->controlMutex, portMAX_DELAY);
-
-        //-- A settings save may have restarted the receiver while we waited:
-        //-- then its configuration is active and the retry stands down.
-        //-- Otherwise the retry follows the configuration as it stands now.
-        loggerSettingsConfig currentConfig = resume;
-
-        xSemaphoreTake(self->mutex, portMAX_DELAY);
-        bool restarted = self->receiverRunning;
-
-        if (!restarted)
-        {
-          currentConfig = self->activeConfig;
-        }
-
-        xSemaphoreGive(self->mutex);
-
-        if (restarted)
-        {
-          break;
-        }
-
-        resumed = startLiveAdapter(self, &currentConfig);
-      }
-
-      if (resumed == ESP_OK)
-      {
-        xSemaphoreTake(self->mutex, portMAX_DELAY);
-        self->lastError[0] = '\0';
-        xSemaphoreGive(self->mutex);
-
-        if (attempt > 0u)
-        {
-          LOGGER_LOGI(tag, "receiver resumed after %u restart %s, free heap %u", (unsigned)attempt,
-                      (attempt == 1u) ? "attempt" : "attempts", (unsigned)esp_get_free_heap_size());
-        }
-      }
-    }
-
-    //-- The free heap after the burst lets memory pressure be read from the
-    //-- console: web detail and raw requests malloc alongside the burst.
-    LOGGER_LOGI(tag, "forwarded %u bytes on UART0 TX, tx polarity %s, %s in %u ms, free heap %u",
-                (unsigned)length, txInverted ? "inverted" : "normal", ok ? "sent" : "aborted",
-                (unsigned)(uptimeMs() - startMs), (unsigned)esp_get_free_heap_size());
+    //-- Echo guard: the forwarded copy rides back onto the meter port the
+    //-- logger's own RX listens to, so keep the ignore window open past the
+    //-- end of the transmission until the last echo bytes can no longer
+    //-- reach the parser.
+    vTaskDelay(pdMS_TO_TICKS(LOGGER_FORWARD_ECHO_GUARD_MS));
 
     xSemaphoreTake(self->mutex, portMAX_DELAY);
+    self->forwarding = false;
 
     //-- One count per telegram that reached the wire: the sent total the
     //-- status console shows next to the accepted and rejected counters.
@@ -2068,13 +2012,20 @@ static void forwardTaskLoop(void* argument)
       sentPersistDue = ((self->sentCount % LOGGER_TELEGRAM_COUNTER_PERSIST_EVERY_N) == 0u);
     }
 
-    self->forwarding = false;
     xSemaphoreGive(self->mutex);
 
     if (sentPersistDue && (counterTaskHandle != NULL))
     {
       xTaskNotifyGive(counterTaskHandle);
     }
+
+    //-- The free heap after the burst lets memory pressure be read from the
+    //-- console: web detail and raw requests malloc alongside the burst.
+    //-- The reported duration is the pure wire time up to the end of the
+    //-- transmission, the echo guard excluded.
+    LOGGER_LOGI(tag, "forwarded %u bytes on UART0 TX, tx polarity %s, %s in %u ms, free heap %u",
+                (unsigned)length, txInverted ? "inverted" : "normal", ok ? "sent" : "aborted",
+                (unsigned)(sentMs - startMs), (unsigned)esp_get_free_heap_size());
 
     xSemaphoreGive(self->controlMutex);
   }
@@ -2237,8 +2188,10 @@ static esp_err_t startLocked(LoggerReceiver* self, const loggerSettingsConfig* c
     {
       //-- The test driver stays installed across bursts, so its TX ring is
       //-- sized for the largest frame the generator can build; every copy
-      //-- then queues in one non-blocking uart_write_bytes() call.
-      ensureForwardTxDriver(self, config->rxInverted, TEST_TELEGRAM_BUFFER_BYTES);
+      //-- then queues in one non-blocking uart_write_bytes() call. The
+      //-- combined polarity mask is applied here and kept for the whole run.
+      ensureForwardTxDriver(self, config->rxInverted, config->txInverted,
+                            TEST_TELEGRAM_BUFFER_BYTES);
     }
   }
   else
@@ -2309,11 +2262,11 @@ static void stopJoined(LoggerReceiver* self)
 
 esp_err_t loggerReceiverInit(void)
 {
-  //-- The UART0 driver re-attaches GPIO 43/44 each time the driver around a
-  //-- forwarding burst is (re)installed; its pin reservation bookkeeping then
-  //-- reports "GPIO 43/44 is not usable, maybe used by others" although both
-  //-- pins serve UART0 on this board by design. Keep only the real errors of
-  //-- the driver tag and drop that warning and info noise from the console.
+  //-- The UART0 driver re-attaches GPIO 43/44 each time it is (re)installed
+  //-- at a configuration change; its pin reservation bookkeeping then reports
+  //-- "GPIO 43/44 is not usable, maybe used by others" although both pins
+  //-- serve UART0 on this board by design. Keep only the real errors of the
+  //-- driver tag and drop that warning and info noise from the console.
   esp_log_level_set("uart", ESP_LOG_ERROR);
 
   LoggerReceiver* self = &instance;
@@ -2471,8 +2424,8 @@ esp_err_t loggerReceiverInit(void)
   else
   {
     LOGGER_LOGI(tag, "UART0 TX forwarding ready: every read telegram schedules a burst, each burst "
-                     "sends the frame once at the configured TX polarity with reception suspended, "
-                     "bursts queue behind each other");
+                     "sends the frame once through the installed UART0 driver at the configured TX "
+                     "polarity, bursts queue behind each other");
   }
 
   //-- The counter task persists both running totals whenever either counter
