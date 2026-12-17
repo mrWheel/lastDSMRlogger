@@ -119,6 +119,12 @@ static const char* tag = "loggerBoard";
 //-- of them as fit its height and the newest ones stay on the glass.
 #define BOARD_BOOT_LOG_LINES 15
 
+//-- Upper bound of the log screen's drawn-row cache (issue #51): the panel
+//-- rows a refreshDebugLines pass can address (12 in the 240-pixel
+//-- landscape geometry, 16 in the 320-pixel portrait one). Indexed by
+//-- panel row.
+#define BOARD_LOG_MAX_ROWS 16
+
 //-- A logical boot log line longer than the panel width is wrapped into
 //-- this many physical rows (whole words moved to the next row, an over-long
 //-- word broken), so a joined SSID or IP never loses its tail to the clip.
@@ -399,6 +405,14 @@ typedef struct
   uint8_t systemLineCount;
   SystemLineSlot systemLines[SYSTEM_LINE_CACHE_MAX];
 
+  //-- The log screen's drawn-row cache (issue #51): the text standing on
+  //-- each panel row from the last draw pass, indexed by panel row (an
+  //-- empty slot means "nothing drawn on that row"). Every panel clear
+  //-- empties the cache (invalidateScreenContent), so a redraw pass
+  //-- rewrites only the rows whose text actually changed. Written and
+  //-- read only in the drawing context under the mutex.
+  char logRowText[BOARD_LOG_MAX_ROWS][BOARD_TEXT_MAX];
+
   //-- Provider of the active tariff prices per kWh for the phase power
   //-- price boxes (installed by the application; see logger_board.h).
   loggerBoardTariffGetter tariffGetter;
@@ -463,14 +477,24 @@ static void drawLine(uint8_t row, const char* text)
   }
 }
 
-//-- Draws the scrolling boot log: as many of the newest lines as fit the
-//-- panel height, the newest at the bottom row. Every redraw repaints the
-//-- whole log (a scrolled line moved up one row, so only a full repaint
-//-- keeps the glass clean); the boot phase appends lines a few times per
-//-- minute at most, which is cheap at this size.
+//-- Draws the scrolling log: the newest line stands on the panel's bottom
+//-- row and the older ones stack upward from there (issue #51) — while the
+//-- log holds fewer lines than the panel shows, the block climbs from the
+//-- bottom, so every new line shifts the preceding ones up one row and
+//-- lands on the bottom row. Each row is only redrawn when its text
+//-- actually changed (the drawn-row cache, emptied by every panel clear):
+//-- a redraw pass over an unchanged log — the minute tick's, a wake's —
+//-- leaves the glass untouched instead of repainting every row.
 static void refreshDebugLines(void)
 {
-  int rows = (int)tft_ec11_height() / BOARD_LINE_PITCH;
+  int panelRows = (int)tft_ec11_height() / BOARD_LINE_PITCH;
+
+  if (panelRows > BOARD_LOG_MAX_ROWS)
+  {
+    panelRows = BOARD_LOG_MAX_ROWS;
+  }
+
+  int rows = panelRows;
 
   if (rows > BOARD_BOOT_LOG_LINES)
   {
@@ -479,20 +503,31 @@ static void refreshDebugLines(void)
 
   //-- The window is the panel height, never the stored line count: once the
   //-- log holds more rows than the panel shows, the oldest ones scroll off
-  //-- the top and the newest stay pinned at the bottom (drawing from the
-  //-- oldest row instead would push the newest lines below the glass).
+  //-- the top and the newest stay pinned at the bottom row.
   if ((int)board.bootLogCount < rows)
   {
     rows = (int)board.bootLogCount;
   }
 
-  //-- The oldest line the panel still shows: everything above it has
-  //-- already scrolled off the top.
-  uint8_t first = (board.bootLogCount > (uint8_t)rows) ? (uint8_t)(board.bootLogCount - rows) : 0u;
-
-  for (uint8_t index = first; index < board.bootLogCount; index++)
+  if (rows <= 0)
   {
-    drawLine((uint8_t)(index - first), board.bootLog[index]);
+    return;
+  }
+
+  //-- The oldest line the panel still shows and the top row of the block:
+  //-- the rows above the block stay empty glass.
+  uint8_t first = (board.bootLogCount > (uint8_t)rows) ? (uint8_t)(board.bootLogCount - rows) : 0u;
+  int topRow = panelRows - rows;
+
+  for (int row = topRow; row < panelRows; row++)
+  {
+    const char* text = board.bootLog[first + (uint8_t)(row - topRow)];
+
+    if (strcmp(board.logRowText[row], text) != 0)
+    {
+      drawLine((uint8_t)row, text);
+      snprintf(board.logRowText[row], sizeof board.logRowText[row], "%s", text);
+    }
   }
 }
 
@@ -1610,15 +1645,17 @@ static void drawSystemField(int* y, int panelWidth, const char* label, const cha
   drawSystemLine(y, line, panelWidth, TFT_EC11_BLACK);
 }
 
-//-- The heading band, the white body fill and the cached system lines only
-//-- describe what is currently on the glass; every panel clear invalidates
-//-- them, so the next draw presents them in full again. Called under the
-//-- drawing mutex, right after every tft_ec11_clear().
+//-- The heading band, the white body fill, the cached system lines and the
+//-- log screen's drawn rows only describe what is currently on the glass;
+//-- every panel clear invalidates them, so the next draw presents them in
+//-- full again. Called under the drawing mutex, right after every
+//-- tft_ec11_clear().
 static void invalidateScreenContent(void)
 {
   board.headerDrawn = false;
   board.systemBodyFilled = false;
   board.systemLineCount = 0;
+  memset(board.logRowText, 0, sizeof board.logRowText);
 }
 
 //-- The white body of the system information screens is only repainted when
