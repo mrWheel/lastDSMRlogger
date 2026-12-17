@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.2.13";
+static const char* PROG_VERSION = "v1.2.14";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1034,8 +1034,10 @@ static void onWifiPortalStart(void)
               WIFI_PROV_AP_SSID);
 }
 
-//-- The AUX restart gesture (issue #23): one long AUX press arms it and a
-//-- short or medium press within a few seconds completes it; the board task
+//-- The AUX restart gesture (issue #23, expanded by issue #36): one long
+//-- AUX press arms it — the panel carries the armed question "Restart"
+//-- over "Are you sure?" — and a short or medium press within the
+//-- five-second window completes it; the board task shows "Syncing.." and
 //-- calls this callback with the gesture completed. The ring files
 //-- synchronise first (bounded, like the telnet restart) and then the
 //-- device reboots.

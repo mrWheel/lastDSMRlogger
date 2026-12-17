@@ -131,11 +131,15 @@ static const char* tag = "loggerBoard";
 //-- stay out of the log while the pause runs.
 #define BOARD_BOOT_PAUSE_MS 5000
 
-//-- The restart gesture (issue #23): one long AUX press arms it and a short
-//-- or medium AUX press within this window completes it - the callback
-//-- synchronises the ring files and reboots the device. A long press alone
-//-- arms nothing that survives the window, so a single hold never restarts.
-#define BOARD_AUX_GESTURE_WINDOW_MS 3000
+//-- The restart gesture (issue #23, expanded by issue #36): one long AUX
+//-- press arms it - the panel is cleared and carries the armed question
+//-- "Restart" over "Are you sure?" - and a short or medium AUX press within
+//-- this window completes it: the panel shows "Syncing..", the callback
+//-- synchronises the ring files and reboots the device. When the window
+//-- runs out without a completing press the previous screen comes back and
+//-- normal operation resumes. A long press alone arms nothing that survives
+//-- the window, so a single hold never restarts.
+#define BOARD_AUX_GESTURE_WINDOW_MS 5000
 
 #define BOARD_TEXT_MAX 48
 
@@ -230,6 +234,11 @@ static const char* tag = "loggerBoard";
 //-- smallest exposed size, so the five-digit grid line label (50000) still
 //-- fits the narrow label column beside the plot.
 #define FONT_ACTUAL_LABEL_PX 16
+
+//-- The armed restart question ("Restart" / "Are you sure?") and the
+//-- syncing notice of the AUX gesture (issue #36) draw in the largest
+//-- exposed face — the same 30 px the phase power unit W uses.
+#define BOARD_GESTURE_FONT_PX 30
 
 //-- Bar scale ladder: the smallest step that fits the largest absolute
 //-- watt of the frame. The steps roughly double and stay on round numbers,
@@ -1627,6 +1636,53 @@ static void systemBodyFill(int panelWidth, int panelHeight)
   board.systemBodyFilled = true;
 }
 
+//-- --------------------------------------------------------------------------
+//-- The armed restart question (issue #23, expanded by issue #36)
+//-- --------------------------------------------------------------------------
+
+//-- The question of the armed gesture: "Restart" with "Are you sure?"
+//-- below it, centred on the cleared glass in the 30 px face — white on
+//-- the black clear, like the boot log. The texts stand alone: the armed
+//-- question carries no heading or status row.
+static void drawGestureQuestion(void)
+{
+  int width = (int)tft_ec11_width();
+  int height = (int)tft_ec11_height();
+  int gap = BOARD_GESTURE_FONT_PX / 2;
+  int y = (height - (2 * BOARD_GESTURE_FONT_PX + gap)) / 2;
+
+  if (y < 0)
+  {
+    y = 0;
+  }
+
+  drawCenteredText(y, width, "Restart", BOARD_GESTURE_FONT_PX, TFT_EC11_BLACK, TFT_EC11_WHITE);
+  drawCenteredText(y + BOARD_GESTURE_FONT_PX + gap, width, "Are you sure?", BOARD_GESTURE_FONT_PX,
+                   TFT_EC11_BLACK, TFT_EC11_WHITE);
+}
+
+//-- The long press that arms the gesture: the panel is emptied and the
+//-- question takes the glass over until the completing press or the
+//-- expiry of the window ends it.
+static void showGestureArmed(void)
+{
+  tft_ec11_clear();
+  invalidateScreenContent();
+  drawGestureQuestion();
+}
+
+//-- The completing press: the syncing notice owns the glass while the
+//-- registered callback synchronises the ring files and reboots.
+static void drawGestureSyncing(void)
+{
+  int height = (int)tft_ec11_height();
+
+  tft_ec11_clear();
+  invalidateScreenContent();
+  drawCenteredText((height - BOARD_GESTURE_FONT_PX) / 2, (int)tft_ec11_width(), "Syncing..",
+                   BOARD_GESTURE_FONT_PX, TFT_EC11_BLACK, TFT_EC11_WHITE);
+}
+
 //-- System information screen one: the telegram counters, every label
 //-- title case in the 20 px face on its own line and its value indented
 //-- three characters on the line below, so no fact is ever cut short.
@@ -1905,6 +1961,16 @@ static void drawSystemMqtt2View(void)
 
 static void drawActiveView(void)
 {
+  //-- While the restart gesture is armed its question owns the glass: a
+  //-- clear-then-draw pass (a wake, a restore) presents the question over
+  //-- the freshly cleared glass, and a plain redraw re-presents it
+  //-- identically — the screens underneath never get a pass while armed.
+  if (board.auxGestureTick != 0)
+  {
+    drawGestureQuestion();
+    return;
+  }
+
   if (board.currentScreen == BOARD_SCREEN_ACTUAL)
   {
     drawActualView();
@@ -1980,6 +2046,13 @@ static void drawActiveViewCleared(void)
 
 static void refreshAll(void)
 {
+  //-- The armed question owns the glass: data arriving while the gesture
+  //-- is armed leaves it standing untouched.
+  if (board.auxGestureTick != 0)
+  {
+    return;
+  }
+
   if (board.panelActive)
   {
     drawActiveView();
@@ -1987,6 +2060,34 @@ static void refreshAll(void)
   }
 
   refreshDebugLines();
+}
+
+//-- Brings the previous screen back after the armed restart question ends
+//-- without a completing press (the window ran out) — or when a completion
+//-- finds no callback to run. Expects the drawing mutex to be held.
+static void restoreScreenAfterGesture(void)
+{
+  if (!board.available || !board.screenOn)
+  {
+    return;
+  }
+
+  tft_ec11_clear();
+  invalidateScreenContent();
+
+  if (board.panelActive)
+  {
+    drawActiveView();
+  }
+  else
+  {
+    //-- Still in the boot phase: the scrolling boot log comes back.
+    refreshDebugLines();
+  }
+
+  //-- The restore just presented the newest state; a redraw request stored
+  //-- while the question was armed is spent.
+  board.redrawRequested = false;
 }
 
 //-- Screen navigation helpers; every caller holds the drawing mutex.
@@ -2018,12 +2119,15 @@ static void wakeScreen(void)
   board.redrawRequested = false;
 }
 
-//-- Registers the callback the AUX restart gesture runs (issue #23): one
-//-- long AUX press arms the gesture and a short or medium press within
-//-- BOARD_AUX_GESTURE_WINDOW_MS completes it; the board task then calls
-//-- this callback so the application can synchronise the ring files and
-//-- reboot. Register once at boot; NULL (the default) keeps the gesture
-//-- inert.
+//-- Registers the callback the AUX restart gesture runs (issue #23,
+//-- expanded by issue #36): one long AUX press arms the gesture — the
+//-- panel is cleared and carries the armed question "Restart" over "Are
+//-- you sure?" — and a short or medium press within
+//-- BOARD_AUX_GESTURE_WINDOW_MS completes it: the panel shows "Syncing.."
+//-- and the board task calls this callback so the application can
+//-- synchronise the ring files and reboot. When the window runs out
+//-- without a completing press the previous screen comes back. Register
+//-- once at boot; NULL (the default) keeps the gesture inert.
 void loggerBoardSetGestureRestartCallback(void (*callback)(void))
 {
   if (!boardEnsurePrepared())
@@ -2036,13 +2140,18 @@ void loggerBoardSetGestureRestartCallback(void (*callback)(void))
 
 //-- Input handling: the rotary encoder is the only means to walk through
 //-- all screens one by one. The AUX button never switches a screen; it
-//-- carries the restart gesture (issue #23): one long AUX press arms it
-//-- and a short or medium AUX press within the window completes it — the
-//-- registered callback synchronises the ring files and reboots. While the
-//-- panel is dark every event — an encoder turn, the encoder button and
-//-- the AUX button — lights it again. Every event on any button, lit or
-//-- dark, restarts the idle time-out. Navigation acts once the power
-//-- screens have taken the display over; the gesture works at any time.
+//-- carries the restart gesture (issue #23, expanded by issue #36): one
+//-- long AUX press arms it — the panel is cleared and carries the armed
+//-- question "Restart" over "Are you sure?" — and a short or medium press
+//-- within BOARD_AUX_GESTURE_WINDOW_MS completes it: the panel shows
+//-- "Syncing.." and the registered callback synchronises the ring files
+//-- and reboots. When the window runs out without a completing press the
+//-- previous screen comes back. While armed the panel is modal: encoder
+//-- events are spent. While the panel is dark every event — an encoder
+//-- turn, the encoder button and the AUX button — lights it again. Every
+//-- event on any button, lit or dark, restarts the idle time-out.
+//-- Navigation acts once the power screens have taken the display over;
+//-- the gesture works at any time.
 static void handleBoardEvent(const tft_ec11_event_t* event)
 {
   xSemaphoreTake(board.mutex, portMAX_DELAY);
@@ -2055,8 +2164,26 @@ static void handleBoardEvent(const tft_ec11_event_t* event)
   {
     if (event->press == TFT_EC11_PRESS_LONG)
     {
-      //-- The long press arms the gesture; on its own it does nothing.
+      //-- The long press arms the gesture and puts the armed question on
+      //-- the glass right away (issue #36): a dark panel wakes into it,
+      //-- a panel-less board simply runs the gesture blind. On its own it
+      //-- does nothing else.
       board.auxGestureTick = xTaskGetTickCount();
+
+      if (board.available)
+      {
+        if (!board.screenOn)
+        {
+          wakeScreen();
+        }
+        else
+        {
+          showGestureArmed();
+        }
+      }
+
+      xSemaphoreGive(board.mutex);
+      return;
     }
     else if ((board.auxGestureTick != 0) && ((xTaskGetTickCount() - board.auxGestureTick) <=
                                              pdMS_TO_TICKS(BOARD_AUX_GESTURE_WINDOW_MS)))
@@ -2065,6 +2192,22 @@ static void handleBoardEvent(const tft_ec11_event_t* event)
 
       board.auxGestureTick = 0;
       callback = board.gestureRestartCallback;
+
+      if (callback != NULL)
+      {
+        //-- The syncing notice owns the glass while the callback
+        //-- synchronises the ring files and reboots the device.
+        if (board.available && board.screenOn)
+        {
+          drawGestureSyncing();
+        }
+      }
+      else if (board.available)
+      {
+        //-- No callback is registered: the gesture is inert and the
+        //-- screen comes back as if the window had expired.
+        restoreScreenAfterGesture();
+      }
 
       xSemaphoreGive(board.mutex);
 
@@ -2075,6 +2218,16 @@ static void handleBoardEvent(const tft_ec11_event_t* event)
 
       return;
     }
+  }
+
+  //-- While the restart question is armed the panel is modal (issue #36):
+  //-- the encoder does not navigate and no wake pass runs — the arming
+  //-- press, the completing press and the window expiry are the only
+  //-- ways in and out.
+  if (board.auxGestureTick != 0)
+  {
+    xSemaphoreGive(board.mutex);
+    return;
   }
 
   if (!board.panelActive)
@@ -2145,6 +2298,16 @@ static void boardInputsTask(void* arg)
     //-- while the panel is dark nothing is drawn and the wake redraw
     //-- presents the newest state.
     xSemaphoreTake(board.mutex, portMAX_DELAY);
+
+    //-- The armed restart question expires when its window runs out
+    //-- without a completing press (issue #36): the previous screen comes
+    //-- back and normal operation resumes.
+    if ((board.auxGestureTick != 0) &&
+        ((xTaskGetTickCount() - board.auxGestureTick) > pdMS_TO_TICKS(BOARD_AUX_GESTURE_WINDOW_MS)))
+    {
+      board.auxGestureTick = 0;
+      restoreScreenAfterGesture();
+    }
 
     //-- The [Actual] minute clock runs here too, lit or dark: every 60 s the
     //-- minute in progress closes into its ring, so the screen presents the
