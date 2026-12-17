@@ -1,9 +1,9 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [69] - 17-12-2026 - 08:29
+fileVersion: [70] - 17-12-2026 - 08:43
 
-Buildnumber: 96
+Buildnumber: 97
 Last update-date: 2026-12-17
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
@@ -50,7 +50,7 @@ The P1 data signal shall pass through a P1 interface that provides signal condit
 Reception shall use **UART0 at its fixed pins** — RX on GPIO44 and TX on GPIO43 — because those are the board's UART0 pads; the console shall run over USB-Serial-JTAG instead, so UART0 is free for the meter. No P1 RX GPIO selection shall exist: there is no selectable pin and no allowlist to validate. The settings shall offer:
 
 - **Data source**: *Live data* reads UART0; *Test data* runs the receiver without a UART at all (the test generator feeds the receiver), so the whole pipeline can be exercised without a meter.
-- **RX polarity** (Normal/Inverted) matching the interface board, and **TX polarity** (Normal/Inverted) for the forwarded copies.
+- **RX polarity** (Normal/Inverted, default **Inverted**: the interface boards in use invert the signal) matching the interface board, and **TX polarity** (Normal/Inverted, default **Inverted**) for the forwarded copies. The defaults fill in fresh installs and blobs too old to trust (a rejected blob awaits configuration); a stored value round-trips unchanged.
 - **Read interval** in seconds, clamped to **2..600**: telegrams arriving inside the interval are read, logged and forwarded but stay out of every counter and out of the history.
 
 Every frame that is read in — accepted *and* interval-skipped — shall be forwarded byte-for-byte as **one copy** on the UART0 TX pin, so a second consumer on the meter's request line sees the same stream. The forwarding shall stage the bytes and burst them without pacing; when the TX ring cannot take a burst the newest frame wins. The wait for transmission completion is bounded (5 s); the serial log reports each burst as `forwarded <n> bytes on UART0 TX, tx polarity ..., sent in <ms> ms, free heap <n>` (an aborted wait is reported as such). A small RX ring overflow drops the partial frame uncounted.
@@ -67,7 +67,7 @@ The settings form is organised in seven groups, and the telnet `settings save` s
 
 |Group|Fields and rules|
 |-----|----------------|
-|P1 port|Data source (live/test); P1 RX polarity and P1 TX polarity (normal/inverted); read interval (seconds, clamped 2..600); country; protocol profile.|
+|P1 port|Data source (live/test); P1 RX polarity and P1 TX polarity (normal/inverted, both default inverted); read interval (seconds, clamped 2..600); country; protocol profile.|
 |Display|Board display (Piggyback board / No Display); display orientation (normal / rotated 180°); display timeout in minutes (1..60, default 10).|
 |M-Bus|Channels 1..4, each **Auto** (default), **Disabled**, or an explicit device type (gas, water, heat, cooling, electricity, other) supported for the selected profile.|
 |MQTT|Broker IP/host or full `mqtt://`/`mqtts://` URI (empty keeps publication off); broker port (default 1883 when the URL carries none); user; password; top topic (empty selects `lastdsmrlogger`); client id (empty lets the broker assign one); sub topic (empty selects `newTariffs`); broadcast interval in seconds (0 = no broadcast, upper bound 86400).|

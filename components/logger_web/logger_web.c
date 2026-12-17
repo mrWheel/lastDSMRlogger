@@ -1352,6 +1352,12 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
   //-- behaviour): an absent displayEnabled field keeps the panel on.
   candidate.displayEnabled = true;
 
+  //-- The P1 polarity defaults follow the interface boards in use, which
+  //-- invert the signal (issue #41): an absent toggle field keeps both
+  //-- toggles inverted instead of reading the lines as-is.
+  candidate.rxInverted = true;
+  candidate.txInverted = true;
+
   if (!formGet(body, "rxGpio", text, sizeof text))
   {
     return "missing rxGpio";
@@ -1382,15 +1388,16 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
   candidate.intervalSeconds = (uint32_t)interval;
 
   //-- P1 RX polarity toggle: 1 inverts the receive line (interfaces that
-  //-- invert before the ESP32-S3), 0 or an absent field reads the idle-high
-  //-- signal directly.
+  //-- invert before the ESP32-S3), 0 reads the idle-high signal directly;
+  //-- an absent field keeps the inverted default above.
   if (formGet(body, "rxInverted", text, sizeof text))
   {
     candidate.rxInverted = (text[0] == '1');
   }
 
   //-- P1 TX polarity toggle for the forwarding bursts: 1 sends both copies
-  //-- of the frame inverted, 0 or an absent field sends them as-is.
+  //-- of the frame inverted, 0 sends them as-is; an absent field keeps the
+  //-- inverted default above.
   if (formGet(body, "txInverted", text, sizeof text))
   {
     candidate.txInverted = (text[0] == '1');
@@ -1676,6 +1683,12 @@ static const char* applySettingsFromIni(char* body, char* errText, size_t errSiz
   if (!hadStored)
   {
     memset(&candidate, 0, sizeof candidate);
+
+    //-- Nothing stored to seed from: the interface boards in use invert the
+    //-- P1 signal (issue #41), so a file that carries no polarity keys
+    //-- leaves both toggles inverted.
+    candidate.rxInverted = true;
+    candidate.txInverted = true;
   }
 
   //-- The password outcome: "kept" when the file carried no password of its

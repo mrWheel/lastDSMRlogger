@@ -2088,12 +2088,19 @@ esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFi
   //-- The file overwrites the stored configuration field by field: a key the
   //-- file does not carry keeps its stored value, so a hand-trimmed file
   //-- stays loadable. Without any stored settings the candidate starts at the
-  //-- zeroed struct; a complete export carries every field anyway.
+  //-- zeroed struct with the built-in polarity defaults; a complete export
+  //-- carries every field anyway.
   loggerSettingsConfig candidate;
 
   if (loggerSettingsLoad(&candidate) != ESP_OK)
   {
     memset(&candidate, 0, sizeof candidate);
+
+    //-- The interface boards in use invert the P1 signal (issue #41): a file
+    //-- that carries no polarity keys leaves both toggles inverted instead of
+    //-- reading the lines as-is.
+    candidate.rxInverted = true;
+    candidate.txInverted = true;
   }
 
   uint32_t applied = 0u;

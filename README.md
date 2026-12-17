@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [104] - 17-12-2026 - 07:58
+fileVersion: [105] - 17-12-2026 - 08:43
 
-Buildnumber: 74
+Buildnumber: 75
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -224,8 +224,11 @@ retired: P1 always uses the fixed UART0 pin pair 43/44.
 
 RX polarity is a runtime setting in the SPA (Settings view → *P1 RX
 polarity*): *Normal* reads the idle-high signal directly and *Inverted* flips
-the receive line for interface boards that invert before the ESP32-S3. The
-choice is stored with the configuration and applied on the next receiver
+the receive line for interface boards that invert before the ESP32-S3. Both
+polarity switches default to **Inverted** — the interface boards in use
+invert the signal — so a fresh logger is set correctly out of the box; the
+default only fills in what is not stored, a saved *Normal* stays *Normal*.
+The choice is stored with the configuration and applied on the next receiver
 start; the console confirms it with `P1 RX on UART0 gpio 44, polarity
 ...`. If a live source stays *awaiting data* and the monitor only shows
 `diagnostic: size limit` or `diagnostic: inter-byte timeout`, the bytes are
