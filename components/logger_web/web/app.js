@@ -421,6 +421,14 @@ function handleTextMessage(message)
   switch (message.type)
   {
     case "status":
+      //-- The tab title follows the device hostname from the live status
+      //-- frame (issue #40): the per-second push carries it, so a rename in
+      //-- the Settings view shows through without a reload. Until the first
+      //-- frame with a hostname arrives the static product name stands.
+      if (message.hostname)
+      {
+        document.title = message.hostname;
+      }
       renderStatus(message);
       break;
 

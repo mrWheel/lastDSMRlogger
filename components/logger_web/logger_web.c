@@ -1780,6 +1780,22 @@ static void appendStatusFields(stringBuilder* sb, const loggerReceiverStatus* st
   sbAppend(sb, ",\"deviceTime\":");
   sbAppendJsonString(sb, deviceTime);
   sbAppendFmt(sb, ",\"wallClock\":%s", wallClockAvailable ? "true" : "false");
+
+  //-- The browser tab title follows the configured hostname (issue #40):
+  //-- the name announced to DHCP and mDNS — the built-in default when the
+  //-- settings store none — read from the netif exactly like the Status
+  //-- view's device block. Every status answer carries it, so the SPA can
+  //-- title its tab from the first frame on and a settings rename shows
+  //-- through without a reload.
+  const char* appliedHostname = NULL;
+  esp_netif_t* station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+
+  if ((station != NULL) && (esp_netif_get_hostname(station, &appliedHostname) == ESP_OK) &&
+      (appliedHostname != NULL) && (appliedHostname[0] != '\0'))
+  {
+    sbAppend(sb, ",\"hostname\":");
+    sbAppendJsonString(sb, appliedHostname);
+  }
 }
 
 static void appendStatusJson(stringBuilder* sb, const loggerReceiverStatus* status)
