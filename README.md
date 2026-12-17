@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [112] - 17-12-2026 - 12:54
+fileVersion: [113] - 17-12-2026 - 13:58
 
-Buildnumber: 82
+Buildnumber: 83
 Last update-date: 2026-12-17
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -803,48 +803,63 @@ Every read-in telegram — accepted **and** interval-skipped alike — schedules
 one forwarding burst: exactly one copy of the exact accepted frame bytes
 goes out on the UART0 TX pin (GPIO43). Every burst that reaches the wire
 raises the **sent** counter the `status` command shows next to the accepted
-and rejected totals. Each burst uses the profile's line settings (the same
-baud, data bits, parity and stop bits the meter uses) and runs on its own
-low-priority forwarding task, so the blocking writes never stall reception. The receive task stages the exact bytes of the read-in
-frame under the history lock; the burst copies them into its own private
-buffer, so reception can already move on while the bytes are on the wire and
-the forwarded bytes are exactly the bytes that were read in. The per-burst
-UART0 driver sizes its TX ring to the frame plus 512 bytes of slack, keeping
-only a few kilobytes of the internal heap busy while a burst runs.
+and rejected totals.
 
-Normal reception is suspended for the duration of a burst and everything
-captured while it runs is discarded: the live path stops the parserDSMR
-adapter receive task — the only task allowed to feed the parser — installs
-its own UART0 driver to drive TX, deletes that driver again once the line is
-idle and restarts the adapter. Before resuming, the hardware RX FIFO is
-flushed and the parser's partial frame is dropped, so stale bytes can never
-reach the parser, the logger or a new forwarding trigger. If the meter is
-mid-telegram when reception resumes, the parser's start-of-telegram
-detection skips the overlapping frame whole and the next complete telegram
-is processed normally. Test mode opens no receive UART at all; frames the
-generator produces during a burst are discarded the same way.
+UART0 keeps **one driver installed for the whole run** and no burst
+installs, reconfigures or removes it. In live mode the forwarding transmits
+through the parserDSMR adapter's driver: its zero-sized TX ring makes
+`uart_write_bytes()` block until the whole frame reached the hardware FIFO,
+and `uart_wait_tx_done()` confirms the copy left the pin. Test mode opens no
+receive UART; there the receiver installs its own TX driver at start (TX
+ring = frame plus 512 bytes of slack) and keeps it installed across bursts.
+A driver is (re)installed only at a real configuration change, and the
+console proves it: every installation, removal and line-inversion change is
+logged once with its occurrence number (`UART0 driver installed (install
+#n)`, `UART0 driver removed (remove #n)`, `UART0 line inversion ... (change
+#n)`), so a long forwarding test verifies that no per-telegram driver churn
+and no polarity switching happens.
 
-Bytes arriving on RX during a burst go into a 256-byte ring buffer and are
-dropped uncounted. Polarity follows the two SPA toggles. During a
-burst the copy leaves the pin at the selected *P1 Tx polarity*, and the RXD
-inversion of the current *P1 RX polarity* setting is kept in the mask while
-it is active. Once TX is idle again the TX line returns to the polarity of
-the current P1 Rx polarity setting (the hardware update is skipped when it
-is already correct), and on resume RX is restored to its own setting. The
-copy is confirmed on the wire with `uart_wait_tx_done()` (5 s timeout; a
-maximum-sized copy takes ≈1.5 s at 115200 baud); a partial write or timeout
-is reported (`UART0 TX copy incomplete` / `... did not finish on the wire`)
-and reception is still restored safely. A settings change that arrives
-mid-burst waits for the burst to finish and applies to the next operation,
-so the copy of one telegram always carries one polarity. The console runs on
-USB-Serial-JTAG and never touches UART0. The console reports every burst
-with `forwarded <n> bytes on UART0 TX, tx polarity ..., sent in <ms> ms,
-free heap <n>` (`aborted` in place of `sent` after a partial write or
-timeout).
+The receive task stages the exact bytes of the read-in frame under the
+history lock; the burst copies them into its own private buffer, so the next
+frame can already be staged while the bytes are on the wire and the
+forwarded bytes are exactly the bytes that were read in. Each burst uses the
+profile's line settings (the same baud, data bits, parity and stop bits the
+meter uses) and runs on its own forwarding task. The copy is confirmed on
+the wire with `uart_wait_tx_done()` (5 s timeout; a maximum-sized copy takes
+≈1.5 s at 115200 baud); a partial write or timeout is reported (`UART0 TX
+copy incomplete` / `... did not finish on the wire`) and the burst ends
+safely. A settings change that arrives mid-burst waits for the burst to
+finish and applies to the next operation, so the copy of one telegram always
+carries one polarity.
+
+The RX and TX polarity settings are **independent** and combine into one
+line-inverse mask — `UART_SIGNAL_RXD_INV` for the *P1 RX polarity*,
+`UART_SIGNAL_TXD_INV` for the *P1 Tx polarity* — applied at UART
+initialization and changed only when a setting changes, never before,
+during or after a burst. GPIO43 therefore idles at the configured *P1 Tx
+polarity* before, between and after forwarded telegrams (idle HIGH for
+*Normal*, idle LOW for *Inverted*), and the first start bit of a copy is the
+first intentional transition away from that idle level. The TX idle level no
+longer follows the RX polarity setting.
+
+The logger's TX rides back onto the meter port its own RX listens to, so
+the forwarded copy itself arrives on RX while the burst runs. A telegram
+that completes while the burst — plus a short 250 ms echo guard — owns the
+wire is ignored: it is neither accepted, counted nor forwarded again, so the
+logger never loops on its own copy. Reception otherwise continues through
+the whole burst: the UART driver's RX path is independent of the blocking TX
+write and its ring absorbs the meter cadence. If the meter is mid-telegram
+when a burst starts, the overlapping frame is skipped whole when it completes
+inside the ignore window and the next complete telegram is processed
+normally. Test mode discards the generator frames during a burst the same
+way.
 
 Bursts carry no extra pacing: every read-in telegram schedules exactly one
 copy and bursts queue behind each other — the newest scheduled frame always
-wins the wire.
+wins the wire. The console runs on USB-Serial-JTAG and never touches UART0.
+The console reports every burst with `forwarded <n> bytes on UART0 TX, tx
+polarity ..., sent in <ms> ms, free heap <n>` (`aborted` in place of `sent`
+after a partial write or timeout).
 
 After a reconfiguration IDF may log `uart: GPIO 43/44 is not usable, maybe
 used by others` once per driver (re)install. This is a cosmetic bookkeeping

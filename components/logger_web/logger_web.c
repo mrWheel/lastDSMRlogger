@@ -865,8 +865,9 @@ static void appendSettingsJson(stringBuilder* sb, const loggerSettingsConfig* co
   sbAppend(sb, ",\"rxInverted\":");
   sbAppend(sb, config->rxInverted ? "true" : "false");
 
-  //-- P1 TX polarity for the forwarding bursts: false sends both copies
-  //-- as-is, true inverts TXD while the burst runs.
+  //-- P1 TX polarity for the forwarding copy: false lets TX idle high and
+  //-- sends the copy as-is, true inverts TXD - the inversion stays in place
+  //-- at all times, not only while a burst runs.
   sbAppend(sb, ",\"txInverted\":");
   sbAppend(sb, config->txInverted ? "true" : "false");
 
@@ -1395,9 +1396,9 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
     candidate.rxInverted = (text[0] == '1');
   }
 
-  //-- P1 TX polarity toggle for the forwarding bursts: 1 sends both copies
-  //-- of the frame inverted, 0 sends them as-is; an absent field keeps the
-  //-- inverted default above.
+  //-- P1 TX polarity toggle for the forwarding copy: 1 inverts TXD (the
+  //-- copy idles low and leaves inverted), 0 sends it as-is; an absent
+  //-- field keeps the inverted default above.
   if (formGet(body, "txInverted", text, sizeof text))
   {
     candidate.txInverted = (text[0] == '1');
