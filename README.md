@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [101] - 16-12-2026 - 21:01
+fileVersion: [102] - 17-12-2026 - 06:57
 
-Buildnumber: 71
+Buildnumber: 72
 Last update-date: 2026-12-16
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -682,10 +682,14 @@ screens one by one and wraps — `PHASE LOAD` → `ACTUAL` → `PHASE 1` →
 net)` → `SYSTEM INFO (Device)` → `SYSTEM INFO (Mqtt)` and back. The **AUX button** never
 switches a screen: it only lights a panel the idle timeout has darkened —
 and it carries the physical **restart gesture**: one long AUX press arms
-it, a short or medium press within about three seconds completes it — the
-ring files synchronise first (bounded, like the telnet `restart`) and the
-device reboots; a long press on its own does nothing extra, so an ordinary
-hold never restarts the logger.
+it — the panel is emptied and shows **Restart** with **Are you sure?**
+(30 px) below it — and a short or medium press within **five seconds**
+completes it: the panel shows **Syncing..** while the ring files
+synchronise (bounded, like the telnet `restart`) and the device reboots.
+When AUX is not pressed within the five seconds the previous screen comes
+back and normal operation resumes; while the question is armed the panel
+is modal (the encoder does not navigate). A long press on its own does
+nothing extra, so an ordinary hold never restarts the logger.
 After the idle display timeout — the *Display timeout (minutes)* field
 (1..60) of the Display section of the Settings view — with no physical
 button action the backlight goes off; every event on any button (encoder

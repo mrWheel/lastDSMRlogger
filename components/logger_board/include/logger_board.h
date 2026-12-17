@@ -112,11 +112,15 @@ void loggerBoardShowParserVersion(const char* version);
 
 //-- Notes an accepted telegram on the P1 input as a boot log line.
 
-//-- Registers the callback the AUX restart gesture runs (issue #23): one
-//-- long AUX press arms the gesture and a short or medium press within a
-//-- few seconds completes it; the board task then calls this callback so
-//-- the application can synchronise the ring files and reboot. Register
-//-- once at boot; NULL (the default) keeps the gesture inert.
+//-- Registers the callback the AUX restart gesture runs (issue #23,
+//-- expanded by issue #36): one long AUX press arms the gesture — the
+//-- panel is cleared and carries the armed question "Restart" over "Are
+//-- you sure?" — and a short or medium press within the five-second
+//-- window completes it: the panel shows "Syncing.." and the board task
+//-- calls this callback so the application can synchronise the ring
+//-- files and reboot. When the window runs out without a completing
+//-- press the previous screen comes back. Register once at boot; NULL
+//-- (the default) keeps the gesture inert.
 void loggerBoardSetGestureRestartCallback(void (*callback)(void));
 
 //-- Notes that the captive portal is active as boot log lines: the setup
