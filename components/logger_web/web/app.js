@@ -2030,12 +2030,15 @@ function renderSettings(message)
 
   // The P1 RX polarity switch maps to the stored rxInverted flag: normal
   // reads the idle-high signal directly, inverted flips the receive line.
-  el.rxPolarityToggle.checked = !!(settings && settings.rxInverted);
+  // With no settings data yet the switch starts inverted — the built-in
+  // default (issue #41): the interface boards in use invert the signal.
+  el.rxPolarityToggle.checked = !settings || !!settings.rxInverted;
   updatePolarityLabels();
 
   // The P1 Tx polarity (Forwarding Data) switch maps to the stored
   // txInverted flag: both copies of a burst go out at this polarity.
-  el.txPolarityToggle.checked = !!(settings && settings.txInverted);
+  // With no settings data yet it starts inverted, like the RX switch.
+  el.txPolarityToggle.checked = !settings || !!settings.txInverted;
   updateTxPolarityLabels();
 
   // The board display switch maps to the stored displayEnabled flag:
