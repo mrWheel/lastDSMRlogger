@@ -106,6 +106,11 @@ extern bool wifiManagerPortalActive(void);
 //-- before the provisioner starts. The wifi erase text names it.
 extern const char* wifiManagerPortalApSsid(void);
 
+//-- The most recent station drop reason from the same owner (issue #47):
+//-- the 802.11 reason code, cleared when the station associates again.
+//-- The wifi show command names it while a drop is recorded.
+extern uint8_t wifiManagerLastDropReason(void);
+
 //-- Boot statistics owned by the application entry (main/app_main.c) and
 //-- kept in NVS: how often the logger has started since the counters were
 //-- last zeroed (the zerocounters command zeroes it) and the reason this
@@ -696,7 +701,9 @@ static void printHelp(int fd)
                  "                     portal re-entry, asks for confirmation, then\r\n"
                  "                     synchronises the ring files and reboots into the\r\n"
                  "                     setup portal; show reports the live Wi-Fi state,\r\n"
-                 "                     SSID, IP and whether credentials are stored\r\n"
+                 "                     SSID, IP and credentials presence plus the radio\r\n"
+                 "                     facts: BSSID, channel, PHY mode, RSSI, own MAC,\r\n"
+                 "                     power save and the last drop reason\r\n"
                  "  quit               close this session\r\n\n");
 }
 
@@ -1702,6 +1709,114 @@ static void printWifiStatus(int fd)
   telnetPrintf(fd, "wifi ssid    : '%s'\r\n", ssid);
   telnetPrintf(fd, "wifi ip      : %s\r\n", ip);
   telnetPrintf(fd, "wifi creds   : %s\r\n", stored ? "stored" : "none");
+
+  //-- The radio picture of the joined access point (issue #47): every
+  //-- value is read live from the driver at this moment and shows "-"
+  //-- where the driver has none (no association or a failed call). The
+  //-- password is never read: the creds line above stays a presence
+  //-- probe of the ssid key.
+  wifi_ap_record_t apInfo;
+  memset(&apInfo, 0, sizeof apInfo);
+
+  char bssid[18] = "-";
+  char channel[24] = "-";
+  char rssiText[16] = "-";
+
+  if (esp_wifi_sta_get_ap_info(&apInfo) == ESP_OK)
+  {
+    snprintf(bssid, sizeof bssid, "%02X:%02X:%02X:%02X:%02X:%02X", apInfo.bssid[0], apInfo.bssid[1],
+             apInfo.bssid[2], apInfo.bssid[3], apInfo.bssid[4], apInfo.bssid[5]);
+    snprintf(channel, sizeof channel, "%u (%s)", (unsigned)apInfo.primary,
+             (apInfo.primary <= 14u) ? "2.4 GHz" : "5 GHz");
+    snprintf(rssiText, sizeof rssiText, "%d dBm", (int)apInfo.rssi);
+  }
+
+  telnetPrintf(fd, "wifi bssid   : %s\r\n", bssid);
+  telnetPrintf(fd, "wifi channel : %s\r\n", channel);
+  telnetPrintf(fd, "wifi signal  : %s\r\n", rssiText);
+
+  //-- The PHY mode the connection negotiated: the driver exposes no
+  //-- negotiated data rate for an established station, so the mode is
+  //-- the radio's own answer to how fast this link runs.
+  const char* phyName = "-";
+  wifi_phy_mode_t phyMode;
+
+  if (esp_wifi_sta_get_negotiated_phymode(&phyMode) == ESP_OK)
+  {
+    switch (phyMode)
+    {
+    case WIFI_PHY_MODE_LR:
+      phyName = "LR (low rate)";
+      break;
+
+    case WIFI_PHY_MODE_11B:
+      phyName = "11b";
+      break;
+
+    case WIFI_PHY_MODE_11G:
+      phyName = "11g";
+      break;
+
+    case WIFI_PHY_MODE_11A:
+      phyName = "11a";
+      break;
+
+    case WIFI_PHY_MODE_HT20:
+      phyName = "HT20";
+      break;
+
+    case WIFI_PHY_MODE_HT40:
+      phyName = "HT40";
+      break;
+
+    case WIFI_PHY_MODE_HE20:
+      phyName = "HE20";
+      break;
+
+    case WIFI_PHY_MODE_VHT20:
+      phyName = "VHT20";
+      break;
+
+    default:
+      break;
+    }
+  }
+
+  telnetPrintf(fd, "wifi phy     : %s\r\n", phyName);
+
+  //-- The device's own station MAC and the power-save mode the driver
+  //-- runs (the application switches it off for throughput).
+  uint8_t ownMac[6];
+  char mac[18] = "-";
+
+  if (esp_wifi_get_mac(WIFI_IF_STA, ownMac) == ESP_OK)
+  {
+    snprintf(mac, sizeof mac, "%02X:%02X:%02X:%02X:%02X:%02X", ownMac[0], ownMac[1], ownMac[2],
+             ownMac[3], ownMac[4], ownMac[5]);
+  }
+
+  wifi_ps_type_t psMode;
+  const char* psName = "-";
+
+  if (esp_wifi_get_ps(&psMode) == ESP_OK)
+  {
+    psName = (psMode == WIFI_PS_NONE)        ? "none"
+             : (psMode == WIFI_PS_MIN_MODEM) ? "min modem"
+                                             : "max modem";
+  }
+
+  telnetPrintf(fd, "wifi mac     : %s\r\n", mac);
+  telnetPrintf(fd, "wifi ps      : %s\r\n", psName);
+
+  //-- The 802.11 reason code of the most recent drop (the recovery
+  //-- manager clears it when the station associates again); the serial
+  //-- log carries the same number with its context.
+  uint8_t dropReason = wifiManagerLastDropReason();
+
+  if (dropReason != 0u)
+  {
+    telnetPrintf(fd, "wifi drop    : reason %u\r\n", (unsigned)dropReason);
+  }
 }
 
 //-- --------------------------------------------------------------------------
