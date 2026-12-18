@@ -3754,6 +3754,33 @@ static esp_err_t handleApiV3StatusGet(httpd_req_t* req)
   sbAppendFmt(&sb, ",\"mqttIntervalSeconds\":%" PRIu32, mqttStatus.intervalSeconds);
   sbAppendFmt(&sb, ",\"mqttConnected\":%s", mqttStatus.connected ? "true" : "false");
   sbAppendFmt(&sb, ",\"mqttPublishedCount\":%" PRIu32, mqttStatus.publishedCount);
+  sbAppendFmt(&sb, ",\"mqttReceivedCount\":%" PRIu32, mqttStatus.receivedCount);
+
+  //-- The broker URL, the topics and the client id of the broker block the
+  //-- SPA Status view names (issues #76 and #79 — never the password): the
+  //-- stored configuration; an empty field reads as "-" in the view while
+  //-- the built-in default stays in force on the wire. The URL leads the
+  //-- block: it says where the device publishes to.
+  loggerSettingsConfig config;
+  bool haveTopics = (loggerSettingsLoad(&config) == ESP_OK);
+
+  if (!haveTopics)
+  {
+    haveTopics = loggerReceiverGetActiveConfig(&config);
+  }
+
+  if (haveTopics)
+  {
+    sbAppend(&sb, ",\"mqttBrokerUrl\":");
+    sbAppendJsonString(&sb, config.mqttBroker);
+    sbAppend(&sb, ",\"mqttTopTopic\":");
+    sbAppendJsonString(&sb, config.mqttTopTopic);
+    sbAppend(&sb, ",\"mqttClientId\":");
+    sbAppendJsonString(&sb, config.mqttClientId);
+    sbAppend(&sb, ",\"mqttSubTopic\":");
+    sbAppendJsonString(&sb, config.mqttSubTopic);
+  }
+
   sbAppend(&sb, "}");
 
   if (sb.overflow)

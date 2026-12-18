@@ -7710,6 +7710,19 @@ function renderStatusView(status, device)
 
   tbody.textContent = "";
 
+  // The identity the operator checks first (issues #76 and #80): the
+  // actual firmware version, its compile date and the toolchain it was
+  // compiled with, then the hostname, the address and the copyright — each
+  // field exactly once, before any other fact. The device block below
+  // carries only the facts not named here.
+  addStatusRow(tbody, "firmware", status.firmwareVersion);
+  addStatusRow(tbody, "compile date", device.compileDate);
+  addStatusRow(tbody, "compiled with",
+                "ESP-IDF " + device.idfVersion + ", gcc " + device.compilerVersion);
+  addStatusRow(tbody, "hostname", status.hostname);
+  addStatusRow(tbody, "ip address", status.wifiIp);
+  addStatusRow(tbody, "copyright", device.copyright);
+
   addStatusRow(tbody, "state",
                 status.state + " (" + (status.receiverRunning ? "receiver running"
                                                              : "receiver stopped") + ")");
@@ -7755,30 +7768,30 @@ function renderStatusView(status, device)
                 status.wallClock ? status.deviceTime : "clock not synchronised");
   addStatusRow(tbody, "wifi", "'" + status.wifiSsid + "' at " + status.wifiIp);
 
-  // The MQTT line only exists while a broadcast interval is configured,
-  // like the console.
-  if (status.mqttIntervalSeconds > 0)
-  {
-    addStatusRow(tbody, "mqtt",
-                  "broker " + (status.mqttConnected ? "connected" : "not connected") +
-                  ", published " + status.mqttPublishedCount +
-                  " (interval " + status.mqttIntervalSeconds + " s)");
-  }
+  // The MQTT broker block (issues #76 and #79): the broker URL first — it
+  // says where the device publishes to — then the link state, the running
+  // totals of sent and received messages and the topics and client id the
+  // client works with; never the password. An empty field reads as "-"
+  // while the built-in default stays in force on the wire.
+  addStatusRow(tbody, "mqtt broker url", status.mqttBrokerUrl || "-");
+  addStatusRow(tbody, "mqtt broker",
+                status.mqttIntervalSeconds > 0
+                  ? (status.mqttConnected ? "connected" : "not connected")
+                  : "off (no broadcast interval)");
+  addStatusRow(tbody, "mqtt sent", String(status.mqttPublishedCount));
+  addStatusRow(tbody, "mqtt received", String(status.mqttReceivedCount));
+  addStatusRow(tbody, "mqtt top topic", status.mqttTopTopic || "-");
+  addStatusRow(tbody, "mqtt client id", status.mqttClientId || "-");
+  addStatusRow(tbody, "mqtt sub topic", status.mqttSubTopic || "-");
 
   addStatusRow(tbody, "control",
                 "web " + (status.controlWebClaimed ? "claimed" : "free") +
                 ", telnet " + (status.controlTelnetClaimed ? "claimed" : "free"));
 
-  //-- The device state block (the console's printState): copyright, identity,
-  //-- build versions, chip, memory and flash facts, every size formatted in
-  //-- the unit that fits the value best.
-  addStatusRow(tbody, "copyright", device.copyright);
-  addStatusRow(tbody, "hostname", device.hostname);
-  addStatusRow(tbody, "firmware", device.firmwareVersion + " (" + device.compileDate + ")");
-  addStatusRow(tbody, "compiled", device.compileStamp);
-  addStatusRow(tbody, "compiled with",
-                "ESP-IDF " + device.idfVersion + ", gcc " + device.compilerVersion);
-  addStatusRow(tbody, "sdk version", device.idfVersion);
+  //-- The device state block (the console's printState): chip, memory and
+  //-- flash facts only — the identity facts lead the table now (issue
+  //-- #80), so no field is named twice. Every size is formatted in the
+  //-- unit that fits the value best.
   addStatusRow(tbody, "chip model",
                 device.chipModel + " (revision " + device.chipRevisionMajor + "." +
                 device.chipRevisionMinor + ", " + device.chipCores + " core(s))");
