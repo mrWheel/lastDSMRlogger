@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [115] - 17-12-2026 - 20:13
+fileVersion: [116] - 18-12-2026 - 12:29
 
-Buildnumber: 85
-Last update-date: 2026-12-17
+Buildnumber: 86
+Last update-date: 2026-12-18
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -547,28 +547,30 @@ restart, with the popup saying so.
   holds and the row reading `n/a` when it holds none — and the right half
   averages the drawn months' year-ago partners over the partners the ring
   holds (the old page's *Gemiddeld Maandbedrag*).
-- **Actual Graph**: the realtime per-phase power overview. The device keeps
-  an internal rolling
-  table of the newest accepted telegrams in RAM — 100 slots baseline,
-  doubled to 200 when the heap allowed it at boot (the real slot count is
-  published as `capacity`): per sample the
-  unsigned delivered and returned watts of each phase (OBIS
-  `1-0:21/41/61.7.0` and `1-0:22/42/62.7.0`), the gas m³/h rate of the last
-  observed gas-counter increase (held between gas arrivals) and the sample
-  time. `cmd=actualgraph` (or `GET /api/v3/actualgraph`) hands the table over
-  oldest first. The upper panel stacks the used watts upwards (light red
-  L1, red L2, dark red L3) and the returned watts downwards (light green
+- **Actual Graph**: the realtime per-phase energy overview (issue #74). The
+  device aggregates the accepted telegrams into **five-minute energy
+  windows** in RAM — a ring of 100 windows (the real slot count is
+  published as `capacity`, the window length as `windowSeconds`): per window
+  the consumed and returned **energy in Wh** of each phase (integrated from
+  the per-phase delivered and returned watts of every accepted telegram,
+  OBIS `1-0:21/41/61.7.0` and `1-0:22/42/62.7.0`, over the time since the
+  previous one), the time-weighted gas m³/h average and the window's start
+  time. `cmd=actualgraph` (or `GET /api/v3/actualgraph`) hands the windows
+  over oldest first, the window in progress last with `"open":true`. The
+  upper panel stacks the used energy upwards (light red
+  L1, red L2, dark red L3) and the returned energy downwards (light green
   L1, green L2, dark green L3), every phase keeping its own colour and its
   own slab with a white hairline on each phase boundary; six checkboxes
   (*Import L1..L3*, *Export L1..L3*) switch each phase series on and off and
-  the watt scale follows the
+  the Wh scale follows the
   visible series only. The lower panel carries the blue gas line. The
   rotated time labels hang under the plotted bars, not under the empty
-  left of the plot. The newest sample always sits at the
-  right edge of the plot: the graph fills from the right and
-  shifts one slot left with every accepted telegram once the table is
-  full. The view polls on the Phase Load timer; hovering a slot pops up a
-  chip with the sample time, the per-phase kW and the gas m³/h.
+  left of the plot. The newest window always sits at the
+  right edge of the plot — the window in progress grows there — so the
+  graph fills from the right and
+  shifts one slot left with every closed window. The view polls on the
+  Phase Load timer; hovering a slot pops up a
+  chip with the window start time, the per-phase Wh and the gas m³/h.
 - **Status**: the device's full status report — the same information the
   telnet console's `status long` command prints. The view reads
   `GET /api/v3/status` (reception state and P1 pins with their polarity,
@@ -644,16 +646,19 @@ absolute watt of the frame: the smallest step of
 18000 W stays on the 18000 W step, covering the theoretical maximum of a
 three-phase 25 A / 230 V connection). The SPA realtime view shares this
 ladder, so both presentations scale identically. The [ACTUAL] screen
-(heading function `W per minute`) shows the last 60 minutes as one bar
-column per minute, newest at the right edge: every column carries the
-average delivered watts of its minute as a **red** bar above the zero line
-and the average returned watts as a **green** bar below it — the total
-channel without phase distinction, like the SPA Actual Graph. The minute
+(heading function `Wh / 5 min`) shows ~60 bars of five minutes each — the
+last 5 hours (issue #74) — newest at the right edge: every column carries
+the **energy** its window consumed as a **red** bar above the zero line
+and the energy it returned as a **green** bar below it, in Wh — the total
+channel without phase distinction, like the SPA Actual Graph. The window
 in progress grows in the right-most column with every accepted telegram;
-when the minute closes its bar joins the window and the whole chart
-scrolls one column to the left, the oldest column leaving the screen. The
-bar scale follows the same watt ladder on the largest average watt of the
-window, with the step labels in a narrow left column beside the plot. The
+when the window closes its bar joins the ring and the whole chart
+scrolls one column to the left, the oldest column leaving the screen. An
+accepted telegram refreshes only the status row on this screen — the body,
+the open window's bar above all, follows a one-minute cadence, and the
+window close refreshes it too. The
+bar scale follows the Wh ladder (5..10000 Wh) on the largest window energy,
+with the step labels in a narrow left column beside the plot. The
 four **PHASE POWER**
 screens — `PHASE 1`, `PHASE 2`, `PHASE 3` and `TOTAL` (heading function
 `Import / export`) — each show their channel's delivered and returned

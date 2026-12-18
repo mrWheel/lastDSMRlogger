@@ -5768,7 +5768,7 @@ function drawGraphTimeGuides(ctx, records, panel, labelEvery, slot, plotLeft, fi
 // Rotated period labels under a panel, hung from their tick to the lower
 // left like the mockups, plus a small tick at the axis for every unlabelled
 // slot so each bar still maps to its period. firstSlot shifts the ticks
-// right, so a right-aligned series (the Actual Graph's newest sample in the
+// right, so a right-aligned series (the Actual Graph's newest window in the
 // last slot) gets its labels under its bars and not under the empty left
 // of the plot. A label whose slanted text would run past the canvas' left
 // edge is nudged right just far enough to stay whole; its guide still
@@ -6764,27 +6764,30 @@ function updatePeriodGraphTooltip(viewId)
 //-- Actual Graph view
 //-- --------------------------------------------------------------------------
 
-// The device keeps an internal rolling table of the newest accepted
-// telegrams (the receiver power history): per sample the unsigned delivered
-// and returned watts of each phase, the held gas m³/h rate and the
-// "HH:MM:SS" time. The table holds a hundred samples, twice that whenever
-// the heap carried the wider table at boot; cmd=actualgraph echoes the
-// real slot count as "capacity" and the view plots on that pitch. The view
-// draws the samples right aligned in the full-capacity plot, so the newest
-// measurements fill the graph at the right edge and a full table shifts one
-// slot to the left with every accepted telegram. Three used
-// (L1..L3) and three returned (L1..L3) checkboxes switch each phase's
-// stacked series on and off; the watt scale follows the visible series
+// The device aggregates the accepted telegrams into five-minute energy
+// windows (issue #74): per window the delivered and returned energy in Wh
+// of each phase, the time-weighted held gas m³/h average and the window's
+// "HH:MM:SS" start time. Each bar carries the consumption or the feed-in
+// of its five minutes instead of the instantaneous watts of single
+// telegrams. The ring holds a hundred windows; cmd=actualgraph echoes the
+// window length as "windowSeconds" and the slot count as "capacity", and
+// the view plots on that pitch. The view draws the windows right aligned
+// in the full-capacity plot, so the newest windows fill the graph at the
+// right edge — the window in progress grows in the right-most column and a
+// full ring shifts one slot to the left with every closed window. Three
+// used (L1..L3) and three returned (L1..L3) checkboxes switch each phase's
+// stacked series on and off; the energy scale follows the visible series
 // only. The lower panel carries the gas line, like the actualGraph mockup.
 // The view follows the telegram cadence: the device pushes nothing here, so
 // the SPA polls cmd=actualgraph on the Phase Load timer while it is open.
 
-// Baseline plot width: the device reports its real table size in every
-// cmd=actualgraph frame (message.capacity) and the view adopts it, so this
-// value only serves until the first frame arrives.
+// Baseline plot geometry: the device reports its real window-ring size in
+// every cmd=actualgraph frame (message.capacity) and the view adopts it, so
+// these values only serve until the first frame arrives.
 const ACTUAL_GRAPH =
 {
   capacity: 100,
+  windowSeconds: 300,
   marginLeft: 46,
   marginRight: 10,
   legendHeight: 16,
@@ -6794,6 +6797,11 @@ const ACTUAL_GRAPH =
   panelGap: 14,
   bottomPad: 8,
 };
+
+// Scale ladder of the five-minute energy bars: whole watt-hour steps from
+// 5 Wh up, on the same "smallest step whose fifth grid line reaches the
+// largest bar" rule the watt views use (graphStep).
+const WH_STEPS = [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000];
 
 // Three shades per direction like the actualGraph mockup: light L1, mid
 // L2, dark L3, so the stacked series stay readable on top of each other.
@@ -6819,21 +6827,26 @@ function renderActualGraph(message)
 
   actualGraph.records = Array.isArray(message.records) ? message.records : [];
 
-  //-- The device reports the real size of its rolling table (twice the
-  // baseline when its heap carried it): the plot always uses its pitch.
+  //-- The device reports the real size of its window ring and the window
+  // length it aggregates on: the plot always uses that pitch.
   if (Number.isFinite(message.capacity) && (message.capacity > 0))
   {
     ACTUAL_GRAPH.capacity = Math.round(message.capacity);
   }
 
+  if (Number.isFinite(message.windowSeconds) && (message.windowSeconds > 0))
+  {
+    ACTUAL_GRAPH.windowSeconds = Math.round(message.windowSeconds);
+  }
+
   if (actualGraph.records.length === 0)
   {
-    setActualGraphState("No measurements retained yet (is a telegram arriving?).");
+    setActualGraphState("No five-minute windows retained yet (is a telegram arriving?).");
   }
   else
   {
     setActualGraphState(actualGraph.records.length + " of " + ACTUAL_GRAPH.capacity +
-                        " measurements plotted · /api/v3/actualgraph");
+                        " five-minute windows plotted · /api/v3/actualgraph");
   }
 
   drawActualGraph();
@@ -6889,9 +6902,9 @@ function drawActualGraph()
   const plotLeft = ACTUAL_GRAPH.marginLeft;
   const plotWidth = Math.max(10, cssWidth - plotLeft - ACTUAL_GRAPH.marginRight);
 
-  // Steady capacity-slot pitch (the device's table size): the newest
-  // sample always sits in the rightmost slot, so a filling table grows in
-  // from the right edge and a full one shifts left with every new sample.
+  // Steady capacity-slot pitch (the device's window-ring size): the newest
+  // window always sits in the rightmost slot, so a filling ring grows in
+  // from the right edge and a full one shifts left with every closed window.
   const slot = plotWidth / ACTUAL_GRAPH.capacity;
   const firstSlot = ACTUAL_GRAPH.capacity - records.length;
 
@@ -6936,24 +6949,25 @@ function drawActualGraph()
     maxGas = Math.max(maxGas, record.gas || 0);
   });
 
-  const wattStep = graphStep(Math.max(maxUsed, maxReturned), WATT_STEPS, 100);
-  const wattTop = (maxUsed > 0) ? graphScale(maxUsed, wattStep) : 0;
-  const wattBottom = (maxReturned > 0) ? -graphScale(maxReturned, wattStep) : 0;
+  const energyStep = graphStep(Math.max(maxUsed, maxReturned), WH_STEPS, 5);
+  const energyTop = (maxUsed > 0) ? graphScale(maxUsed, energyStep) : 0;
+  const energyBottom = (maxReturned > 0) ? -graphScale(maxReturned, energyStep) : 0;
 
   // An empty panel still needs a scale to sit its zero line on.
-  if ((wattTop === 0) && (wattBottom === 0))
+  if ((energyTop === 0) && (energyBottom === 0))
   {
-    wattTop = wattStep;
+    energyTop = energyStep;
   }
   const gasStep = graphStep(maxGas, KWH_STEPS, 1);
   const gasMax = graphScale(maxGas, gasStep);
 
-  //-- Upper panel: one bar per sample in which every phase keeps its own
-  // colour and its own slab — the used watts stack upwards from the zero
-  // line (light L1 at the bottom, mid L2, dark L3 on top) and the returned
-  // watts stack downwards the same way; a white hairline at each phase
-  // boundary keeps neighbouring slabs clearly separated.
-  const yOfEnergy = drawGraphPanelFrame(ctx, panel1, wattStep, wattTop, wattBottom, "W",
+  //-- Upper panel: one bar per five-minute window in which every phase
+  // keeps its own colour and its own slab — the window's used energy stacks
+  // upwards from the zero line (light L1 at the bottom, mid L2, dark L3 on
+  // top) and the returned energy stacks downwards the same way; a white
+  // hairline at each phase boundary keeps neighbouring slabs clearly
+  // separated.
+  const yOfEnergy = drawGraphPanelFrame(ctx, panel1, energyStep, energyTop, energyBottom, "Wh",
                                         [{color: ACTUAL_COLORS.used[0], label: "Import L1"},
                                          {color: ACTUAL_COLORS.used[1], label: "Import L2"},
                                          {color: ACTUAL_COLORS.used[2], label: "Import L3"},
@@ -7059,10 +7073,10 @@ function drawActualGraph()
 }
 
 // Hover popup: one chip over the hovered slot. The energy panel splits at
-// its zero line: hovering the red (delivered) half shows the delivered
-// watts only, the green (returned) half the returned watts only — always
-// for the phases the checkboxes keep visible — and hovering the gas panel
-// below shows the gas m³/h only.
+// its zero line: hovering the red (delivered) half shows the window's
+// delivered energy only, the green (returned) half the returned energy
+// only — always for the phases the checkboxes keep visible — and hovering
+// the gas panel below shows the gas m³/h only.
 function updateActualGraphTooltip()
 {
   const canvas = el.actualGraphCanvas;
@@ -7108,17 +7122,18 @@ function updateActualGraphTooltip()
   {
     // One series per half of the energy panel: above the zero line the
     // cursor reads the stacked delivered (red) bar, below it the stacked
-    // returned (green) one; the line still lists the visible phases only.
+    // returned (green) one; the line still lists the visible phases only,
+    // each with the window's energy in Wh.
     const aboveZero = (actualGraph.hoverY < layout.zeroY);
     const series = aboveZero ? "used" : "returned";
-    const watts = aboveZero ? used : returned;
+    const energy = aboveZero ? used : returned;
     const parts = [];
 
     for (let phase = 0; phase < 3; phase++)
     {
       if (layout.visible[series][phase])
       {
-        parts.push("L" + (phase + 1) + " " + ((watts[phase] || 0) / 1000).toFixed(2));
+        parts.push("L" + (phase + 1) + " " + Math.round(energy[phase] || 0));
       }
     }
 
@@ -7129,7 +7144,7 @@ function updateActualGraphTooltip()
       return;
     }
 
-    lines.push((aboveZero ? "Import kW  " : "Export kW ") + parts.join("  "));
+    lines.push((aboveZero ? "Import Wh  " : "Export Wh ") + parts.join("  "));
   }
 
   tip.textContent = lines.join("\n");

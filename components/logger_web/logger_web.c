@@ -2322,49 +2322,43 @@ static void appendHoursGraphJson(stringBuilder* sb)
   appendPeriodGraphFrame(sb, LOGGER_RING_HOURS, "hoursgraph");
 }
 
-//-- Actual Graph frame: the rolling table of the newest accepted telegrams
-//-- kept by the receiver (a hundred samples, twice that when the heap
-//-- carried the wider table at boot). The frame echoes the table's real
-//-- slot count as "capacity" so the SPA plots on the matching pitch. Each
-//-- record carries the sample's "HH:MM:SS" time, the unsigned delivered and
-//-- returned watts per phase and the held gas m³/h rate, oldest sample
-//-- first: the SPA draws them left to right, newest at the right edge, so
-//-- the graph fills from the right and scrolls left once the table is
-//-- full. The sample array is heap-allocated: this runs on the small wsPush
-//-- and httpd task stacks too, where the samples do not fit. Out of memory
-//-- sends an empty table.
+//-- Actual Graph frame: the five-minute energy windows of the Actual view
+//-- (issue #74) kept by the receiver. Each record carries the window's
+//-- "HH:MM:SS" start time, the per-phase delivered and returned energy in
+//-- Wh and the held gas m³/h average, oldest window first; the window in
+//-- progress follows as the last record with "open":true, so the right-most
+//-- bar grows with every accepted telegram. The frame echoes the window
+//-- length in seconds and the ring's slot count as "capacity" so the SPA
+//-- plots on the matching pitch: the graph fills from the right and scrolls
+//-- left once the ring is full. The window array is heap-allocated: this
+//-- runs on the small wsPush and httpd task stacks too, where the windows
+//-- do not fit. Out of memory sends an empty table.
 static void appendActualGraphJson(stringBuilder* sb)
 {
-  sbAppend(sb, "{\"type\":\"actualgraph\",\"records\":[");
+  sbAppend(sb, "{\"type\":\"actualgraph\",\"windowSeconds\":");
+  sbAppendFmt(sb, "%u,\"records\":[", (unsigned)LOGGER_ACTUAL_WINDOW_SECONDS);
 
   uint16_t count = 0u;
-  uint16_t capacity = loggerReceiverGetPowerHistoryCapacity();
+  uint16_t capacity = LOGGER_ACTUAL_WINDOW_CAPACITY;
+  loggerActualWindow* windows = webAllocate(sizeof *windows * (uint16_t)(capacity + 1u));
 
-  if (capacity == 0u)
+  if (windows != NULL)
   {
-    capacity = LOGGER_POWER_HISTORY_CAPACITY;
-  }
-
-  loggerPowerHistorySample* history = webAllocate(sizeof *history * capacity);
-
-  if (history != NULL)
-  {
-    count = loggerReceiverGetPowerHistory(history, capacity);
+    count = loggerReceiverGetActualWindows(windows, (uint16_t)(capacity + 1u), true);
 
     for (uint16_t index = 0u; index < count; index++)
     {
       sbAppend(sb, (index > 0u) ? "," : "");
       sbAppend(sb, "{\"time\":");
-      sbAppendJsonString(sb, history[index].timeText);
-      sbAppendFmt(
-          sb, ",\"used\":[%.1f,%.1f,%.1f],\"returned\":[%.1f,%.1f,%.1f],\"gas\":%.3f}",
-          (double)history[index].phaseUsedWatts[0], (double)history[index].phaseUsedWatts[1],
-          (double)history[index].phaseUsedWatts[2], (double)history[index].phaseReturnedWatts[0],
-          (double)history[index].phaseReturnedWatts[1],
-          (double)history[index].phaseReturnedWatts[2], (double)history[index].gasM3h);
+      sbAppendJsonString(sb, windows[index].timeText);
+      sbAppendFmt(sb, ",\"used\":[%.1f,%.1f,%.1f],\"returned\":[%.1f,%.1f,%.1f],\"gas\":%.3f%s}",
+                  (double)windows[index].usedWh[0], (double)windows[index].usedWh[1],
+                  (double)windows[index].usedWh[2], (double)windows[index].returnedWh[0],
+                  (double)windows[index].returnedWh[1], (double)windows[index].returnedWh[2],
+                  (double)windows[index].gasM3h, windows[index].open ? ",\"open\":true" : "");
     }
 
-    free(history);
+    free(windows);
   }
 
   sbAppend(sb, "],\"capacity\":");
@@ -3129,7 +3123,8 @@ static esp_err_t handleGraphGet(httpd_req_t* req)
 
 static esp_err_t handleActualGraphGet(httpd_req_t* req)
 {
-  //-- The rolling per-phase table of the Actual Graph view for diagnostics:
+  //-- The five-minute energy windows of the Actual Graph view for
+  //-- diagnostics:
   //-- the same frame the cmd=actualgraph answer sends.
   char* buffer = webAllocate(WEB_ACTUALGRAPH_JSON_BYTES);
 
@@ -3620,7 +3615,7 @@ static const ApiV3Entry apiV3Entries[] = {
      "stored records of one meter ring, newest first"},
     {"GET", "/api/v3/graph?ring=<hours|days|months>",
      "per-period used/returned kWh and gas m3 of one ring, oldest first"},
-    {"GET", "/api/v3/actualgraph", "rolling per-phase sample table of the newest telegrams"},
+    {"GET", "/api/v3/actualgraph", "five-minute energy windows of the Actual view (Wh per phase)"},
     {"GET", "/api/v3/store", "LittleFS volume: files with sizes, capacity and free space"},
     {"GET", "/api/v3/csv?ring=<hours|days|months>",
      "one meter ring as re-importable csv (text/csv, the ring2csv content)"},
