@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [117] - 18-12-2026 - 12:58
+fileVersion: [118] - 18-12-2026 - 13:48
 
-Buildnumber: 87
+Buildnumber: 88
 Last update-date: 2026-12-18
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -579,7 +579,8 @@ restart, with the popup saying so.
   polarity, profile and interval, uptime, the accepted/rejected/sent/
   data-loss counters, the boot count and last reset reason, the last
   acceptance, diagnostic and error, the device clock, Wi-Fi, the MQTT
-  broker block (link state, the sent and received message counts, the top
+  broker block (the broker URL first, then the link state, the sent and
+  received message counts, the top
   topic, the client id and the sub topic — never the password) and the
   control owners; `GET /api/v3/device` adds the device state block:
   copyright, hostname, firmware and toolchain versions with build/compile
@@ -769,7 +770,7 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3`                               |Index: lists all v3 endpoints with descriptions               |
 |GET    |`/api/v3/config`                        |NVS settings + active state + valid choices (data sources, interval bounds, countries, profiles); never includes `mqttPassword` |
 |POST   |`/api/v3/config`                        |Save form-urlencoded settings incl. `rxGpio`, `rxInverted` (0/1) and `interval` (interval clamped to 2..600; one atomic operation; omitted `mqttPassword` keeps the stored password) |
-|GET    |`/api/v3/status`                        |Reception state, counters, last diagnostic, uptime **plus** the console's extra facts: `wifiSsid`, `wifiIp`, `wifiConnected`, `controlWebClaimed`, `controlTelnetClaimed`, the RX/TX polarity (`rxInverted`, `txInverted`), the `sentCount`, the boot statistics (`bootCount`, `lastResetReason`, `lastResetReasonText`) and the MQTT broker block (`mqttIntervalSeconds`, `mqttConnected`, `mqttPublishedCount`, `mqttReceivedCount`, `mqttTopTopic`, `mqttClientId`, `mqttSubTopic` — never the password) — together the facts the SPA's **Status** view shows |
+|GET    |`/api/v3/status`                        |Reception state, counters, last diagnostic, uptime **plus** the console's extra facts: `wifiSsid`, `wifiIp`, `wifiConnected`, `controlWebClaimed`, `controlTelnetClaimed`, the RX/TX polarity (`rxInverted`, `txInverted`), the `sentCount`, the boot statistics (`bootCount`, `lastResetReason`, `lastResetReasonText`) and the MQTT broker block (`mqttBrokerUrl`, `mqttIntervalSeconds`, `mqttConnected`, `mqttPublishedCount`, `mqttReceivedCount`, `mqttTopTopic`, `mqttClientId`, `mqttSubTopic` — never the password) — together the facts the SPA's **Status** view shows |
 |GET    |`/api/v3/version`                       |Console version line as JSON: firmware, parserDSMR, ESP-IDF and gcc versions, compile stamp **and** the component versions (the table also names the vendored `esp32_s3_piggyback` board component) |
 |GET    |`/api/v3/device`                        |Console state block as JSON: copyright, hostname, versions, chip, heap, PSRAM, image and flash facts |
 |GET    |`/api/v3/telegram`                      |Decoded fields of the most recently accepted telegram         |

@@ -7762,10 +7762,12 @@ function renderStatusView(status, device)
                 status.wallClock ? status.deviceTime : "clock not synchronised");
   addStatusRow(tbody, "wifi", "'" + status.wifiSsid + "' at " + status.wifiIp);
 
-  // The MQTT broker block (issue #76): the link state, the running totals
-  // of sent and received messages and the topics and client id the client
-  // works with — never the password. An empty topic or client id reads as
-  // "-" while the built-in default stays in force on the wire.
+  // The MQTT broker block (issues #76 and #79): the broker URL first — it
+  // says where the device publishes to — then the link state, the running
+  // totals of sent and received messages and the topics and client id the
+  // client works with; never the password. An empty field reads as "-"
+  // while the built-in default stays in force on the wire.
+  addStatusRow(tbody, "mqtt broker url", status.mqttBrokerUrl || "-");
   addStatusRow(tbody, "mqtt broker",
                 status.mqttIntervalSeconds > 0
                   ? (status.mqttConnected ? "connected" : "not connected")
