@@ -200,7 +200,39 @@ typedef struct
 //-- never block on the network or the storage and copies whatever it needs
 //-- out of the reading. NULL removes the hook. Set once at boot before the
 //-- receiver starts.
+//--
+//-- A telegram skipped by the read interval also feeds the hook, but only
+//-- with its gas reading (issue #84): the gas meter publishes its counter
+//-- rarely, so a reading that arrives in a skipped frame must still reach
+//-- the pricing engine. The electricity channels of a skipped frame stay
+//-- out (has* false), exactly like every other counter.
 void loggerReceiverSetReadingHook(void (*hook)(const loggerTelegramReading* reading));
+
+//-- --------------------------------------------------------------------------
+//-- Newest gas reading of any frame (issue #84)
+//-- --------------------------------------------------------------------------
+
+//-- The gas counter of the newest complete frame the receiver has seen —
+//-- accepted or interval-skipped: the gas meter publishes its reading only
+//-- now and then, and a reading that arrives in a frame the read interval
+//-- skips must still reach the rings. The value keeps the meter's
+//-- cumulative convention in whole millim³ (0.001 m³); a negative or
+//-- protocol-invalid value never lands here.
+typedef struct
+{
+  //-- Cumulative gas counter in whole millim³.
+  int64_t gasMilliM3;
+
+  //-- The gas reading's own source timestamp in UTC seconds when the
+  //-- telegram carries one (the M-Bus field timestamp).
+  bool hasGasTime;
+  uint64_t gasTimeUnix;
+} loggerGasReading;
+
+//-- Copies the newest gas reading of any complete frame into outReading.
+//-- Returns false when no frame has carried a usable gas reading yet (in
+//-- which case the outputs are untouched). Safe from any task.
+bool loggerReceiverGetLatestGasReading(loggerGasReading* outReading);
 
 //-- --------------------------------------------------------------------------
 //-- Reception status and diagnostics

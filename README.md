@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [121] - 18-12-2026 - 14:38
+fileVersion: [122] - 18-12-2026 - 20:12
 
-Buildnumber: 91
+Buildnumber: 92
 Last update-date: 2026-12-18
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -825,6 +825,14 @@ one forwarding burst: exactly one copy of the exact accepted frame bytes
 goes out on the UART0 TX pin (GPIO43). Every burst that reaches the wire
 raises the **sent** counter the `status` command shows next to the accepted
 and rejected totals.
+
+The gas reading of a forwarded telegram is stored, not just forwarded
+(issue #84): the gas meter publishes its counter only now and then, so the
+logger keeps the newest gas reading of **every** complete frame — accepted
+or interval-skipped alike — and the rings' gas counter (and the gas amount
+behind it) follows that reading. A reading that arrives in a frame the read
+interval skips therefore reaches the ring files right away instead of
+waiting for the next accepted telegram to repeat it.
 
 UART0 keeps **one driver installed for the whole run** and no burst
 installs, reconfigures or removes it. In live mode the forwarding transmits
