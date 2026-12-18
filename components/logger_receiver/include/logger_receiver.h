@@ -35,8 +35,9 @@
 
 //-- Measurements retained for the SPA realtime views: one sample per
 //-- accepted telegram, oldest first when read back. The total watts feed
-//-- the Phase Load bar history, the per-phase delivered/returned watts and
-//-- the held gas rate feed the Actual Graph rolling table. The ring is
+//-- the Phase Load bar history; the per-phase watts and the held gas rate
+//-- also feed the five-minute energy windows of the Actual view (see
+//-- loggerActualWindow). The ring is
 //-- sized at init: it grows to the doubled capacity whenever the heap can
 //-- carry it and falls back to the baseline otherwise (see
 //-- loggerReceiverGetPowerHistoryCapacity). Each sample carries the time it
@@ -314,8 +315,51 @@ uint16_t loggerReceiverGetPowerHistory(loggerPowerHistorySample* outSamples, uin
 //-- Number of sample slots the power history ring actually got at init:
 //-- between LOGGER_POWER_HISTORY_CAPACITY and LOGGER_POWER_HISTORY_CAPACITY_MAX,
 //-- depending on the memory that was available then. Callers size their
-//-- copy buffers (and the Actual Graph plot) from this figure.
+//-- copy buffers from this figure.
 uint16_t loggerReceiverGetPowerHistoryCapacity(void);
+
+//-- --------------------------------------------------------------------------
+//-- Actual view: five-minute energy windows (issue #74)
+//-- --------------------------------------------------------------------------
+
+//-- The web Actual view and the panel ACTUAL screen draw one bar per
+//-- five-minute window, and each bar carries the energy consumed (import)
+//-- or returned (export) within that window instead of instantaneous
+//-- watts. The receiver integrates the per-phase watts of every accepted
+//-- telegram over the time since the previous sample, so a closed window
+//-- holds the meter's consumption and feed-in of its five minutes in Wh;
+//-- the window in progress grows in the right-most column with every
+//-- accepted telegram and closes into the ring when its five minutes are up.
+#define LOGGER_ACTUAL_WINDOW_SECONDS 300u
+#define LOGGER_ACTUAL_WINDOW_CAPACITY 100u
+
+typedef struct
+{
+  //-- Window start as "HH:MM:SS" (the meter time or the device clock of the
+  //-- window's first sample). Empty for a window that closed without a
+  //-- single telegram.
+  char timeText[LOGGER_POWER_HISTORY_TIME_MAX];
+
+  //-- Per-phase energy of the window in Wh: delivered (import) and returned
+  //-- (export), integrated from the per-phase watt samples inside it.
+  float usedWh[3];
+  float returnedWh[3];
+
+  //-- Time-weighted average of the held gas rate over the samples that fell
+  //-- inside the window, in m³/h (0.0 when no sample did).
+  float gasM3h;
+
+  //-- True for the window that is still accumulating: its bars grow with
+  //-- every accepted telegram until the five minutes are up.
+  bool open;
+} loggerActualWindow;
+
+//-- Copies the closed five-minute windows oldest first into outWindows (at
+//-- most maxWindows of them), followed by the window in progress when
+//-- includeOpen is true and a telegram has been accepted since the receiver
+//-- came up. Returns the number of windows written. Safe from any task.
+uint16_t loggerReceiverGetActualWindows(loggerActualWindow* outWindows, uint16_t maxWindows,
+                                        bool includeOpen);
 
 //-- Copies metadata of the retained records, newest first. Returns the
 //-- number of records written.

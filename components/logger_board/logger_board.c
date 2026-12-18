@@ -39,17 +39,17 @@
 //-- keeps its header band — row name left, absolute current and voltage
 //-- right — its bar scale labels beside the watt figure and the bars
 //-- starting right of the label column, their scale following the ladder
-//-- 100..18000 W), ACTUAL (the last 60 minutes as one bar column per minute:
-//-- the average delivered watts of a minute as a red bar above the zero line
-//-- and its average returned watts as a green bar below it — the total
-//-- channel without phase distinction, like the SPA Actual Graph, on the
-//-- same proportional scale: the 50..50000 W ladder with the fifth-grid-line
-//-- rule and both directions rounded to whole steps, so the zero line sits
-//-- where the data needs its space, each direction carrying an edge line at
-//-- its largest average watt plus up to two roughly equally spaced division
-//-- lines on rounded values; the minute in progress grows in the right-most
-//-- column while the
-//-- closed minutes scroll one column to the left and the oldest leaves the
+//-- 100..18000 W), ACTUAL (the last 5 hours as one bar column per five-minute
+//-- window (issue #74): the consumed energy of a window as a red bar above
+//-- the zero line and its returned energy as a green bar below it, in Wh —
+//-- the total channel without phase distinction, like the SPA Actual Graph,
+//-- on the same proportional scale: the 5..10000 Wh ladder with the fifth-
+//-- grid-line rule and both directions rounded to whole steps, so the zero
+//-- line sits where the data needs its space, each direction carrying an
+//-- edge line at its largest window energy plus up to two roughly equally
+//-- spaced division lines on rounded values; the window in progress grows
+//-- in the right-most column while the
+//-- closed windows scroll one column to the left and the oldest leaves the
 //-- screen),
 //-- one PHASE POWER screen per phase plus a TOTAL screen
 //-- (each showing only the active direction of its channel: the word
@@ -236,7 +236,7 @@ static const char* tag = "loggerBoard";
 #define FONT_SYSTEM_PX 20
 #define FONT_WATT_PX 17
 
-//-- The scale labels of the [Actual] minute bars use the 16 px face, the
+//-- The scale labels of the [Actual] energy bars use the 16 px face, the
 //-- smallest exposed size, so the five-digit grid line label (50000) still
 //-- fits the narrow label column beside the plot.
 #define FONT_ACTUAL_LABEL_PX 16
@@ -323,21 +323,24 @@ typedef struct
 //-- cache holds one slot per line with room to spare.
 #define SYSTEM_LINE_CACHE_MAX 12
 
-//-- The [Actual] screen history: one column per minute of the last 60
-//-- minutes. minuteRing holds the closed minutes oldest first (at most
-//-- BOARD_MINUTE_SLOTS - 1 of them — the right-most column always belongs to
-//-- the minute in progress, whose running averages are kept separately), so
-//-- closing a minute makes the oldest one leave the screen on the left.
-#define BOARD_MINUTE_SLOTS 60
+//-- The [Actual] screen history: one column per five-minute window, ~60
+//-- bars as before — now 1 bar = 5 minutes, so the last 5 hours (issue
+//-- #74, bar-count ruling 18-12-2026). windowRing holds the closed windows
+//-- oldest first (at most BOARD_WINDOW_SLOTS - 1 of them — the right-most
+//-- column always belongs to the window in progress, whose accumulated
+//-- energy is kept separately), so closing a window makes the oldest one
+//-- leave the screen on the left.
+#define BOARD_WINDOW_SLOTS 60
+#define BOARD_WINDOW_SECONDS 300u
 
 typedef struct
 {
-  //-- Average delivered watts of the minute (red bar above the zero line).
-  float importW;
+  //-- Consumed energy of the window in Wh (red bar above the zero line).
+  float importWh;
 
-  //-- Average returned watts of the minute (green bar below the zero line).
-  float exportW;
-} MinuteSlot;
+  //-- Returned energy of the window in Wh (green bar below the zero line).
+  float exportWh;
+} WindowSlot;
 
 typedef struct
 {
@@ -368,6 +371,23 @@ typedef struct
   //-- a power snapshot or a rotation change); the board task renders it on
   //-- its own stack.
   bool redrawRequested;
+
+  //-- The ACTUAL screen's body redraw pace (issue #74): an accepted telegram
+  //-- changes only the open window's bar, and the minute tick is the pace
+  //-- that bar needs. The board task answers this flag once a minute on the
+  //-- ACTUAL screen; every telegram redraws only the status row through
+  //-- redrawRequested (the accepted counter rides it).
+  bool redrawRequestedActualBody;
+
+  //-- A telegram only refreshes the status row (the accepted counter rides
+  //-- it), never the whole screen (issue #74): the board task answers this
+  //-- flag by redrawing the status band alone. The first telegram after the
+  //-- takeover still asks for the full screen through redrawRequested.
+  bool redrawStatusOnly;
+
+  //-- Tick of the last ACTUAL body refresh (issue #74): the minute cadence
+  //-- that paces the open window's bar.
+  TickType_t actualBodyTick;
   uint16_t displayTimeoutMinutes;
   loggerPowerSnapshot panel;
 
@@ -383,19 +403,28 @@ typedef struct
   bool bootPauseArmed;
   TickType_t bootPauseUntilTick;
 
-  //-- The [Actual] minute history: the closed minute bars oldest first (see
-  //-- MinuteSlot) and the running sums of the minute in progress, so its bar
-  //-- shows the average of the samples that arrived within the minute.
-  //-- minuteStartTick anchors the 60 s minute clock, armed by the snapshot
-  //-- that takes the screens over. Written by the receive side
-  //-- (loggerBoardShowPower) and by the minute tick in the board task, read
+  //-- The [Actual] window history: the closed five-minute energy bars oldest
+  //-- first (see WindowSlot) and the accumulated energy of the window in
+  //-- progress, integrated from the total watts of the accepted snapshots
+  //-- over the time since the previous one (issue #74). windowStartTick
+  //-- anchors the five-minute window clock, armed by the snapshot that takes
+  //-- the screens over. Written by the receive side
+  //-- (loggerBoardShowPower) and by the window tick in the board task, read
   //-- by the drawing context, all under the mutex.
-  MinuteSlot minuteRing[BOARD_MINUTE_SLOTS];
-  uint8_t minuteCount;
-  float minuteImportSumW;
-  float minuteExportSumW;
-  uint16_t minuteSampleCount;
-  TickType_t minuteStartTick;
+  WindowSlot windowRing[BOARD_WINDOW_SLOTS];
+  uint8_t windowCount;
+  float windowImportWh;
+  float windowExportWh;
+  float windowPrevDeliveredW;
+  float windowPrevReturnedW;
+
+  //-- True once the first snapshot of the run seeded the integration
+  // baseline: until then a snapshot carries no energy of its own, after
+  // it every snapshot integrates over the time since the previous one.
+  // Closing a window does not re-seed — the baseline carries over.
+  bool windowSeeded;
+  TickType_t windowPrevTick;
+  TickType_t windowStartTick;
 
   char ssid[BOARD_TEXT_MAX];
   char ip[BOARD_TEXT_MAX];
@@ -490,7 +519,7 @@ static void drawLine(uint8_t row, const char* text)
 //-- bottom, so every new line shifts the preceding ones up one row and
 //-- lands on the bottom row. Each row is only redrawn when its text
 //-- actually changed (the drawn-row cache, emptied by every panel clear):
-//-- a redraw pass over an unchanged log — the minute tick's, a wake's —
+//-- a redraw pass over an unchanged log — the window tick's, a wake's —
 //-- leaves the glass untouched instead of repainting every row.
 static void refreshDebugLines(void)
 {
@@ -983,39 +1012,39 @@ static void drawPanel(void)
 }
 
 //-- --------------------------------------------------------------------------
-//-- [Actual] screen: the last 60 minutes as one bar column per minute
+//-- [Actual] screen: the last 5 hours as one bar column per five-minute window
 //-- --------------------------------------------------------------------------
 
-//-- Scale ladder of the [Actual] bars: the same ladder and rule as the SPA
-//-- Actual Graph (WATT_STEPS in app.js) — the smallest step whose fifth grid
-//-- line still reaches the largest average watt of the window — so the panel
-//-- scales identically to the web view. The steps stay on round numbers from
-//-- 50 W up to 50000 W; a window above that stays on the top step.
-static const uint16_t minuteScaleLadder[] = {50u,   100u,  200u,   500u,   1000u,
-                                             2000u, 5000u, 10000u, 20000u, 50000u};
+//-- Scale ladder of the [Actual] energy bars: whole watt-hour steps from
+//-- 5 Wh up to 10000 Wh, on the same ladder-and-rule shape as the SPA
+//-- Actual Graph (WH_STEPS in app.js) — the smallest step whose fifth grid
+//-- line still reaches the largest window energy — so the panel scales
+//-- identically to the web view; a window above that stays on the top step.
+static const uint16_t windowScaleLadder[] = {5u,   10u,   20u,   50u,   100u,  200u,
+                                             500u, 1000u, 2000u, 5000u, 10000u};
 
-#define MINUTE_SCALE_LADDER_COUNT (sizeof(minuteScaleLadder) / sizeof(minuteScaleLadder[0]))
+#define WINDOW_SCALE_LADDER_COUNT (sizeof(windowScaleLadder) / sizeof(windowScaleLadder[0]))
 
-static uint16_t minuteScaleFor(float maxWatts)
+static uint16_t windowScaleFor(float maxWh)
 {
-  for (size_t index = 0u; index < MINUTE_SCALE_LADDER_COUNT; index++)
+  for (size_t index = 0u; index < WINDOW_SCALE_LADDER_COUNT; index++)
   {
-    if (maxWatts <= 5.0f * (float)minuteScaleLadder[index])
+    if (maxWh <= 5.0f * (float)windowScaleLadder[index])
     {
-      return minuteScaleLadder[index];
+      return windowScaleLadder[index];
     }
   }
 
-  return minuteScaleLadder[MINUTE_SCALE_LADDER_COUNT - 1u];
+  return windowScaleLadder[WINDOW_SCALE_LADDER_COUNT - 1u];
 }
 
 //-- One scale edge of the [Actual] plot: the smallest whole number of steps
-//-- that fits the watt value, at least one step — the rounding of the SPA
+//-- that fits the energy value, at least one step — the rounding of the SPA
 //-- graphScale, so each direction that carries data spans whole steps of
 //-- the shared ladder.
-static float minuteScaleEdge(float watts, uint16_t step)
+static float windowScaleEdge(float wh, uint16_t step)
 {
-  float steps = ceilf(watts / (float)step);
+  float steps = ceilf(wh / (float)step);
 
   if (steps < 1.0f)
   {
@@ -1025,74 +1054,80 @@ static float minuteScaleEdge(float watts, uint16_t step)
   return steps * (float)step;
 }
 
-//-- Closes the minute in progress into the ring (called under the drawing
-//-- mutex): its bar carries the average delivered and returned watts of the
-//-- samples that arrived within the minute; a minute without a single
-//-- telegram closes as an empty bar. The ring keeps at most
-//-- BOARD_MINUTE_SLOTS - 1 closed minutes — the right-most column always
-//-- belongs to the minute in progress — so closing makes the oldest one
+//-- Closes the window in progress into the ring (called under the drawing
+//-- mutex): its bar carries the energy the window consumed and returned,
+//-- integrated from the snapshots that arrived within it; a window without
+//-- a single telegram closes as an empty bar. The ring keeps at most
+//-- BOARD_WINDOW_SLOTS - 1 closed windows — the right-most column always
+//-- belongs to the window in progress — so closing makes the oldest one
 //-- leave the screen on the left.
-static void minuteCloseCurrent(void)
+static void windowCloseCurrent(void)
 {
-  float averageImport = 0.0f;
-  float averageExport = 0.0f;
-
-  if (board.minuteSampleCount > 0u)
+  if (board.windowCount >= (BOARD_WINDOW_SLOTS - 1u))
   {
-    averageImport = board.minuteImportSumW / (float)board.minuteSampleCount;
-    averageExport = board.minuteExportSumW / (float)board.minuteSampleCount;
+    memmove(&board.windowRing[0], &board.windowRing[1],
+            (BOARD_WINDOW_SLOTS - 2u) * sizeof board.windowRing[0]);
+    board.windowCount = (uint8_t)(BOARD_WINDOW_SLOTS - 2u);
   }
 
-  if (board.minuteCount >= (BOARD_MINUTE_SLOTS - 1u))
-  {
-    memmove(&board.minuteRing[0], &board.minuteRing[1],
-            (BOARD_MINUTE_SLOTS - 2u) * sizeof board.minuteRing[0]);
-    board.minuteCount = (uint8_t)(BOARD_MINUTE_SLOTS - 2u);
-  }
+  board.windowRing[board.windowCount].importWh = board.windowImportWh;
+  board.windowRing[board.windowCount].exportWh = board.windowExportWh;
+  board.windowCount++;
 
-  board.minuteRing[board.minuteCount].importW = averageImport;
-  board.minuteRing[board.minuteCount].exportW = averageExport;
-  board.minuteCount++;
-
-  board.minuteImportSumW = 0.0f;
-  board.minuteExportSumW = 0.0f;
-  board.minuteSampleCount = 0u;
+  board.windowImportWh = 0.0f;
+  board.windowExportWh = 0.0f;
 }
 
-//-- Advances the [Actual] minute clock (called from the board task under
-//-- the drawing mutex, lit or dark): every 60 s the minute in progress
-//-- closes into the ring and a new one starts in the right-most column. A
-//-- gap far longer than the whole window resynchronises the clock instead
-//-- of replaying empty minutes; the bounded loop keeps one call cheap.
-static void minuteTickAdvance(void)
+//-- Closes every elapsed five-minute window into the ring (called under the
+//-- drawing mutex): the right-most column always belongs to the window in
+//-- progress, so closing scrolls the window one column to the left. The
+//-- bounded loop keeps one call cheap; a silence far longer than the whole
+//-- ring resynchronises the clock instead of replaying empty windows.
+static void windowAdvanceLocked(TickType_t nowTick)
+{
+  const TickType_t windowTicks = pdMS_TO_TICKS(BOARD_WINDOW_SECONDS * 1000u);
+  uint8_t closed = 0u;
+
+  while (((int32_t)(nowTick - board.windowStartTick) >= (int32_t)windowTicks) &&
+         (closed < BOARD_WINDOW_SLOTS))
+  {
+    windowCloseCurrent();
+    board.windowStartTick += windowTicks;
+
+    //-- The integration baseline carries over: the watts of the last
+    //-- snapshot are the best estimate of the window boundary, and the
+    //-- clock restarts at the new anchor so the next snapshot integrates
+    //-- from here.
+    board.windowPrevTick = board.windowStartTick;
+    board.redrawRequestedActualBody = true;
+    closed++;
+  }
+
+  if ((int32_t)(nowTick - board.windowStartTick) >= (int32_t)windowTicks)
+  {
+    board.windowStartTick = nowTick;
+  }
+}
+
+//-- Advances the [Actual] window clock (called from the board task under
+//-- the drawing mutex, lit or dark): every five minutes the window in
+//-- progress closes into the ring and a new one starts in the right-most
+//-- column, so the screen presents the newest window the moment it is
+//-- looked at.
+static void windowTickAdvance(void)
 {
   if (!board.available || !board.panelActive)
   {
     return;
   }
 
-  const TickType_t minuteTicks = pdMS_TO_TICKS(60000u);
-  uint8_t closed = 0u;
-
-  while (((int32_t)(xTaskGetTickCount() - board.minuteStartTick) >= (int32_t)minuteTicks) &&
-         (closed < BOARD_MINUTE_SLOTS))
-  {
-    minuteCloseCurrent();
-    board.minuteStartTick += minuteTicks;
-    board.redrawRequested = true;
-    closed++;
-  }
-
-  if ((int32_t)(xTaskGetTickCount() - board.minuteStartTick) >= (int32_t)minuteTicks)
-  {
-    board.minuteStartTick = xTaskGetTickCount();
-  }
+  windowAdvanceLocked(xTaskGetTickCount());
 }
 
 //-- One scale label of the [Actual] plot: right-aligned in the narrow left
 //-- column beside the plot, vertically centred on the given plot row and
 //-- clamped into the plot body so a label at an edge stays on the glass.
-static void drawMinuteLabel(int plotLeft, int lineY, const char* text, int plotTop, int plotBottom)
+static void drawWindowLabel(int plotLeft, int lineY, const char* text, int plotTop, int plotBottom)
 {
   int x = plotLeft - 4 - (int)strlen(text) * fontAdvancePx(FONT_ACTUAL_LABEL_PX);
   int y = lineY - FONT_ACTUAL_LABEL_PX / 2;
@@ -1111,7 +1146,7 @@ static void drawMinuteLabel(int plotLeft, int lineY, const char* text, int plotT
 }
 
 //-- Draws the division lines of one direction of the [Actual] plot: the
-//-- largest average watt of the direction becomes the edge line right at
+//-- largest window energy of the direction becomes the edge line right at
 //-- the plot edge, and the side between the zero line and that edge is
 //-- split into roughly equal parts whose boundaries are rounded to a nice
 //-- multiple — half a decade of the boundary's own magnitude — so the
@@ -1120,7 +1155,7 @@ static void drawMinuteLabel(int plotLeft, int lineY, const char* text, int plotT
 //-- zero line), mid-sized sides one, short sides keep the edge line only
 //-- so their labels stay readable. The lines grow upwards for import and
 //-- downwards for export.
-static void drawMinuteScaleSide(int plotLeft, int plotWidth, int plotTop, int plotBottom, int zeroY,
+static void drawWindowScaleSide(int plotLeft, int plotWidth, int plotTop, int plotBottom, int zeroY,
                                 float scaleSpan, float edge, int upward)
 {
   char text[16];
@@ -1153,13 +1188,13 @@ static void drawMinuteScaleSide(int plotLeft, int plotWidth, int plotTop, int pl
     count = 0;
   }
 
-  //-- The edge line carries the largest average watt of the direction.
+  //-- The edge line carries the largest window energy of the direction.
   edgeY = upward ? plotTop : plotBottom - 1;
 
   tft_ec11_fill_rect(plotLeft, edgeY, plotWidth, 1, PANEL_GRID_COLOR);
 
   snprintf(text, sizeof text, "%u", (unsigned)edge);
-  drawMinuteLabel(plotLeft, edgeY, text, plotTop, plotBottom);
+  drawWindowLabel(plotLeft, edgeY, text, plotTop, plotBottom);
 
   //-- The division lines at the rounded part boundaries below the edge.
   for (int index = 1; index <= count; index++)
@@ -1198,27 +1233,28 @@ static void drawMinuteScaleSide(int plotLeft, int plotWidth, int plotTop, int pl
     tft_ec11_fill_rect(plotLeft, lineY, plotWidth, 1, PANEL_GRID_COLOR);
 
     snprintf(text, sizeof text, "%u", (unsigned)nice);
-    drawMinuteLabel(plotLeft, lineY, text, plotTop, plotBottom);
+    drawWindowLabel(plotLeft, lineY, text, plotTop, plotBottom);
   }
 }
 
-//-- The [Actual] screen: the last 60 minutes as one bar column per minute,
-//-- newest at the right edge. Every column carries the average delivered
-//-- watts of its minute as a red bar above the zero line and the average
-//-- returned watts as a green bar below it — the total channel without
-//-- phase distinction, like the SPA Actual Graph. The right-most column is
-//-- the minute in progress: its bar carries the average of the samples that
-//-- arrived within the minute and grows with every accepted telegram; when
-//-- the minute closes its bar joins the ring and the whole window scrolls
-//-- one column to the left, the oldest column leaving the screen. The scale
-//-- follows the SPA Actual Graph: the smallest ladder step (50..50000 W)
-//-- whose fifth grid line reaches the largest average watt of the window,
-//-- each direction rounded up to whole steps (at least one), so the zero
-//-- line sits proportionally where the two directions need their space.
-//-- Each direction carries its edge line at the plot edge — the largest
-//-- average watt of that direction — plus up to two further division lines
-//-- at roughly equal distance, all on rounded values and labelled in a
-//-- narrow left column beside the plot; the zero line carries its 0 label.
+//-- The [Actual] screen: ~60 bars of five minutes each (the last 5 hours,
+//-- window, newest at the right edge (issue #74). Every column carries the
+//-- energy its window consumed as a red bar above the zero line and the
+//-- energy it returned as a green bar below it, in Wh — the total channel
+//-- without phase distinction, like the SPA Actual Graph. The right-most
+//-- column is the window in progress: its bar carries the energy integrated
+//-- from the snapshots that arrived within it and grows with every accepted
+//-- telegram; when the window closes its bar joins the ring and the whole
+//-- plot scrolls one column to the left, the oldest column leaving the
+//-- screen. The scale follows the SPA Actual Graph: the smallest ladder
+//-- step (5..10000 Wh) whose fifth grid line reaches the largest window
+//-- energy, each direction rounded up to whole steps (at least one), so the
+//-- zero line sits proportionally where the two directions need their
+//-- space. Each direction carries its edge line at the plot edge — the
+//-- largest window energy of that direction — plus up to two further
+//-- division lines at roughly equal distance, all on rounded values and
+//-- labelled in a narrow left column beside the plot; the zero line carries
+//-- its 0 label.
 static void drawActualView(void)
 {
   int width = (int)tft_ec11_width();
@@ -1230,57 +1266,49 @@ static void drawActualView(void)
   int plotTop = PANEL_TITLE_H;
   int plotBottom = height - PANEL_STATUS_H;
   int plotHeight = plotBottom - plotTop;
-  int lastColumn = BOARD_MINUTE_SLOTS - 1;
+  int lastColumn = BOARD_WINDOW_SLOTS - 1;
   float maxImport = 0.0f;
   float maxExport = 0.0f;
-  float currentImport = 0.0f;
-  float currentExport = 0.0f;
 
-  drawScreenTitle(width, "ACTUAL", "Watt");
+  drawScreenTitle(width, "ACTUAL", "Wh / 5 min");
 
   //-- The plot body stays white.
   tft_ec11_fill_rect(0, PANEL_TITLE_H, width, plotBottom - PANEL_TITLE_H, TFT_EC11_WHITE);
 
-  //-- The window: the closed minutes of the ring and the running averages of
-  //-- the minute in progress; the scale follows the largest of them.
-  for (uint8_t index = 0u; index < board.minuteCount; index++)
+  //-- The window: the closed windows of the ring and the accumulated energy
+  //-- of the window in progress; the scale follows the largest of them.
+  for (uint8_t index = 0u; index < board.windowCount; index++)
   {
-    if (board.minuteRing[index].importW > maxImport)
+    if (board.windowRing[index].importWh > maxImport)
     {
-      maxImport = board.minuteRing[index].importW;
+      maxImport = board.windowRing[index].importWh;
     }
 
-    if (board.minuteRing[index].exportW > maxExport)
+    if (board.windowRing[index].exportWh > maxExport)
     {
-      maxExport = board.minuteRing[index].exportW;
+      maxExport = board.windowRing[index].exportWh;
     }
   }
 
-  if (board.minuteSampleCount > 0u)
+  if (board.windowImportWh > maxImport)
   {
-    currentImport = board.minuteImportSumW / (float)board.minuteSampleCount;
-    currentExport = board.minuteExportSumW / (float)board.minuteSampleCount;
+    maxImport = board.windowImportWh;
   }
 
-  if (currentImport > maxImport)
+  if (board.windowExportWh > maxExport)
   {
-    maxImport = currentImport;
+    maxExport = board.windowExportWh;
   }
 
-  if (currentExport > maxExport)
-  {
-    maxExport = currentExport;
-  }
-
-  uint16_t step = minuteScaleFor((maxImport > maxExport) ? maxImport : maxExport);
+  uint16_t step = windowScaleFor((maxImport > maxExport) ? maxImport : maxExport);
 
   //-- The two scale edges follow the SPA Actual Graph rounding: each side
   //-- that carries data spans the smallest whole number of steps that fits
-  //-- its largest average watt (at least one step), so the zero line sits
+  //-- its largest window energy (at least one step), so the zero line sits
   //-- proportionally where the two directions really need their space —
   //-- the import share of the span above the line, like the web view.
-  float scaleTop = (maxImport > 0.0f) ? minuteScaleEdge(maxImport, step) : 0.0f;
-  float scaleBottom = (maxExport > 0.0f) ? -minuteScaleEdge(maxExport, step) : 0.0f;
+  float scaleTop = (maxImport > 0.0f) ? windowScaleEdge(maxImport, step) : 0.0f;
+  float scaleBottom = (maxExport > 0.0f) ? -windowScaleEdge(maxExport, step) : 0.0f;
   float scaleSpan = scaleTop - scaleBottom;
 
   //-- The zero line stays one row clear of the status band so the status
@@ -1299,42 +1327,42 @@ static void drawActualView(void)
 
   //-- The division lines of both directions: the import side grows upwards
   //-- from the zero line to the import edge, the export side downwards to
-  //-- the export edge. Each side carries its edge line — the largest
-  //-- average watt of the direction — plus as many roughly equally spaced
+  //-- the export edge. Each side carries its edge line — the largest window
+  //-- energy of the direction — plus as many roughly equally spaced
   //-- division lines as its height allows, all on rounded values.
-  drawMinuteScaleSide(plotLeft, plotWidth, plotTop, plotBottom, zeroY, scaleSpan, scaleTop, 1);
-  drawMinuteScaleSide(plotLeft, plotWidth, plotTop, plotBottom, zeroY, scaleSpan, -scaleBottom, 0);
+  drawWindowScaleSide(plotLeft, plotWidth, plotTop, plotBottom, zeroY, scaleSpan, scaleTop, 1);
+  drawWindowScaleSide(plotLeft, plotWidth, plotTop, plotBottom, zeroY, scaleSpan, -scaleBottom, 0);
 
   tft_ec11_fill_rect(plotLeft, zeroY, plotWidth, 1, PANEL_TICK_COLOR);
-  drawMinuteLabel(plotLeft, zeroY, "0", plotTop, plotBottom);
+  drawWindowLabel(plotLeft, zeroY, "0", plotTop, plotBottom);
 
-  //-- The columns: the minute in progress in the right-most column, the
-  //-- closed minutes of the ring left of it, the newest closed minute
+  //-- The columns: the window in progress in the right-most column, the
+  //-- closed windows of the ring left of it, the newest closed window
   //-- closest to it. Empty columns stay white.
-  for (int offset = 0; offset <= (int)board.minuteCount; offset++)
+  for (int offset = 0; offset <= (int)board.windowCount; offset++)
   {
     int column = lastColumn - offset;
-    float importW;
-    float exportW;
+    float importWh;
+    float exportWh;
 
     if (offset == 0)
     {
-      importW = currentImport;
-      exportW = currentExport;
+      importWh = board.windowImportWh;
+      exportWh = board.windowExportWh;
     }
     else
     {
-      importW = board.minuteRing[board.minuteCount - (uint8_t)offset].importW;
-      exportW = board.minuteRing[board.minuteCount - (uint8_t)offset].exportW;
+      importWh = board.windowRing[board.windowCount - (uint8_t)offset].importWh;
+      exportWh = board.windowRing[board.windowCount - (uint8_t)offset].exportWh;
     }
 
-    if ((importW <= 0.0f) && (exportW <= 0.0f))
+    if ((importWh <= 0.0f) && (exportWh <= 0.0f))
     {
       continue;
     }
 
-    int slotStart = plotLeft + (column * plotWidth) / BOARD_MINUTE_SLOTS;
-    int slotEnd = plotLeft + ((column + 1) * plotWidth) / BOARD_MINUTE_SLOTS;
+    int slotStart = plotLeft + (column * plotWidth) / BOARD_WINDOW_SLOTS;
+    int slotEnd = plotLeft + ((column + 1) * plotWidth) / BOARD_WINDOW_SLOTS;
     int slotWidth = slotEnd - slotStart;
     int barWidth = slotWidth - 1;
 
@@ -1345,9 +1373,9 @@ static void drawActualView(void)
 
     int barX = slotStart + (slotWidth - barWidth) / 2;
 
-    if (importW > 0.0f)
+    if (importWh > 0.0f)
     {
-      int barHeight = (int)(importW * (float)plotHeight / scaleSpan);
+      int barHeight = (int)(importWh * (float)plotHeight / scaleSpan);
       int importLimit = zeroY - plotTop;
 
       if (barHeight > importLimit)
@@ -1361,9 +1389,9 @@ static void drawActualView(void)
       }
     }
 
-    if (exportW > 0.0f)
+    if (exportWh > 0.0f)
     {
-      int barHeight = (int)(exportW * (float)plotHeight / scaleSpan);
+      int barHeight = (int)(exportWh * (float)plotHeight / scaleSpan);
       int exportLimit = plotBottom - zeroY - 1;
 
       if (barHeight > exportLimit)
@@ -2199,6 +2227,8 @@ static void wakeScreen(void)
   //-- The wake redraw just presented the newest state; a redraw request
   //-- stored while the panel was dark is spent.
   board.redrawRequested = false;
+  board.redrawStatusOnly = false;
+  board.redrawRequestedActualBody = false;
 }
 
 //-- Registers the callback the AUX restart gesture runs (issue #23,
@@ -2391,10 +2421,49 @@ static void boardInputsTask(void* arg)
       restoreScreenAfterGesture();
     }
 
-    //-- The [Actual] minute clock runs here too, lit or dark: every 60 s the
-    //-- minute in progress closes into its ring, so the screen presents the
-    //-- newest window the moment it is looked at.
-    minuteTickAdvance();
+    //-- The [Actual] window clock runs here too, lit or dark: every five
+    //-- minutes the window in progress closes into its ring, so the screen
+    //-- presents the newest window the moment it is looked at.
+    windowTickAdvance();
+
+    //-- Issue #74: the ACTUAL screen's body follows a minute cadence — the
+    //-- open window's bar is the only body content a telegram changes, and
+    //-- a minute is the pace it needs. The window close queues the same
+    //-- refresh; a telegram itself only asks for the status row.
+    if (board.panelActive &&
+        ((int32_t)(xTaskGetTickCount() - board.actualBodyTick) >= (int32_t)pdMS_TO_TICKS(60000u)))
+    {
+      board.actualBodyTick = xTaskGetTickCount();
+      board.redrawRequestedActualBody = true;
+    }
+
+    if (board.redrawRequestedActualBody)
+    {
+      board.redrawRequestedActualBody = false;
+
+      if (board.available && board.screenOn && (board.currentScreen == BOARD_SCREEN_ACTUAL))
+      {
+        refreshAll();
+      }
+    }
+
+    if (board.redrawStatusOnly && board.available && board.screenOn)
+    {
+      board.redrawStatusOnly = false;
+
+      if (board.currentScreen == BOARD_SCREEN_ACTUAL)
+      {
+        //-- The armed restart question owns the glass: no band under it.
+        if (board.auxGestureTick == 0)
+        {
+          drawStatusLine((int)tft_ec11_width(), (int)tft_ec11_height());
+        }
+      }
+      else
+      {
+        refreshAll();
+      }
+    }
 
     if (board.redrawRequested && board.available && board.screenOn)
     {
@@ -2497,13 +2566,21 @@ static esp_err_t boardBringUp(void)
   board.lastActivityTick = xTaskGetTickCount();
   board.redrawRequested = true;
 
-  //-- The [Actual] minute history starts fresh with this bring-up: snapshots
+  //-- The [Actual] window history starts fresh with this bring-up: snapshots
   //-- were dropped while the panel was down, so a frozen window would tell a
-  //-- stale story; the minute clock re-arms with the next snapshot.
-  board.minuteCount = 0u;
-  board.minuteImportSumW = 0.0f;
-  board.minuteExportSumW = 0.0f;
-  board.minuteSampleCount = 0u;
+  //-- stale story; the window clock re-arms with the next snapshot.
+  board.windowCount = 0u;
+  board.windowImportWh = 0.0f;
+  board.windowExportWh = 0.0f;
+  board.windowPrevDeliveredW = 0.0f;
+  board.windowPrevReturnedW = 0.0f;
+  board.windowSeeded = false;
+  board.windowPrevTick = 0;
+
+  //-- The ACTUAL body cadence starts with this bring-up (issue #74).
+  board.actualBodyTick = xTaskGetTickCount();
+  board.redrawStatusOnly = false;
+  board.redrawRequestedActualBody = false;
 
   xSemaphoreGive(board.mutex);
 
@@ -2788,23 +2865,68 @@ void loggerBoardShowPower(const loggerPowerSnapshot* snapshot)
 
   board.panelActive = true;
 
-  //-- The [Actual] minute history: the snapshot that takes the screens over
-  //-- arms the minute clock and counts as the first sample of the minute in
-  //-- progress; every accepted telegram adds its total delivered and
-  //-- returned watts to that minute, and the minute tick in the board task
-  //-- closes it into the ring every 60 s.
+  //-- The [Actual] window history (issue #74): the snapshot that takes the
+  //-- screens over arms the five-minute clock; every accepted telegram feeds
+  //-- its total delivered and returned watts into the window in progress,
+  //-- integrated over the time since the previous snapshot (trapezoid rule,
+  //-- the step capped at one window). Elapsed windows close into the ring
+  //-- here as well, so the window keeps advancing while the panel is dark;
+  //-- the window tick in the board task closes the empty ones.
+  TickType_t nowTick = xTaskGetTickCount();
+
   if (takeover)
   {
-    board.minuteStartTick = xTaskGetTickCount();
+    board.windowStartTick = nowTick;
+    board.windowSeeded = false;
   }
 
-  board.minuteImportSumW += snapshot->totalDeliveredWatts;
-  board.minuteExportSumW += snapshot->totalReturnedWatts;
-  board.minuteSampleCount++;
+  windowAdvanceLocked(nowTick);
+
+  if (!board.windowSeeded)
+  {
+    //-- The first snapshot of the run seeds the integration baseline; it
+    //-- carries no energy of its own yet.
+    board.windowSeeded = true;
+    board.windowPrevDeliveredW = snapshot->totalDeliveredWatts;
+    board.windowPrevReturnedW = snapshot->totalReturnedWatts;
+    board.windowPrevTick = nowTick;
+  }
+  else
+  {
+    uint32_t deltaMs = pdTICKS_TO_MS(nowTick - board.windowPrevTick);
+    const uint32_t windowMs = BOARD_WINDOW_SECONDS * 1000u;
+
+    if (deltaMs > windowMs)
+    {
+      deltaMs = windowMs;
+    }
+
+    float hours = (float)deltaMs / 3600000.0f;
+
+    board.windowImportWh +=
+        0.5f * (board.windowPrevDeliveredW + snapshot->totalDeliveredWatts) * hours;
+    board.windowExportWh +=
+        0.5f * (board.windowPrevReturnedW + snapshot->totalReturnedWatts) * hours;
+
+    board.windowPrevDeliveredW = snapshot->totalDeliveredWatts;
+    board.windowPrevReturnedW = snapshot->totalReturnedWatts;
+    board.windowPrevTick = nowTick;
+  }
 
   //-- The board task renders the fresh frame on its own stack; while the
-  //-- panel is dark nothing is drawn and the wake redraw presents it.
-  board.redrawRequested = true;
+  //-- panel is dark nothing is drawn and the wake redraw presents it. A
+  //-- telegram only refreshes the status row (issue #74): the ACTUAL
+  //-- screen's body follows the minute cadence of actualBodyTick in the
+  //-- board task. The telegram that takes the screens over still redraws
+  //-- everything.
+  if (takeover)
+  {
+    board.redrawRequested = true;
+  }
+  else
+  {
+    board.redrawStatusOnly = true;
+  }
 
   xSemaphoreGive(board.mutex);
 }

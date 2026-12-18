@@ -13,11 +13,11 @@
 //-- channel label left of every bar and the import or export watts under
 //-- it, the bar track a few pixels away from both panel edges on a fully
 //-- white body, the bar scale following the ladder 100..18000 W), ACTUAL
-//-- (the last 60 minutes as one bar column per minute — the average
-//-- delivered watts of a minute above the zero line in red, its average
-//-- returned watts below in green, the total channel without phase
-//-- distinction, the minute in progress growing in the right-most column
-//-- while the closed minutes scroll to the left), one
+//-- (the last 5 hours as one bar column per five-minute window (issue #74) —
+//-- the energy the window consumed above the zero line in red, the energy
+//-- it returned below in green, both in Wh, the total channel without
+//-- phase distinction, the window in progress growing in the right-most
+//-- column while the closed windows scroll to the left), one
 //-- PHASE POWER screen per phase plus a TOTAL screen (each showing only
 //-- the active direction of its channel: the direction word, the watts of
 //-- that direction as 90 px digit bitmaps with the unit W behind them and
@@ -299,13 +299,13 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- column and keeps a few pixels from both panel edges, and the scale
 //-- follows the largest absolute watt on the smallest of the steps
 //-- 100/200/400/800/1500/3000/6000/12000/18000 W. The
-//-- ACTUAL screen shows the last 60 minutes as one bar column per minute:
-//-- the average delivered watts of a minute as a red bar above the zero
-//-- line and its average returned watts as a green bar below it, the total
-//-- channel without phase distinction, like the SPA Actual Graph; the
-//-- minute in progress grows in the right-most column and closes into the
-//-- ring every 60 s, scrolling the window one column to the left while the
-//-- oldest column leaves the screen. The
+//-- ACTUAL screen shows ~60 bars of five minutes each (the last 5 hours)
+//-- window (issue #74): the energy the window consumed as a red bar above
+//-- the zero line and the energy it returned as a green bar below it, both
+//-- in Wh, the total channel without phase distinction, like the SPA
+//-- Actual Graph; the window in progress grows in the right-most column
+//-- and closes into the ring every five minutes, scrolling the plot one
+//-- column to the left while the oldest column leaves the screen. The
 //-- PHASE POWER screens are four
 //-- separate screens — one per phase plus the total — each showing only
 //-- the active direction of its channel: the word Import (red) or Export
@@ -322,9 +322,12 @@ uint16_t loggerBoardPickPowerScale(const loggerPowerSnapshot* snapshot);
 //-- No debug lines are drawn while the power screens are active, and new
 //-- telegrams refresh the screen currently on view — rewriting only the
 //-- positions whose content actually changed. Every accepted telegram also
-//-- adds its total delivered and returned watts to the minute in progress
-//-- of the ACTUAL screen, which the board task closes into its 60-minute
-//-- ring every 60 s.
+//-- integrates its total delivered and returned watts into the five-minute
+//-- window in progress of the ACTUAL screen (issue #74), which the board
+//-- task closes into its 60-window ring every five minutes. A telegram
+//-- refreshes only the status row on the glass (the accepted counter rides
+//-- it); the ACTUAL screen's body — the open window's bar above all —
+//-- follows a one-minute cadence, and the window close refreshes it too.
 void loggerBoardShowPower(const loggerPowerSnapshot* snapshot);
 
 //-- --------------------------------------------------------------------------

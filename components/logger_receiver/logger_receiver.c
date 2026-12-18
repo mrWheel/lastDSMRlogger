@@ -192,6 +192,26 @@ typedef struct
   uint32_t gasLastUptimeMs;
   float gasRateM3h;
 
+  //-- The five-minute energy windows behind the Actual view (issue #74):
+  //-- the ring of closed windows plus the accumulator of the window in
+  //-- progress. Every accepted telegram integrates its per-phase watts over
+  //-- the time since the previous sample into the accumulator; elapsed
+  //-- windows close into the ring lazily, on the next sample or on a read.
+  //-- Guarded by the same mutex as the power history ring.
+  loggerActualWindow actualRing[LOGGER_ACTUAL_WINDOW_CAPACITY];
+  uint16_t actualRingCount;
+  uint16_t actualRingNext;
+  bool actualWindowStarted;
+  uint32_t actualWindowAnchorMs;
+  float actualUsedWh[3];
+  float actualReturnedWh[3];
+  float actualPrevUsedW[3];
+  float actualPrevReturnedW[3];
+  uint32_t actualPrevSampleMs;
+  float actualGasRateMs;
+  uint32_t actualGasMs;
+  char actualWindowText[LOGGER_POWER_HISTORY_TIME_MAX];
+
   //-- True while a burst was selected and waits for the forwarding task.
   //-- The burst sends the exact bytes from the dedicated forward buffer
   //-- (forwardFrameBuffer), which the receive task fills under the mutex
@@ -985,6 +1005,137 @@ static void fillPowerHistoryTime(const loggerTelegramRecord* record, char* out, 
 }
 
 //-- --------------------------------------------------------------------------
+//-- Five-minute energy windows behind the Actual view (issue #74)
+//-- --------------------------------------------------------------------------
+
+//-- Closes the window in progress into the ring (called under the mutex):
+//-- the accumulated per-phase energy and the held gas average become one
+//-- closed window; a window that never saw a telegram closes empty. The
+//-- accumulator starts fresh for the window that follows.
+static void actualWindowCloseLocked(LoggerReceiver* self)
+{
+  loggerActualWindow* closed = &self->actualRing[self->actualRingNext];
+
+  snprintf(closed->timeText, sizeof closed->timeText, "%s", self->actualWindowText);
+
+  for (uint8_t phase = 0u; phase < 3u; phase++)
+  {
+    closed->usedWh[phase] = self->actualUsedWh[phase];
+    closed->returnedWh[phase] = self->actualReturnedWh[phase];
+  }
+
+  closed->gasM3h =
+      (self->actualGasMs > 0u) ? (self->actualGasRateMs / (float)self->actualGasMs) : 0.0f;
+  closed->open = false;
+
+  self->actualRingNext = (uint16_t)((self->actualRingNext + 1u) % LOGGER_ACTUAL_WINDOW_CAPACITY);
+
+  if (self->actualRingCount < LOGGER_ACTUAL_WINDOW_CAPACITY)
+  {
+    self->actualRingCount++;
+  }
+
+  for (uint8_t phase = 0u; phase < 3u; phase++)
+  {
+    self->actualUsedWh[phase] = 0.0f;
+    self->actualReturnedWh[phase] = 0.0f;
+  }
+
+  self->actualGasRateMs = 0.0f;
+  self->actualGasMs = 0u;
+  self->actualWindowText[0] = '\0';
+}
+
+//-- Feeds one accepted telegram into the five-minute window accumulator
+//-- (called under the mutex): elapsed windows close into the ring first —
+//-- a long gap closes empty windows instead of stretching one bar — then
+//-- the sample's per-phase watts are integrated over the time since the
+//-- previous sample (trapezoid rule; the step is capped at one window so a
+//-- reception gap can never credit more than a window's worth of energy).
+static void actualWindowSampleLocked(LoggerReceiver* self, uint32_t nowMs, const float usedW[3],
+                                     const float returnedW[3], float gasM3h, const char* timeText)
+{
+  const uint32_t windowMs = LOGGER_ACTUAL_WINDOW_SECONDS * 1000u;
+
+  if (!self->actualWindowStarted)
+  {
+    //-- The first accepted telegram anchors the window clock and seeds the
+    //-- integration baseline; it carries no energy of its own yet.
+    self->actualWindowStarted = true;
+    self->actualWindowAnchorMs = nowMs;
+    snprintf(self->actualWindowText, sizeof self->actualWindowText, "%s", timeText);
+
+    for (uint8_t phase = 0u; phase < 3u; phase++)
+    {
+      self->actualPrevUsedW[phase] = usedW[phase];
+      self->actualPrevReturnedW[phase] = returnedW[phase];
+    }
+
+    self->actualPrevSampleMs = nowMs;
+    return;
+  }
+
+  //-- Close every elapsed window. The bounded loop keeps one call cheap; a
+  //-- silence longer than eight windows resynchronises the clock to the
+  //-- current sample instead of replaying empty windows.
+  uint8_t closedCount = 0u;
+
+  while ((nowMs - self->actualWindowAnchorMs) >= windowMs)
+  {
+    actualWindowCloseLocked(self);
+    self->actualWindowAnchorMs += windowMs;
+
+    //-- The integration baseline carries over: the watts of the last sample
+    //-- are the best estimate of the window boundary, and the clock restarts
+    //-- at the new anchor so the next sample integrates from here.
+    self->actualPrevSampleMs = self->actualWindowAnchorMs;
+    closedCount++;
+
+    if (closedCount >= 8u)
+    {
+      self->actualWindowAnchorMs = nowMs;
+      break;
+    }
+  }
+
+  //-- The fresh open window takes the triggering sample's time when the
+  //-- closes above left it unstamped.
+  if (self->actualWindowText[0] == '\0')
+  {
+    snprintf(self->actualWindowText, sizeof self->actualWindowText, "%s", timeText);
+  }
+
+  uint32_t deltaMs = nowMs - self->actualPrevSampleMs;
+
+  if (deltaMs > windowMs)
+  {
+    deltaMs = windowMs;
+  }
+
+  float hours = (float)deltaMs / 3600000.0f;
+
+  for (uint8_t phase = 0u; phase < 3u; phase++)
+  {
+    self->actualUsedWh[phase] += 0.5f * (self->actualPrevUsedW[phase] + usedW[phase]) * hours;
+    self->actualReturnedWh[phase] +=
+        0.5f * (self->actualPrevReturnedW[phase] + returnedW[phase]) * hours;
+  }
+
+  //-- The held gas rate is a step figure: it weights the time since the
+  //-- previous sample for the window's time-weighted average.
+  self->actualGasRateMs += gasM3h * (float)deltaMs;
+  self->actualGasMs += deltaMs;
+
+  for (uint8_t phase = 0u; phase < 3u; phase++)
+  {
+    self->actualPrevUsedW[phase] = usedW[phase];
+    self->actualPrevReturnedW[phase] = returnedW[phase];
+  }
+
+  self->actualPrevSampleMs = nowMs;
+}
+
+//-- --------------------------------------------------------------------------
 //-- Parser event callback (receive task context)
 //-- --------------------------------------------------------------------------
 
@@ -1341,6 +1492,14 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
 
     historySample->gasM3h = self->gasRateM3h;
     fillPowerHistoryTime(stagingRecord, historySample->timeText, sizeof historySample->timeText);
+
+    //-- The very same sample feeds the five-minute energy windows of the
+    //-- Actual view (issue #74): elapsed windows close into their ring and
+    //-- the per-phase watts join the window in progress.
+    actualWindowSampleLocked(self, result->receiveTimeMs, powerSnapshot.phaseDeliveredWatts,
+                             powerSnapshot.phaseReturnedWatts, historySample->gasM3h,
+                             historySample->timeText);
+
     self->powerHistoryNext = (uint16_t)((self->powerHistoryNext + 1u) % self->powerHistoryCapacity);
 
     if (self->powerHistoryCount < self->powerHistoryCapacity)
@@ -2678,6 +2837,58 @@ uint16_t loggerReceiverGetPowerHistory(loggerPowerHistorySample* outSamples, uin
 uint16_t loggerReceiverGetPowerHistoryCapacity(void)
 {
   return instance.powerHistoryCapacity;
+}
+
+uint16_t loggerReceiverGetActualWindows(loggerActualWindow* outWindows, uint16_t maxWindows,
+                                        bool includeOpen)
+{
+  if ((outWindows == NULL) || (maxWindows == 0u))
+  {
+    return 0u;
+  }
+
+  xSemaphoreTake(instance.mutex, portMAX_DELAY);
+
+  //-- The closed windows oldest first, read out of the ring like the power
+  //-- history above: the newest closed window sits closest to the open one.
+  uint16_t count = instance.actualRingCount;
+
+  if (count > maxWindows)
+  {
+    count = maxWindows;
+  }
+
+  uint16_t start = (uint16_t)((instance.actualRingNext + LOGGER_ACTUAL_WINDOW_CAPACITY - count) %
+                              LOGGER_ACTUAL_WINDOW_CAPACITY);
+
+  for (uint16_t index = 0u; index < count; index++)
+  {
+    outWindows[index] = instance.actualRing[(start + index) % LOGGER_ACTUAL_WINDOW_CAPACITY];
+  }
+
+  uint16_t written = count;
+
+  if (includeOpen && instance.actualWindowStarted && (written < maxWindows))
+  {
+    loggerActualWindow* open = &outWindows[written];
+
+    snprintf(open->timeText, sizeof open->timeText, "%s", instance.actualWindowText);
+
+    for (uint8_t phase = 0u; phase < 3u; phase++)
+    {
+      open->usedWh[phase] = instance.actualUsedWh[phase];
+      open->returnedWh[phase] = instance.actualReturnedWh[phase];
+    }
+
+    open->gasM3h = (instance.actualGasMs > 0u)
+                       ? (instance.actualGasRateMs / (float)instance.actualGasMs)
+                       : 0.0f;
+    open->open = true;
+    written++;
+  }
+
+  xSemaphoreGive(instance.mutex);
+  return written;
 }
 
 bool loggerReceiverGetActiveConfig(loggerSettingsConfig* config)

@@ -882,7 +882,7 @@
       <div id="actualGraphState" class="message"></div>
       <div class="listToolbar">
         <!-- Six checkboxes switch the per-phase series of the stacked bars
-             on and off (see app.js); the watt scale follows the visible
+             on and off (see app.js); the energy scale follows the visible
              series only. -->
         <div class="ringRadioGroup" id="actualGraphChecks">
           <label><span class="phaseSwatch" style="background:#ffc2c2"></span><input type="checkbox" data-series="used" data-phase="0" checked> Import L1</label>
@@ -894,16 +894,18 @@
         </div>
         <button id="refreshActualGraph" type="button">Refresh</button>
       </div>
-      <!-- The realtime per-phase overview (see app.js): the device keeps an
-           internal rolling table of the newest ~100 accepted telegrams
-           (delivered and returned watts per phase plus the held gas m³/h),
-           served by cmd=actualgraph or GET /api/actualgraph. The canvas
-           holds the stacked phase bars on a zero line (three shades of red
-           upwards, three of green downwards, toggled per phase by the
-           checkboxes) and a blue gas line below; the newest sample always
-           sits at the right edge, so the graph fills from the right and
-           shifts left once the table is full. The view polls on the Phase
-           Load timer. -->
+      <!-- The realtime per-phase overview (see app.js): the device
+           aggregates the accepted telegrams into five-minute energy windows
+           (delivered and returned Wh per phase plus the held gas m³/h
+           average), served by cmd=actualgraph or GET /api/v3/actualgraph.
+           Each bar is one five-minute window and carries that window's
+           consumption or feed-in; the canvas holds the stacked phase bars
+           on a zero line (three shades of red upwards, three of green
+           downwards, toggled per phase by the checkboxes) and a blue gas
+           line below; the newest window always sits at the right edge —
+           the window in progress grows there — so the graph fills from the
+           right and shifts left once the ring is full. The view polls on
+           the Phase Load timer. -->
       <div class="hoursGraphWrap">
         <canvas id="actualGraphCanvas" class="graphCanvas"></canvas>
       </div>
