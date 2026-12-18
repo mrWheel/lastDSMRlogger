@@ -5566,6 +5566,28 @@ function dayNameOf2000(year2, month, day)
   return DAY_NAMES[(zeller + 6) % 7];
 }
 
+// The tooltip's first line (issue #77): the hours ring names the hour as
+// "hh:mm" and the days ring the date as "dd-mm" — right aligned over the
+// Import and Export lines of the combined chip. Unparseable keys fall back
+// to the axis label so the chip never loses its period.
+function periodTipLabel(ring, key)
+{
+  const digits = (ring === "hours") ? 8 : 6;
+  const text = String(key).padStart(digits, "0");
+
+  if (!new RegExp("^\\d{" + digits + "}$").test(text))
+  {
+    return periodGraphLabel(ring, key);
+  }
+
+  if (ring === "hours")
+  {
+    return text.slice(6, 8) + ":00";
+  }
+
+  return text.slice(4, 6) + "-" + text.slice(2, 4);
+}
+
 // The period key as the axis reads it: 26111916 becomes "19-11 16:00" on
 // the hours ring, 261119 becomes "Thursday 22-10" on the days ring and 2611
 // becomes "November" on the months ring (January carries the two-digit
@@ -6631,12 +6653,19 @@ function updatePeriodGraphTooltip(viewId)
     graph.tips = {};
 
     // The months view rides four energy bars (this period and the same
-    // month of last year, used and returned), the other views two.
+    // month of last year, used and returned), the other views two. The
+    // hours and days views add one combined chip (issue #77): Import and
+    // Export of the hovered period in a single chip under the right
+    // aligned period label.
     const series = [["used", "tipUsed"], ["returned", "tipReturned"]];
 
     if (paired)
     {
       series.push(["usedPrevious", "tipUsedPrevious"], ["returnedPrevious", "tipReturnedPrevious"]);
+    }
+    else
+    {
+      series.push(["combined", "tipBoth"]);
     }
 
     series.push(["gas", "tipGas"]);
@@ -6646,6 +6675,15 @@ function updatePeriodGraphTooltip(viewId)
       const tip = document.createElement("div");
       tip.className = "hoursGraphTooltip " + entry[1];
       tip.hidden = true;
+
+      //-- The combined chip carries three lines: the chip style collapses
+      // newlines otherwise, so it keeps its own pre face like the Actual
+      // view's chip.
+      if (entry[0] === "combined")
+      {
+        tip.style.whiteSpace = "pre";
+      }
+
       canvas.parentElement.appendChild(tip);
       graph.tips[entry[0]] = tip;
     });
@@ -6699,25 +6737,28 @@ function updatePeriodGraphTooltip(viewId)
 
   if (!paired)
   {
-    // Hours and days views read one bar at a time, like the months view:
-    // above the zero line the cursor sits on the used (red) bar, below it
-    // on the returned (green) one, and only that bar's chip shows.
-    const isUsed = (graph.hoverY < layout.yOfEnergy(0));
-    const tip = isUsed ? tips.used : tips.returned;
-    const value = (isUsed ? record.used : record.returned) || 0;
+    // Hours and days views show one combined chip per hovered period (issue
+    // #77): the period label right aligned on the first line — "hh:mm" on
+    // the hours ring, "dd-mm" on the days ring — over the Import and the
+    // Export value of that period below. The chip rides along the period's
+    // bars, clamped inside the panel.
+    const usedValue = record.used || 0;
+    const returnedValue = record.returned || 0;
+    const usedLine = "Import " + usedValue.toFixed(3) + " kWh";
+    const returnedLine = "Export " + returnedValue.toFixed(3) + " kWh";
+    const label = periodTipLabel(PERIOD_GRAPHS[viewId].ring, record.key);
+    const width = Math.max(label.length, usedLine.length, returnedLine.length);
 
-    tip.textContent = (isUsed ? "Import " : "Export ") + value.toFixed(3) + " kWh";
+    tips.combined.textContent = label.padStart(width, " ") + "\n" + usedLine + "\n" + returnedLine;
 
-    // The chip rides along its own bar (clamped inside the panel), so the
-    // used chip reads with the red series and the returned chip with the
-    // green one.
-    const chipTop = isUsed
-                  ? Math.max(energy.y + 2,
-                             Math.min(layout.yOfEnergy(value) - 22, energy.y + energy.height - 22))
-                  : Math.max(energy.y + 2,
-                             Math.min(layout.yOfEnergy(-value) + 3, energy.y + energy.height - 22));
+    // Three lines stand about 54 px: the chip sits above the taller bar of
+    // the period (the used one; the returned bar hangs below the zero
+    // line), clamped inside the energy panel.
+    const chipTop = Math.max(energy.y + 2,
+                             Math.min(layout.yOfEnergy(Math.max(usedValue, 0)) - 56,
+                                      energy.y + energy.height - 56));
 
-    place(tip, chipTop, centre);
+    place(tips.combined, chipTop, centre);
 
     return;
   }
@@ -7111,12 +7152,12 @@ function updateActualGraphTooltip()
   const record = layout.records[index];
   const used = Array.isArray(record.used) ? record.used : [];
   const returned = Array.isArray(record.returned) ? record.returned : [];
-  const lines = [record.time || "--:--:--"];
+  const body = [];
   const inGasPanel = (actualGraph.hoverY >= layout.panelSplitY);
 
   if (inGasPanel)
   {
-    lines.push("gas  m³/h  " + (record.gas || 0).toFixed(3));
+    body.push("gas  m³/h  " + (record.gas || 0).toFixed(3));
   }
   else
   {
@@ -7144,10 +7185,34 @@ function updateActualGraphTooltip()
       return;
     }
 
-    lines.push((aboveZero ? "Import Wh  " : "Export Wh ") + parts.join("  "));
+    body.push((aboveZero ? "Import Wh  " : "Export Wh ") + parts.join("  "));
   }
 
-  tip.textContent = lines.join("\n");
+  //-- The first line (issue #77): the window's start time with the window's
+  // total Import + Export energy right aligned on it — the sum of the
+  // phases the checkboxes keep visible — over the unchanged second line.
+  let usedSum = 0;
+  let returnedSum = 0;
+
+  for (let phase = 0; phase < 3; phase++)
+  {
+    if (layout.visible.used[phase])
+    {
+      usedSum += Math.max(0, used[phase] || 0);
+    }
+
+    if (layout.visible.returned[phase])
+    {
+      returnedSum += Math.max(0, returned[phase] || 0);
+    }
+  }
+
+  const totalText = (usedSum + returnedSum).toFixed(1) + " Wh";
+  const timeText = record.time || "--:--:--";
+  const headWidth = Math.max(body[0].length, timeText.length + totalText.length + 1);
+  const head = timeText + " ".repeat(headWidth - timeText.length - totalText.length) + totalText;
+
+  tip.textContent = [head].concat(body).join("\n");
   tip.hidden = false;
 
   const centre = layout.plotLeft + (layout.firstSlot + index + 0.5) * layout.slot;
