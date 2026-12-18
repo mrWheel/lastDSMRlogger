@@ -758,14 +758,47 @@ const char* loggerTelnetResetReasonName(uint32_t reason)
   return resetReasonName(reason);
 }
 
+//-- The hostname the station actually announces (issue #76): the name the
+//-- settings put on the netif at the last join or save; "?" until one is
+//-- known. The status header reads it exactly like the device state block.
+static void statusHostname(char* out, size_t outSize)
+{
+  snprintf(out, outSize, "?");
+  esp_netif_t* station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  const char* applied = NULL;
+
+  if ((station != NULL) && (esp_netif_get_hostname(station, &applied) == ESP_OK) &&
+      (applied != NULL) && (applied[0] != '\0'))
+  {
+    snprintf(out, outSize, "%s", applied);
+  }
+}
+
+//-- The address the station holds right now (issue #76): the recovery
+//-- manager owns the live link state — the provisioner's answer only counts
+//-- while the manager actually sees an address in hand — so the status
+//-- header and the wifi line read it from the same place.
+static void statusIpAddress(char* out, size_t outSize)
+{
+  snprintf(out, outSize, "not connected");
+  esp_netif_ip_info_t ipInfo;
+  memset(&ipInfo, 0, sizeof ipInfo);
+
+  if (wifiManagerStationHasIp() && (wifi_prov_get_ip_info(&ipInfo) == ESP_OK))
+  {
+    snprintf(out, outSize, IPSTR, IP2STR(&ipInfo.ip));
+  }
+}
+
 static void printStatus(int fd, char* arguments)
 {
   bool longForm = false;
 
-  //-- The optional form picks the depth of the answer: short (the default
-  //-- when no form is typed) shows the live operational data plus the
-  //-- firmware version; long adds the device state block (copyright,
-  //-- identity, build versions, memory layout, chip and flash) after it.
+  //-- The optional form picks the depth of the answer: both forms open with
+  //-- the identity header (firmware version, hostname, IP address — issue
+  //-- #76); short shows the live operational data behind it, long adds the
+  //-- device state block (copyright, identity, build versions, memory
+  //-- layout, chip and flash) after that.
   if (arguments != NULL)
   {
     char* formText = nextArgument(&arguments);
@@ -787,16 +820,20 @@ static void printStatus(int fd, char* arguments)
   loggerReceiverStatus status;
   loggerReceiverGetStatus(&status);
 
-  //-- The leading blank line separates the answer from the command echo;
-  //-- the short form leads with the firmware version the operator checks
-  //-- first, the long form with the reception state (its version then
-  //-- follows inside the device state block).
-  telnetSendText(fd, "\r\n");
+  //-- The leading blank line separates the answer from the command echo.
+  //-- Every form opens with the identity the operator checks first (issue
+  //-- #76): the actual firmware version, the hostname and the address, in
+  //-- that order, before any other fact.
+  char hostname[32];
+  char ip[16];
 
-  if (!longForm)
-  {
-    telnetPrintf(fd, "firmware     : %s\r\n", getAppVersion());
-  }
+  statusHostname(hostname, sizeof hostname);
+  statusIpAddress(ip, sizeof ip);
+
+  telnetSendText(fd, "\r\n");
+  telnetPrintf(fd, "firmware     : %s\r\n", getAppVersion());
+  telnetPrintf(fd, "hostname     : %s\r\n", hostname);
+  telnetPrintf(fd, "ip address   : %s\r\n", ip);
 
   telnetPrintf(fd, "state        : %s (%s)\r\n", stateName(status.state),
                status.receiverRunning ? "receiver running" : "receiver stopped");
@@ -894,18 +931,6 @@ static void printStatus(int fd, char* arguments)
   if (esp_wifi_get_config(WIFI_IF_STA, &stationConfig) == ESP_OK)
   {
     ssid = (const char*)stationConfig.sta.ssid;
-  }
-
-  esp_netif_ip_info_t ipInfo;
-  char ip[16] = "not connected";
-
-  //-- The recovery manager owns the live link state: the provisioner's
-  //-- wifi_prov_get_ip_info() latches its first join and can keep reporting
-  //-- the last address over an outage, so its answer only counts while the
-  //-- manager actually sees an address in hand.
-  if (wifiManagerStationHasIp() && (wifi_prov_get_ip_info(&ipInfo) == ESP_OK))
-  {
-    snprintf(ip, sizeof ip, IPSTR, IP2STR(&ipInfo.ip));
   }
 
   telnetPrintf(fd, "wifi         : '%s' at %s\r\n", ssid, ip);

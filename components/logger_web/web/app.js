@@ -7710,6 +7710,13 @@ function renderStatusView(status, device)
 
   tbody.textContent = "";
 
+  // The identity the operator checks first (issue #76): the actual firmware
+  // version, the hostname and the address, in that order, before any other
+  // fact.
+  addStatusRow(tbody, "firmware", status.firmwareVersion);
+  addStatusRow(tbody, "hostname", status.hostname);
+  addStatusRow(tbody, "ip address", status.wifiIp);
+
   addStatusRow(tbody, "state",
                 status.state + " (" + (status.receiverRunning ? "receiver running"
                                                              : "receiver stopped") + ")");
@@ -7755,15 +7762,19 @@ function renderStatusView(status, device)
                 status.wallClock ? status.deviceTime : "clock not synchronised");
   addStatusRow(tbody, "wifi", "'" + status.wifiSsid + "' at " + status.wifiIp);
 
-  // The MQTT line only exists while a broadcast interval is configured,
-  // like the console.
-  if (status.mqttIntervalSeconds > 0)
-  {
-    addStatusRow(tbody, "mqtt",
-                  "broker " + (status.mqttConnected ? "connected" : "not connected") +
-                  ", published " + status.mqttPublishedCount +
-                  " (interval " + status.mqttIntervalSeconds + " s)");
-  }
+  // The MQTT broker block (issue #76): the link state, the running totals
+  // of sent and received messages and the topics and client id the client
+  // works with — never the password. An empty topic or client id reads as
+  // "-" while the built-in default stays in force on the wire.
+  addStatusRow(tbody, "mqtt broker",
+                status.mqttIntervalSeconds > 0
+                  ? (status.mqttConnected ? "connected" : "not connected")
+                  : "off (no broadcast interval)");
+  addStatusRow(tbody, "mqtt sent", String(status.mqttPublishedCount));
+  addStatusRow(tbody, "mqtt received", String(status.mqttReceivedCount));
+  addStatusRow(tbody, "mqtt top topic", status.mqttTopTopic || "-");
+  addStatusRow(tbody, "mqtt client id", status.mqttClientId || "-");
+  addStatusRow(tbody, "mqtt sub topic", status.mqttSubTopic || "-");
 
   addStatusRow(tbody, "control",
                 "web " + (status.controlWebClaimed ? "claimed" : "free") +
