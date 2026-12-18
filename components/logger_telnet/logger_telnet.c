@@ -758,22 +758,6 @@ const char* loggerTelnetResetReasonName(uint32_t reason)
   return resetReasonName(reason);
 }
 
-//-- The hostname the station actually announces (issue #76): the name the
-//-- settings put on the netif at the last join or save; "?" until one is
-//-- known. The status header reads it exactly like the device state block.
-static void statusHostname(char* out, size_t outSize)
-{
-  snprintf(out, outSize, "?");
-  esp_netif_t* station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-  const char* applied = NULL;
-
-  if ((station != NULL) && (esp_netif_get_hostname(station, &applied) == ESP_OK) &&
-      (applied != NULL) && (applied[0] != '\0'))
-  {
-    snprintf(out, outSize, "%s", applied);
-  }
-}
-
 //-- The address the station holds right now (issue #76): the recovery
 //-- manager owns the live link state — the provisioner's answer only counts
 //-- while the manager actually sees an address in hand — so the status
@@ -821,19 +805,25 @@ static void printStatus(int fd, char* arguments)
   loggerReceiverGetStatus(&status);
 
   //-- The leading blank line separates the answer from the command echo.
-  //-- Every form opens with the identity the operator checks first (issue
-  //-- #76): the actual firmware version, the hostname and the address, in
-  //-- that order, before any other fact.
-  char hostname[32];
+  //-- Every form opens with the identity the operator checks first (issues
+  //-- #76 and #80): the actual firmware version, its compile date and the
+  //-- toolchain it was compiled with, then the hostname, the address and
+  //-- the copyright — each field exactly once, before any other fact. The
+  //-- device state block of the long form carries only the facts not named
+  //-- here, so no field is mentioned twice.
+  loggerTelnetDeviceInfo info;
   char ip[16];
 
-  statusHostname(hostname, sizeof hostname);
   statusIpAddress(ip, sizeof ip);
+  loggerTelnetGetDeviceInfo(&info);
 
   telnetSendText(fd, "\r\n");
-  telnetPrintf(fd, "firmware     : %s\r\n", getAppVersion());
-  telnetPrintf(fd, "hostname     : %s\r\n", hostname);
+  telnetPrintf(fd, "firmware     : %s\r\n", info.firmwareVersion);
+  telnetPrintf(fd, "compile date : %s\r\n", info.compileDate);
+  telnetPrintf(fd, "compiled with: ESP-IDF %s, gcc %s\r\n", info.idfVersion, info.compilerVersion);
+  telnetPrintf(fd, "hostname     : %s\r\n", info.hostname);
   telnetPrintf(fd, "ip address   : %s\r\n", ip);
+  telnetPrintf(fd, "copyright    : %s\r\n", info.copyright);
 
   telnetPrintf(fd, "state        : %s (%s)\r\n", stateName(status.state),
                status.receiverRunning ? "receiver running" : "receiver stopped");
@@ -1243,15 +1233,12 @@ static void printState(int fd)
     return;
   }
 
-  telnetPrintf(fd, "\r\n%s\r\n", info.copyright);
-  telnetPrintf(fd, "hostname       : %s\r\n", info.hostname);
-  telnetPrintf(fd, "firmware       : %s (%s)\r\n", info.firmwareVersion, info.compileDate);
-  telnetPrintf(fd, "compiled       : %s\r\n", info.compileStamp);
-  //-- The parser is not named here: the version command reports it (the
+  //-- The identity facts (firmware, compile date, toolchain, hostname,
+  //-- address and copyright) lead the answer now (issue #80): the state
+  //-- block starts at the chip facts so no field is named twice. The
+  //-- parser is not named here either: the version command reports it (the
   //-- component table belongs to that command alone).
-  telnetPrintf(fd, "compiled with  : ESP-IDF %s, gcc %s\r\n", info.idfVersion,
-               info.compilerVersion);
-  telnetPrintf(fd, "sdk version    : %s\r\n", info.idfVersion);
+  telnetPrintf(fd, "\r\n");
 
   telnetPrintf(fd, "chip model     : %s (revision %u.%u, %d core(s))\r\n", info.chipModel,
                info.chipRevisionMajor, info.chipRevisionMinor, info.chipCores);

@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [118] - 18-12-2026 - 13:48
+fileVersion: [119] - 18-12-2026 - 13:58
 
-Buildnumber: 88
+Buildnumber: 89
 Last update-date: 2026-12-18
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -573,8 +573,10 @@ restart, with the popup saying so.
   chip with the window start time, the per-phase Wh and the gas m³/h.
 - **Status**: the device's full status report — the same information the
   telnet console's `status long` command prints. The table opens with the
-  identity header (issue #76): the actual **firmware version**, the
-  **hostname** and the **IP address**, in that order. Then
+  identity header (issues #76 and #80): the actual **firmware version**,
+  its **compile date**, the **compiled with** toolchain, the **hostname**,
+  the **IP address** and the **copyright** — in that order, each field
+  exactly once. Then
   `GET /api/v3/status` carries the reception state and P1 pins with their
   polarity, profile and interval, uptime, the accepted/rejected/sent/
   data-loss counters, the boot count and last reset reason, the last
@@ -582,9 +584,9 @@ restart, with the popup saying so.
   broker block (the broker URL first, then the link state, the sent and
   received message counts, the top
   topic, the client id and the sub topic — never the password) and the
-  control owners; `GET /api/v3/device` adds the device state block:
-  copyright, hostname, firmware and toolchain versions with build/compile
-  stamps, memory, chip and flash facts — both read over plain HTTP when the
+  control owners; `GET /api/v3/device` adds the device state block: memory,
+  chip and flash facts — the identity facts stay in the header so no field
+  is named twice — both read over plain HTTP when the
   view opens; the **Refresh** button re-reads both answers. The rows are
   listed in the console's own order.
 - **Tariffs**: the stored dynamic tariff schedule in two presentations
@@ -921,7 +923,7 @@ synchronises the ring files and reboots into the setup portal):
 |Command          |Shows                                                            |
 |-----------------|-----------------------------------------------------------------|
 |`help`           |the command list with every command's options and explanations (a bare [Enter] on an empty line shows just the commands with their parameters) |
-|`status {short\|long}` |both forms open with the identity header — the actual firmware version, the hostname and the IP address, in that order (issue #76) — and then report the reception state, the P1 pins with their polarity (`rx gpio` with `normal`/`inverted`, `tx gpio` with `normal`/`inverted`), counters (accepted, rejected — CRC failures only —, sent over the TX pin, data loss), the boot counter (how often the logger has started since the counters were last zeroed, kept in NVS) and the last reset reason (the ESP-IDF reset reason of the latest boot; a crash reads as `PANIC` or a watchdog reason), the MQTT broker link and published-message count (only while a broadcast interval is configured), clock, Wi-Fi and control owner (`short` the default) — `long` adds the device state block (copyright, hostname, firmware and toolchain versions, memory and flash sizes scaled to bytes/Kbytes/Mbytes, hexadecimal chip id); uptime reads `<n> d, hh:mm:ss.mmm`; the retained telegrams are no longer listed here |
+|`status {short\|long}` |both forms open with the identity header — the actual firmware version, its compile date, the toolchain it was compiled with, the hostname, the IP address and the copyright, in that order, each field exactly once (issues #76 and #80) — and then report the reception state, the P1 pins with their polarity (`rx gpio` with `normal`/`inverted`, `tx gpio` with `normal`/`inverted`), counters (accepted, rejected — CRC failures only —, sent over the TX pin, data loss), the boot counter (how often the logger has started since the counters were last zeroed, kept in NVS) and the last reset reason (the ESP-IDF reset reason of the latest boot; a crash reads as `PANIC` or a watchdog reason), the MQTT broker link and published-message count (only while a broadcast interval is configured), clock, Wi-Fi and control owner (`short` the default) — `long` adds the device state block (memory and flash sizes scaled to bytes/Kbytes/Mbytes, hexadecimal chip id — the identity facts stay out of it so no field is named twice); uptime reads `<n> d, hh:mm:ss.mmm`; the retained telegrams are no longer listed here |
 |`version`        |firmware, parserDSMR and component versions (the table also names the vendored `esp32_s3_piggyback` board component) |
 |`telegram`       |decoded fields of the most recently accepted telegram (there is no `[seq]` argument any more) |
 |`raw`            |exact accepted bytes of the most recently accepted telegram, same newest-only rule |

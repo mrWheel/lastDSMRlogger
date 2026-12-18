@@ -7710,12 +7710,18 @@ function renderStatusView(status, device)
 
   tbody.textContent = "";
 
-  // The identity the operator checks first (issue #76): the actual firmware
-  // version, the hostname and the address, in that order, before any other
-  // fact.
+  // The identity the operator checks first (issues #76 and #80): the
+  // actual firmware version, its compile date and the toolchain it was
+  // compiled with, then the hostname, the address and the copyright — each
+  // field exactly once, before any other fact. The device block below
+  // carries only the facts not named here.
   addStatusRow(tbody, "firmware", status.firmwareVersion);
+  addStatusRow(tbody, "compile date", device.compileDate);
+  addStatusRow(tbody, "compiled with",
+                "ESP-IDF " + device.idfVersion + ", gcc " + device.compilerVersion);
   addStatusRow(tbody, "hostname", status.hostname);
   addStatusRow(tbody, "ip address", status.wifiIp);
+  addStatusRow(tbody, "copyright", device.copyright);
 
   addStatusRow(tbody, "state",
                 status.state + " (" + (status.receiverRunning ? "receiver running"
@@ -7782,16 +7788,10 @@ function renderStatusView(status, device)
                 "web " + (status.controlWebClaimed ? "claimed" : "free") +
                 ", telnet " + (status.controlTelnetClaimed ? "claimed" : "free"));
 
-  //-- The device state block (the console's printState): copyright, identity,
-  //-- build versions, chip, memory and flash facts, every size formatted in
-  //-- the unit that fits the value best.
-  addStatusRow(tbody, "copyright", device.copyright);
-  addStatusRow(tbody, "hostname", device.hostname);
-  addStatusRow(tbody, "firmware", device.firmwareVersion + " (" + device.compileDate + ")");
-  addStatusRow(tbody, "compiled", device.compileStamp);
-  addStatusRow(tbody, "compiled with",
-                "ESP-IDF " + device.idfVersion + ", gcc " + device.compilerVersion);
-  addStatusRow(tbody, "sdk version", device.idfVersion);
+  //-- The device state block (the console's printState): chip, memory and
+  //-- flash facts only — the identity facts lead the table now (issue
+  //-- #80), so no field is named twice. Every size is formatted in the
+  //-- unit that fits the value best.
   addStatusRow(tbody, "chip model",
                 device.chipModel + " (revision " + device.chipRevisionMajor + "." +
                 device.chipRevisionMinor + ", " + device.chipCores + " core(s))");
