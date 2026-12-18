@@ -192,6 +192,16 @@ typedef struct
   uint32_t gasLastUptimeMs;
   float gasRateM3h;
 
+  //-- Newest gas reading of any complete frame (issue #84): updated for
+  //-- every telegram that is not ignored during forwarding, accepted or
+  //-- interval-skipped alike. The store reads the rings' gas counter from
+  //-- here, so a reading that only arrived in a forwarded frame still
+  //-- reaches the rings. Guarded by the same mutex.
+  bool hasLastGas;
+  int64_t lastGasMilliM3;
+  bool lastGasHasTime;
+  uint64_t lastGasTimeUnix;
+
   //-- The five-minute energy windows behind the Actual view (issue #74):
   //-- the ring of closed windows plus the accumulator of the window in
   //-- progress. Every accepted telegram integrates its per-phase watts over
@@ -641,6 +651,44 @@ static bool findThousandthsField(const dsmrTelegramResult* result, const char* o
   return false;
 }
 
+//-- Extracts the gas reading of one frame: the Dutch code first, the
+//-- Belgian eMUCs code as fallback (the same pair the store collects), with
+//-- the field's own timestamp when the frame carries one. The first
+//-- published gas value wins; an unusable value on the first match ends the
+//-- search and reports no reading (a negative or protocol-invalid value
+//-- never counts as one).
+static bool extractGasReading(const dsmrTelegramResult* result, loggerGasReading* outReading)
+{
+  outReading->gasMilliM3 = 0;
+  outReading->hasGasTime = false;
+  outReading->gasTimeUnix = 0u;
+
+  for (uint16_t index = 0u; index < result->fieldCount; index++)
+  {
+    const dsmrTelegramField* field = &result->fields[index];
+
+    if ((field->obis == NULL) ||
+        ((strcmp(field->obis, "0-1:24.2.1") != 0) && (strcmp(field->obis, "0-1:24.2.3") != 0)))
+    {
+      continue;
+    }
+
+    if (dsmrValueToThousandths(&field->value, &outReading->gasMilliM3))
+    {
+      if (field->hasTimestamp)
+      {
+        outReading->hasGasTime = dsmrTimestampToUnix(&field->timestamp, &outReading->gasTimeUnix);
+      }
+
+      return true;
+    }
+
+    break;
+  }
+
+  return false;
+}
+
 //-- Builds the coherent reading of one accepted telegram (see
 //-- loggerTelegramReading): the counters as integer thousandths, the
 //-- measurement time from the meter's own timestamp with the device clock
@@ -662,27 +710,14 @@ static void extractReading(const dsmrTelegramResult* result, uint32_t sequence,
   //-- Gas: the Dutch code first, the Belgian eMUCs code as fallback (the
   //-- same pair the store collects), with the field's own timestamp when
   //-- the frame carries one.
-  for (uint16_t index = 0u; index < result->fieldCount; index++)
+  loggerGasReading gasReading;
+
+  if (extractGasReading(result, &gasReading))
   {
-    const dsmrTelegramField* field = &result->fields[index];
-
-    if ((field->obis == NULL) ||
-        ((strcmp(field->obis, "0-1:24.2.1") != 0) && (strcmp(field->obis, "0-1:24.2.3") != 0)))
-    {
-      continue;
-    }
-
-    if (dsmrValueToThousandths(&field->value, &reading->gasMilliM3))
-    {
-      reading->hasGas = true;
-
-      if (field->hasTimestamp)
-      {
-        reading->hasGasTime = dsmrTimestampToUnix(&field->timestamp, &reading->gasTimeUnix);
-      }
-    }
-
-    break;
+    reading->hasGas = true;
+    reading->gasMilliM3 = gasReading.gasMilliM3;
+    reading->hasGasTime = gasReading.hasGasTime;
+    reading->gasTimeUnix = gasReading.gasTimeUnix;
   }
 
   //-- The tariff indicator names the tariff the meter is on (001/002; the
@@ -1274,6 +1309,24 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
       return;
     }
 
+    //-- The newest gas reading of every complete frame (issue #84): the gas
+    //-- meter publishes its counter only now and then, and a reading that
+    //-- only arrived in an interval-skipped frame must still reach the
+    //-- rings, so this runs before the skip branch and both paths share it.
+    //-- The store reads the rings' gas counter from here (see
+    //-- loggerReceiverGetLatestGasReading).
+    loggerGasReading frameGas;
+
+    if (extractGasReading(result, &frameGas))
+    {
+      xSemaphoreTake(self->mutex, portMAX_DELAY);
+      self->hasLastGas = true;
+      self->lastGasMilliM3 = frameGas.gasMilliM3;
+      self->lastGasHasTime = frameGas.hasGasTime;
+      self->lastGasTimeUnix = frameGas.gasTimeUnix;
+      xSemaphoreGive(self->mutex);
+    }
+
     memset(stagingRecord, 0, sizeof *stagingRecord);
     stagingRecord->meta.receivedUptimeMs = result->receiveTimeMs;
     stagingRecord->meta.crcVerified = (result->crcStatus == DSMR_CRC_STATUS_VERIFIED);
@@ -1336,6 +1389,25 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
       if (skipForwardScheduled && (self->forwardWake != NULL))
       {
         xSemaphoreGive(self->forwardWake);
+      }
+
+      //-- The gas reading of a skipped frame still reaches the pricing
+      //-- engine (issue #84): only the gas channel moves, the electricity
+      //-- channels stay out of the skipped frame like every other counter.
+      if (readingHook != NULL)
+      {
+        loggerTelegramReading reading;
+        extractReading(result, 0u, &reading);
+
+        if (reading.hasGas)
+        {
+          reading.hasEdT1 = false;
+          reading.hasEdT2 = false;
+          reading.hasErT1 = false;
+          reading.hasErT2 = false;
+          reading.tariffIndicator = 0u;
+          readingHook(&reading);
+        }
       }
 
       return;
@@ -1427,8 +1499,9 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
 
     //-- The pricing path consumes every accepted reading as it arrives: the
     //-- hook runs outside the receiver lock, in this task, and must never
-    //-- block (see loggerReceiverSetReadingHook). Skipped frames stay out:
-    //-- only accepted readings are priced.
+    //-- block (see loggerReceiverSetReadingHook). Skipped frames only feed
+    //-- their gas reading (issue #84, in the skip branch above); every
+    //-- other channel of a skipped frame stays out.
     if (readingHook != NULL)
     {
       loggerTelegramReading reading;
@@ -2710,6 +2783,27 @@ esp_err_t loggerReceiverApplyConfig(const loggerSettingsConfig* config)
 
   xSemaphoreGive(self->controlMutex);
   return ESP_OK;
+}
+
+bool loggerReceiverGetLatestGasReading(loggerGasReading* outReading)
+{
+  if (outReading == NULL)
+  {
+    return false;
+  }
+
+  xSemaphoreTake(instance.mutex, portMAX_DELAY);
+  bool haveReading = instance.hasLastGas;
+
+  if (haveReading)
+  {
+    outReading->gasMilliM3 = instance.lastGasMilliM3;
+    outReading->hasGasTime = instance.lastGasHasTime;
+    outReading->gasTimeUnix = instance.lastGasTimeUnix;
+  }
+
+  xSemaphoreGive(instance.mutex);
+  return haveReading;
 }
 
 void loggerReceiverGetStatus(loggerReceiverStatus* status)

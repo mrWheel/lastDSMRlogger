@@ -434,12 +434,16 @@ static bool collectMeterFields(const loggerTelegramRecord* record, void* userDat
 //-- Fills the payload counters from the newest retained telegram and reports
 //-- the tariff indicator that telegram published (1 or 2; 0 when the meter
 //-- names no active tariff, and also 0 when no telegram was inspected).
-//-- Counters the telegram did not publish stay 0.0; the return value only
-//-- reports whether a telegram was inspected. A telegram publishing a
-//-- counter negative is refused (the P1 port never publishes one — only the
-//-- populate import carries normalised negative history): the record stays
-//-- zeroed, the telegram counts as not inspected and *outRefused is set so
-//-- the caller can postpone the snapshot instead of storing zeros.
+//-- The gas counter is an exception (issue #84): it comes from the newest
+//-- complete frame the receiver saw — accepted or interval-skipped — so a
+//-- rarely published gas reading reaches the rings without waiting for the
+//-- next accepted telegram. Counters the telegram did not publish stay 0.0;
+//-- the return value only reports whether a telegram was inspected. A
+//-- telegram publishing a counter negative is refused (the P1 port never
+//-- publishes one — only the populate import carries normalised negative
+//-- history): the record stays zeroed, the telegram counts as not inspected
+//-- and *outRefused is set so the caller can postpone the snapshot instead
+//-- of storing zeros.
 static bool readLatestMeterCounters(loggerMeterRecord* record, uint8_t* outTariffIndicator,
                                     bool* outRefused)
 {
@@ -478,8 +482,22 @@ static bool readLatestMeterCounters(loggerMeterRecord* record, uint8_t* outTarif
   record->energyReturnedTariff1Kwh = scan.values[2];
   record->energyReturnedTariff2Kwh = scan.values[3];
 
-  //-- Gas: Dutch code first, Belgian eMUCs code as fallback.
-  record->gasDeliveredM3 = scan.found[4] ? scan.values[4] : scan.values[5];
+  //-- Gas: Dutch code first, Belgian eMUCs code as fallback — but the
+  //-- newest gas reading of any complete frame wins (issue #84): the gas
+  //-- meter publishes its counter only now and then, so a reading that
+  //-- arrived in an interval-skipped (forwarded-only) telegram must still
+  //-- reach the rings instead of waiting for the next accepted telegram to
+  //-- repeat it. The receiver keeps that reading for every frame it sees.
+  loggerGasReading gasReading;
+
+  if (loggerReceiverGetLatestGasReading(&gasReading))
+  {
+    record->gasDeliveredM3 = (float)gasReading.gasMilliM3 / 1000.0f;
+  }
+  else
+  {
+    record->gasDeliveredM3 = scan.found[4] ? scan.values[4] : scan.values[5];
+  }
 
   //-- Tariff indicator: the meter publishes it as 001 or 002 (some also as
   //-- 000). Anything but one or two counts as "no active tariff named".
