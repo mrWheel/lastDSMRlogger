@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [119] - 18-12-2026 - 13:58
+fileVersion: [120] - 18-12-2026 - 14:14
 
-Buildnumber: 89
+Buildnumber: 90
 Last update-date: 2026-12-18
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -486,10 +486,13 @@ restart, with the popup saying so.
   labels (hours `19-11 16:00`, days `Thursday 22-10`, months `November`,
   January carrying the year); the label band is sized to the slanted text,
   so nothing is cut off and no dead space survives between the panels.
-  Hovering pops up exactly one chip on the energy panel: the one for the
-  bar the cursor sits on (above the zero line the used red bar, below it
-  the returned green one; on the months view also split per column — this
-  period or previous year); a chip for the gas m³ rides over the gas
+  Hovering pops up chips on the energy panel: the hours and days views
+  show one combined chip per hovered period (issue #77) — the period label
+  right aligned on the first line (`hh:mm` on hours, `dd-mm` on days) over
+  the Import and the Export value of that period — while the months view
+  keeps its per-bar chips (above the zero line the used red bar, below it
+  the returned green one, split per column — this period or previous
+  year); a chip for the gas m³ rides over the gas
   panel; the
   state line names the API the records come from
   (`/api/v3/ringfile?ring=hours|days|months`). The device turns the retained
@@ -570,7 +573,10 @@ restart, with the popup saying so.
   graph fills from the right and
   shifts one slot left with every closed window. The view polls on the
   Phase Load timer; hovering a slot pops up a
-  chip with the window start time, the per-phase Wh and the gas m³/h.
+  chip whose first line carries the window start time with the window's
+  total Import + Export energy right aligned on it and the unchanged
+  per-phase Wh line below (issue #77), and the gas m³/h over the gas
+  panel.
 - **Status**: the device's full status report — the same information the
   telnet console's `status long` command prints. The table opens with the
   identity header (issues #76 and #80): the actual **firmware version**,
