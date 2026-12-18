@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [120] - 18-12-2026 - 14:14
+fileVersion: [121] - 18-12-2026 - 14:38
 
-Buildnumber: 90
+Buildnumber: 91
 Last update-date: 2026-12-18
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -573,10 +573,10 @@ restart, with the popup saying so.
   graph fills from the right and
   shifts one slot left with every closed window. The view polls on the
   Phase Load timer; hovering a slot pops up a
-  chip whose first line carries the window start time with the window's
-  total Import + Export energy right aligned on it and the unchanged
-  per-phase Wh line below (issue #77), and the gas m³/h over the gas
-  panel.
+  chip: the window's total Import + Export energy left aligned with the
+  window start time right aligned on that first line, and below it the
+  Import and the Export Wh lines (issues #77 and #82), and the gas m³/h
+  over the gas panel.
 - **Status**: the device's full status report — the same information the
   telnet console's `status long` command prints. The table opens with the
   identity header (issues #76 and #80): the actual **firmware version**,

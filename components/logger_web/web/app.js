@@ -7161,36 +7161,48 @@ function updateActualGraphTooltip()
   }
   else
   {
-    // One series per half of the energy panel: above the zero line the
-    // cursor reads the stacked delivered (red) bar, below it the stacked
-    // returned (green) one; the line still lists the visible phases only,
-    // each with the window's energy in Wh.
-    const aboveZero = (actualGraph.hoverY < layout.zeroY);
-    const series = aboveZero ? "used" : "returned";
-    const energy = aboveZero ? used : returned;
-    const parts = [];
+    // The energy panel reads both directions at once (issue #82): the
+    // Import line and the Export line of the window, each listing the
+    // phases the checkboxes keep visible with the window's energy in Wh; a
+    // direction whose series are all switched off stays out of the chip.
+    const usedParts = [];
+    const returnedParts = [];
 
     for (let phase = 0; phase < 3; phase++)
     {
-      if (layout.visible[series][phase])
+      if (layout.visible.used[phase])
       {
-        parts.push("L" + (phase + 1) + " " + Math.round(energy[phase] || 0));
+        usedParts.push("L" + (phase + 1) + " " + Math.round(used[phase] || 0));
+      }
+
+      if (layout.visible.returned[phase])
+      {
+        returnedParts.push("L" + (phase + 1) + " " + Math.round(returned[phase] || 0));
       }
     }
 
-    if (parts.length === 0)
+    if ((usedParts.length === 0) && (returnedParts.length === 0))
     {
-      //-- That half's series are all switched off: nothing to read there.
+      //-- Every series is switched off: nothing to read there.
       tip.hidden = true;
       return;
     }
 
-    body.push((aboveZero ? "Import Wh  " : "Export Wh ") + parts.join("  "));
+    if (usedParts.length > 0)
+    {
+      body.push("Import Wh  " + usedParts.join("  "));
+    }
+
+    if (returnedParts.length > 0)
+    {
+      body.push("Export Wh  " + returnedParts.join("  "));
+    }
   }
 
-  //-- The first line (issue #77): the window's start time with the window's
-  // total Import + Export energy right aligned on it — the sum of the
-  // phases the checkboxes keep visible — over the unchanged second line.
+  //-- The first line (issues #77 and #82): the window's total Import +
+  // Export energy left aligned — the sum of the phases the checkboxes keep
+  // visible — with the window's start time right aligned on that same
+  // line, over the Import and the Export lines below.
   let usedSum = 0;
   let returnedSum = 0;
 
@@ -7209,8 +7221,9 @@ function updateActualGraphTooltip()
 
   const totalText = (usedSum + returnedSum).toFixed(1) + " Wh";
   const timeText = record.time || "--:--:--";
-  const headWidth = Math.max(body[0].length, timeText.length + totalText.length + 1);
-  const head = timeText + " ".repeat(headWidth - timeText.length - totalText.length) + totalText;
+  const headWidth = Math.max((body.length > 0) ? body[0].length : 0,
+                             totalText.length + timeText.length + 1);
+  const head = totalText + " ".repeat(headWidth - totalText.length - timeText.length) + timeText;
 
   tip.textContent = [head].concat(body).join("\n");
   tip.hidden = false;
