@@ -572,6 +572,17 @@ fieldset.iosGroup legend
   width: 150px;
 }
 
+/* The three per-ring sync interval rows carry a long label plus the wear
+   estimate span beside the field: inside the shrink-to-fit fieldset the
+   field's flex basis collapsed to the entered digits, so the field keeps
+   the same fixed width as the scheduled rate and the minutes fit (issue
+   #98). */
+.settingsGroup[data-group="store"] .iosRow > input[type="number"]
+{
+  flex: none;
+  width: 150px;
+}
+
 .iosRow.scheduleRow > input[type="datetime-local"]
 {
   flex: 1 1 auto;

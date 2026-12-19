@@ -2078,43 +2078,68 @@ function rfsSyncFields()
   ];
 }
 
-// Rough LittleFS lifetime estimate behind each per-ring sync interval field:
-// one synchronisation of one ring is estimated (from the device-published
-// inputs) to cause blockWritesPerSync block-sized writes, spread uniformly
-// over the volume's blocks, against the flash program/erase cycle rating. A
-// deliberately pessimistic figure, worded as the estimate it is.
+// System-wide LittleFS wear estimate behind the three sync interval fields:
+// wear depends on all three ring files sharing the volume's blocks, so the
+// estimate sums the three rings' write rates (synchronisations per year of
+// each ring times its block writes per synchronisation, from the
+// device-published inputs) over the volume's blocks, against the flash
+// program/erase cycle rating — the shortest interval dominates the wear of
+// the whole system. The same estimate shows behind all three fields and
+// moves (a little) when any of the three intervals changes. A deliberately
+// pessimistic figure, worded as the estimate it is.
 function updateRfsWearEstimate()
 {
   const choices = (state.config && state.config.choices) ? state.config.choices : {};
   const wear = choices.rfsWear;
+  const fields = rfsSyncFields();
 
-  rfsSyncFields().forEach((entry) =>
+  if (!wear || !Number.isFinite(wear.totalBlocks) || (wear.totalBlocks <= 0) ||
+      !Number.isFinite(wear.blockWritesPerSync) || !Number.isFinite(wear.flashWriteCycles))
   {
-    if (!entry.estimate)
+    fields.forEach((entry) =>
     {
-      return;
-    }
+      if (entry.estimate)
+      {
+        entry.estimate.textContent = "";
+      }
+    });
 
-    if (!wear || !Number.isFinite(wear.totalBlocks) || (wear.totalBlocks <= 0) ||
-        !Number.isFinite(wear.blockWritesPerSync) || !Number.isFinite(wear.flashWriteCycles))
-    {
-      entry.estimate.textContent = "";
-      return;
-    }
+    return;
+  }
 
+  let cyclesPerBlockPerYear = 0;
+
+  fields.forEach((entry) =>
+  {
     const minutes = clampRfsSync(entry.input);
     const syncsPerYear = (365 * 24 * 60) / minutes;
-    const cyclesPerBlockPerYear = (syncsPerYear * wear.blockWritesPerSync) / wear.totalBlocks;
-    const years = wear.flashWriteCycles / cyclesPerBlockPerYear;
+    cyclesPerBlockPerYear += (syncsPerYear * wear.blockWritesPerSync) / wear.totalBlocks;
+  });
 
-    if (!Number.isFinite(years) || (years <= 0))
+  const years = wear.flashWriteCycles / cyclesPerBlockPerYear;
+
+  if (!Number.isFinite(years) || (years <= 0))
+  {
+    fields.forEach((entry) =>
     {
-      entry.estimate.textContent = "";
-      return;
-    }
+      if (entry.estimate)
+      {
+        entry.estimate.textContent = "";
+      }
+    });
 
-    const shown = (years >= 10) ? String(Math.round(years)) : years.toFixed(1);
-    entry.estimate.textContent = "~ " + shown + " year LittleFS wear estimate";
+    return;
+  }
+
+  const shown = (years >= 10) ? String(Math.round(years)) : years.toFixed(1);
+  const text = "~ " + shown + " year LittleFS wear estimate";
+
+  fields.forEach((entry) =>
+  {
+    if (entry.estimate)
+    {
+      entry.estimate.textContent = text;
+    }
   });
 }
 

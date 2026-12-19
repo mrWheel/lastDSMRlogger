@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [125] - 19-12-2026 - 11:25
+fileVersion: [126] - 19-12-2026 - 13:25
 
-Buildnumber: 95
+Buildnumber: 96
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-19
 -->
@@ -385,10 +385,12 @@ restart, with the popup saying so.
   group sets three **rfs Sync Interval** fields (minutes, 1–1440) — one per
   ring file: **hours.rfs** (default 10), **days.rfs** (default 60) and
   **months.rfs** (default 360) — the store task commits each ring's staged
-  records at least this often, and a span behind each field shows a rough
-  LittleFS wear estimate for the entered value (device-published volume
-  block count, estimated block-sized writes per synchronisation of one ring
-  and flash cycle rating, uniform wear assumed);
+  records at least this often, and the three spans behind the fields carry
+  one system-wide LittleFS wear estimate: the sum of the three ring files'
+  write rates at their entered intervals over the volume's blocks, against
+  the flash cycle rating (uniform wear assumed). The shortest interval
+  dominates the wear of the whole system, so changing any interval moves
+  all three estimates (a little);
   a **Tariffs** group carries the **Dynamic Tariffs** switch, the manual
   prices **Tariff 1 Delivered (kWh)**, **Tariff 2 Delivered (kWh)**,
   **Tariff 1 Received (kWh)**, **Tariff 2 Received (kWh)** and **Tariff Gas
