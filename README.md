@@ -1,8 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [123] - 19-12-2026 - 08:26
+fileVersion: [124] - 19-12-2026 - 09:05
 
-Buildnumber: 93
+Buildnumber: 94
+1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-19
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
@@ -154,7 +155,7 @@ trusted local network only.
 
 |Dependency                |Source                                                                                                     |Pin                                                          |
 |--------------------------|-----------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
-|parserDSMR                |ESP Component Registry `mrwheel/parserdsmr`, published from `https://github.com/mrWheel/parserDSMR`           |`^0.9.2` — added with `idf.py add-dependency "mrwheel/parserDSMR^0.9.2"` (registry names are lowercase; the `REQUIRES` name and the console `version` command report the lowercase `parserdsmr`) |
+|parserDSMR                |ESP Component Registry `mrwheel/parserdsmr`, published from `https://github.com/mrWheel/parserDSMR`           |`^0.10.0` — added with `idf.py add-dependency "mrwheel/parserDSMR^0.10.0"` (registry names are lowercase; the `REQUIRES` name and the console `version` command report the lowercase `parserdsmr`) |
 |esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |component version `v1.7.4` (the `PROG_VERSION` string in `esp32_s3_piggyback.c`), vendored under `components/` — the only dependency not taken from the registry (see below); its text engine adds the registry dependency `espressif/freetype ==2.15.0` |
 |esp-idf-wifi-provisioner  |ESP Component Registry `michmich/esp-idf-wifi-provisioner`                                                  |version `0.4.0` (upstream commit `2c7aaa6aa0e319a429186ee470e137b8579f632f`) |
 |ring_file_store           |ESP Component Registry `mrwheel/ring_file_store`                                                            |`^0.1.3` |
@@ -181,7 +182,10 @@ checkout is involved any more.
 The raw byte view on `dsmrTelegramResult` (`rawBytes`/`rawLength`, the exact
 accepted frame including every original line ending and trailer byte), the
 UART overflow/framing error reporting in the adapter and the corrected phase
-tables are part of the 0.9.2 release. The same release exposes
+tables are part of the 0.9.2 release. The 0.10.0 release decodes the
+profile-defined M-Bus fields on channels the application has not declared
+(parserDSMR issue #1), so an M-Bus channel left on Auto logs its readings
+instead of publishing them as unknown raw text. The 0.9.2 release exposes
 `dsmrParserVersion()`; the application logs that version at boot and shows
 it on the display's boot debug lines.
 
