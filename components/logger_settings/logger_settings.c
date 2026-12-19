@@ -288,6 +288,48 @@ typedef struct
   uint8_t displayModePadding[3];
 } loggerSettingsConfigPreTariffSchedules;
 
+//-- Layout of the stored blob before the per-ring rfs sync intervals were
+//-- appended. A stored blob of exactly this size migrates like the eight
+//-- above: its fields land in the identical prefix of the current struct,
+//-- and the three appended intervals take the stored single interval (the
+//-- migration fixup below seeds them from it), so the configured cadence
+//-- survives the update without a save.
+typedef struct
+{
+  uint32_t structVersion;
+  int rxGpio;
+  bool rxInverted;
+  bool txInverted;
+  uint32_t intervalSeconds;
+  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
+  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
+  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
+  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
+  bool displayFlipped;
+  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
+  uint16_t mqttPort;
+  char mqttUser[LOGGER_MQTT_USER_MAX];
+  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
+  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
+  uint32_t mqttIntervalSeconds;
+  char hostname[LOGGER_HOSTNAME_MAX];
+  uint8_t fixedIpLastOctet;
+  uint16_t rfsSyncIntervalMinutes;
+  float tariff1PricePerKwh;
+  float tariff2PricePerKwh;
+  float tariffGasPricePerM3;
+  bool dynamicTariffsEnabled;
+  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
+  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
+  float networkCostsPerMonthEuro;
+  float tariff1ExportPricePerKwh;
+  float tariff2ExportPricePerKwh;
+  uint16_t displayTimeoutMinutes;
+  bool displayEnabled;
+  uint8_t displayModePadding[3];
+  loggerTariffSchedule tariffSchedules[LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT];
+} loggerSettingsConfigPreRingSync;
+
 //-- Human readable protocol version labels for the built-in profiles. The
 //-- stable profile identifier is what gets persisted.
 typedef struct
@@ -553,16 +595,26 @@ bool loggerSettingsValidate(const loggerSettingsConfig* config)
     return false;
   }
 
-  //-- The rfs synchronisation interval is a whole number of minutes within
-  //-- the documented bounds.
-  if ((config->rfsSyncIntervalMinutes < LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES) ||
-      (config->rfsSyncIntervalMinutes > LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES))
+  //-- The three per-ring rfs sync intervals are whole numbers of minutes
+  //-- within the documented bounds (the deprecated single interval remains
+  //-- for blob layout only and is not validated).
+  const uint16_t ringSyncIntervals[] = {
+      config->rfsSyncHoursMinutes,
+      config->rfsSyncDaysMinutes,
+      config->rfsSyncMonthsMinutes,
+  };
+
+  for (size_t index = 0u; index < (sizeof ringSyncIntervals / sizeof ringSyncIntervals[0]); index++)
   {
-    LOGGER_LOGW(tag, "rejecting rfs sync interval %u min: outside %u..%u min",
-                (unsigned)config->rfsSyncIntervalMinutes,
-                (unsigned)LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES,
-                (unsigned)LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES);
-    return false;
+    if ((ringSyncIntervals[index] < LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES) ||
+        (ringSyncIntervals[index] > LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES))
+    {
+      LOGGER_LOGW(tag, "rejecting rfs sync interval %u min: outside %u..%u min",
+                  (unsigned)ringSyncIntervals[index],
+                  (unsigned)LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES,
+                  (unsigned)LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES);
+      return false;
+    }
   }
 
   //-- The TFT display time-out is a whole number of minutes within the
@@ -673,11 +725,12 @@ esp_err_t loggerSettingsLoad(loggerSettingsConfig* config)
   bool migratedTimeout = (blobSize == sizeof(loggerSettingsConfigPreDisplayTimeout));
   bool migratedDisplayMode = (blobSize == sizeof(loggerSettingsConfigPreDisplayMode));
   bool migratedSchedules = (blobSize == sizeof(loggerSettingsConfigPreTariffSchedules));
+  bool migratedRingSync = (blobSize == sizeof(loggerSettingsConfigPreRingSync));
 
   if ((result != ESP_OK) ||
       ((blobSize != sizeof(loggerSettingsConfig)) && !migrated && !migratedTariff &&
        !migratedTopic && !migratedCosts && !migratedExport && !migratedTimeout &&
-       !migratedDisplayMode && !migratedSchedules))
+       !migratedDisplayMode && !migratedSchedules && !migratedRingSync))
   {
     nvs_close(handle);
 
@@ -698,8 +751,6 @@ esp_err_t loggerSettingsLoad(loggerSettingsConfig* config)
 
   if ((migrated || migratedTariff) && (result == ESP_OK))
   {
-    config->rfsSyncIntervalMinutes = LOGGER_SETTINGS_RFS_SYNC_DEFAULT_MINUTES;
-
     if (migrated)
     {
       config->mqttPort = LOGGER_SETTINGS_MQTT_PORT_DEFAULT;
@@ -748,6 +799,22 @@ esp_err_t loggerSettingsLoad(loggerSettingsConfig* config)
     //-- The stored blob stopped before the scheduled tariff changes: none is
     //-- pending (the appended array stays zeroed), so no save is needed.
     LOGGER_LOGI(tag, "stored settings migrated: the tariff schedules take their defaults");
+  }
+
+  //-- The per-ring rfs sync intervals were appended last: any blob that ended
+  //-- before them seeds all three with their documented per-ring defaults, so
+  //-- no save is required after the update.
+  if ((result == ESP_OK) && (blobSize < sizeof *config))
+  {
+    config->rfsSyncHoursMinutes = LOGGER_SETTINGS_RFS_SYNC_HOURS_DEFAULT_MINUTES;
+    config->rfsSyncDaysMinutes = LOGGER_SETTINGS_RFS_SYNC_DAYS_DEFAULT_MINUTES;
+    config->rfsSyncMonthsMinutes = LOGGER_SETTINGS_RFS_SYNC_MONTHS_DEFAULT_MINUTES;
+
+    LOGGER_LOGI(tag,
+                "stored settings migrated: the per-ring sync intervals take their defaults "
+                "(%" PRIu16 "/%" PRIu16 "/%" PRIu16 " min)",
+                config->rfsSyncHoursMinutes, config->rfsSyncDaysMinutes,
+                config->rfsSyncMonthsMinutes);
   }
 
   if (result != ESP_OK)
@@ -1295,7 +1362,9 @@ static void writeSettingsIni(IniWriter* writer, const loggerSettingsConfig* conf
   iniWriteNumber(writer, "fixedIpLastOctet", (unsigned long)config->fixedIpLastOctet);
 
   iniWriteSection(writer, "store");
-  iniWriteNumber(writer, "rfsSyncIntervalMinutes", (unsigned long)config->rfsSyncIntervalMinutes);
+  iniWriteNumber(writer, "rfsSyncHoursMinutes", (unsigned long)config->rfsSyncHoursMinutes);
+  iniWriteNumber(writer, "rfsSyncDaysMinutes", (unsigned long)config->rfsSyncDaysMinutes);
+  iniWriteNumber(writer, "rfsSyncMonthsMinutes", (unsigned long)config->rfsSyncMonthsMinutes);
 
   iniWriteSection(writer, "tariffs");
   iniWriteText(writer, "dynamicTariffs", config->dynamicTariffsEnabled ? "true" : "false");
@@ -1748,6 +1817,9 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
 
   if (strcmp(section, "store") == 0)
   {
+    //-- The legacy single interval still lands in the deprecated field: the
+    //-- line walk records that it was seen and seeds the three rings that
+    //-- carry no key of their own from it after the walk.
     if (strcasecmp(key, "rfsSyncIntervalMinutes") == 0)
     {
       unsigned long long number = 0u;
@@ -1758,6 +1830,34 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
       }
 
       config->rfsSyncIntervalMinutes = (uint16_t)number;
+      return ESP_OK;
+    }
+
+    uint16_t* ringSync = NULL;
+
+    if (strcasecmp(key, "rfsSyncHoursMinutes") == 0)
+    {
+      ringSync = &config->rfsSyncHoursMinutes;
+    }
+    else if (strcasecmp(key, "rfsSyncDaysMinutes") == 0)
+    {
+      ringSync = &config->rfsSyncDaysMinutes;
+    }
+    else if (strcasecmp(key, "rfsSyncMonthsMinutes") == 0)
+    {
+      ringSync = &config->rfsSyncMonthsMinutes;
+    }
+
+    if (ringSync != NULL)
+    {
+      unsigned long long number = 0u;
+
+      if (!iniParseUnsigned(value, UINT16_MAX, &number))
+      {
+        return ESP_ERR_INVALID_SIZE;
+      }
+
+      *ringSync = (uint16_t)number;
       return ESP_OK;
     }
 
@@ -1942,6 +2042,10 @@ static esp_err_t iniApplyLines(char* text, loggerSettingsConfig* candidate, uint
   uint32_t lineNumber = 0u;
   char section[16] = "";
   char* line = text;
+  //-- Which [store] sync keys the document carried: the legacy single
+  //-- interval seeds the rings without a key of their own after the walk.
+  bool legacySyncSeen = false;
+  bool ringSyncSeen[3] = {false, false, false};
 
   while ((result == ESP_OK) && (line != NULL))
   {
@@ -2017,11 +2121,44 @@ static esp_err_t iniApplyLines(char* text, loggerSettingsConfig* candidate, uint
         value++;
       }
 
+      //-- Remember which [store] sync keys the document carries so the
+      //-- legacy single interval can seed the rings without one after the
+      //-- walk (an explicit per-ring key always wins).
+      bool legacySyncLine =
+          (strcmp(section, "store") == 0) && (strcasecmp(key, "rfsSyncIntervalMinutes") == 0);
+      int ringSyncIndex = -1;
+
+      if (!legacySyncLine && (strcmp(section, "store") == 0))
+      {
+        if (strcasecmp(key, "rfsSyncHoursMinutes") == 0)
+        {
+          ringSyncIndex = 0;
+        }
+        else if (strcasecmp(key, "rfsSyncDaysMinutes") == 0)
+        {
+          ringSyncIndex = 1;
+        }
+        else if (strcasecmp(key, "rfsSyncMonthsMinutes") == 0)
+        {
+          ringSyncIndex = 2;
+        }
+      }
+
       result = iniApplyValue(candidate, section, key, value);
 
       if (result == ESP_OK)
       {
         applied++;
+
+        if (legacySyncLine)
+        {
+          legacySyncSeen = true;
+        }
+
+        if (ringSyncIndex >= 0)
+        {
+          ringSyncSeen[ringSyncIndex] = true;
+        }
       }
       else if (result == ESP_ERR_NOT_FOUND)
       {
@@ -2037,6 +2174,23 @@ static esp_err_t iniApplyLines(char* text, loggerSettingsConfig* candidate, uint
     }
 
     line = next;
+  }
+
+  //-- The legacy single interval seeds the three rings that carry no key of
+  //-- their own in the document (the value landed in the deprecated field
+  //-- while walking).
+  if ((result == ESP_OK) && legacySyncSeen)
+  {
+    uint16_t* ringSyncs[] = {&candidate->rfsSyncHoursMinutes, &candidate->rfsSyncDaysMinutes,
+                             &candidate->rfsSyncMonthsMinutes};
+
+    for (int index = 0; index < 3; index++)
+    {
+      if (!ringSyncSeen[index])
+      {
+        *ringSyncs[index] = candidate->rfsSyncIntervalMinutes;
+      }
+    }
   }
 
   *outFields = applied;

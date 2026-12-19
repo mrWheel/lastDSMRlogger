@@ -104,6 +104,11 @@ typedef enum
 //-- were appended at the end of the struct. Blobs of any earlier size
 //-- migrate on load: the appended schedules get their defaults (none
 //-- scheduled), so no save is required after updating.
+//-- Version 5 (extended a ninth time): the per-ring rfs synchronisation
+//-- intervals were appended at the end of the struct. Blobs of any earlier
+//-- size migrate on load: the three appended intervals take their documented
+//-- per-ring defaults (10, 60 and 360 minutes), so no save is required after
+//-- updating.
 #define LOGGER_SETTINGS_VERSION 5u
 #define LOGGER_SETTINGS_PROFILE_ID_MAX 32
 #define LOGGER_SETTINGS_COUNTRY_MAX 3
@@ -123,12 +128,16 @@ typedef enum
 #define LOGGER_SETTINGS_INTERVAL_MIN_S 2u
 #define LOGGER_SETTINGS_INTERVAL_MAX_S 600u
 
-//-- rfs synchronisation interval in minutes: the meter store commits its
-//-- staged ring records at least this often (one-minute snapshots coalesce
-//-- in the staging buffers, so only the synchronisation touches storage).
+//-- Per-ring rfs synchronisation intervals in minutes: the meter store
+//-- commits each ring's staged records at least this often (one-minute
+//-- snapshots coalesce in the staging buffers, so only the synchronisation
+//-- touches storage). Every ring shares the bounds; the defaults differ per
+//-- ring (the hours ring closes quickly, the months ring barely moves).
 #define LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES 1u
-#define LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES 60u
-#define LOGGER_SETTINGS_RFS_SYNC_DEFAULT_MINUTES 10u
+#define LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES 1440u
+#define LOGGER_SETTINGS_RFS_SYNC_HOURS_DEFAULT_MINUTES 10u
+#define LOGGER_SETTINGS_RFS_SYNC_DAYS_DEFAULT_MINUTES 60u
+#define LOGGER_SETTINGS_RFS_SYNC_MONTHS_DEFAULT_MINUTES 360u
 
 //-- TFT display time-out in minutes: the panel backlight goes off this many
 //-- minutes after the last physical button action on the board (an encoder
@@ -260,8 +269,9 @@ typedef struct
   //-- older blobs leave these at their defaults)
   //-- ------------------------------------------------------------------------
 
-  //-- Minutes between two rfs synchronisations (1 through 60). The store
-  //-- task commits the staged ring records at least this often.
+  //-- Minutes between two rfs synchronisations (1 through 60). Deprecated
+  //-- by the per-ring intervals below: kept for blob layout only, and the
+  //-- migration of older blobs seeds the three per-ring intervals from it.
   uint16_t rfsSyncIntervalMinutes;
 
   //-- Manual import (delivered, used) tariff prices in EUR per kWh for the
@@ -360,6 +370,18 @@ typedef struct
   //-- instant arrives the scheduled rate replaces the live price and the
   //-- schedule clears. The pricing engine only reads the live prices.
   loggerTariffSchedule tariffSchedules[LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT];
+
+  //-- ------------------------------------------------------------------------
+  //-- Per-ring rfs sync intervals (appended with the ninth version 5
+  //-- extension; older blobs leave these at the stored single interval)
+  //-- ------------------------------------------------------------------------
+
+  //-- Minutes between two synchronisations of each ring file: the store
+  //-- task commits the hours, days and months ring at their own interval
+  //-- (the single rfsSyncIntervalMinutes above no longer drives anything).
+  uint16_t rfsSyncHoursMinutes;
+  uint16_t rfsSyncDaysMinutes;
+  uint16_t rfsSyncMonthsMinutes;
 } loggerSettingsConfig;
 
 //-- Loads the stored configuration and validates it. Returns ESP_ERR_NOT_FOUND
@@ -397,7 +419,10 @@ uint8_t loggerSettingsApplyDueTariffSchedules(void);
 //-- [mbus] channel1 through channel4 (auto, disabled or a device type);
 //-- [mqtt] brokerUrl, brokerPort, user, password, topTopic, clientId,
 //-- subTopic and broadcastInterval; [network] hostname and fixedIpLastOctet;
-//-- [store] rfsSyncIntervalMinutes; [tariffs] dynamicTariffs, the five
+//-- [store] rfsSyncHoursMinutes, rfsSyncDaysMinutes and
+//-- rfsSyncMonthsMinutes (the legacy rfsSyncIntervalMinutes key is still
+//-- accepted on import and seeds the three rings that carry no key of their
+//-- own); [tariffs] dynamicTariffs, the five
 //-- manual prices and networkCostsPerMonth, plus one Scheduled/From pair
 //-- per price ("tariff1DeliveredScheduled"/"tariff1DeliveredFrom" and
 //-- friends): the rate that takes over at the "From" instant (local time

@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.3.11";
+static const char* PROG_VERSION = "v1.3.12";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1402,7 +1402,9 @@ static void tftDeviceInfo(loggerBoardDeviceInfo* out)
   {
     snprintf(out->hostname, sizeof out->hostname, "%s",
              (settings.hostname[0] != '\0') ? settings.hostname : LOGGER_HOSTNAME_DEFAULT);
-    out->rfsSyncIntervalMinutes = settings.rfsSyncIntervalMinutes;
+    out->rfsSyncHoursMinutes = settings.rfsSyncHoursMinutes;
+    out->rfsSyncDaysMinutes = settings.rfsSyncDaysMinutes;
+    out->rfsSyncMonthsMinutes = settings.rfsSyncMonthsMinutes;
     out->mqttBrokerConfigured = (settings.mqttBroker[0] != '\0');
   }
 

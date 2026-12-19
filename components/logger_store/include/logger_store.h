@@ -566,14 +566,16 @@ const char* loggerStoreMountPoint(void);
 //-- in that case.
 bool loggerStoreVolumeInfo(size_t* totalBytes, size_t* usedBytes);
 
-//-- Rough LittleFS wear inputs for the settings view's lifetime estimate of
-//-- the configured rfs synchronisation interval: the number of flash blocks
-//-- on the volume, the number of block-sized writes one synchronisation is
-//-- estimated to cause (staged slot images plus the file-system metadata
-//-- they commit) and the program/erase cycle rating of one flash block.
-//-- The estimate is deliberately pessimistic (uniform wear over all blocks
-//-- assumed); the SPA words it as an estimate. Returns false when the
-//-- volume is not mounted; the outputs stay untouched in that case.
+//-- Rough LittleFS wear inputs for the settings view's lifetime estimates of
+//-- the three configured per-ring rfs synchronisation intervals: the number
+//-- of flash blocks on the volume, the number of block-sized writes one
+//-- synchronisation of one ring is estimated to cause (staged slot images
+//-- plus the file-system metadata they commit) and the program/erase cycle
+//-- rating of one flash block. Every ring's estimate pairs its own interval
+//-- with the per-ring write figure. The estimate is deliberately pessimistic
+//-- (uniform wear over all blocks assumed); the SPA words it as an estimate.
+//-- Returns false when the volume is not mounted; the outputs stay untouched
+//-- in that case.
 bool loggerStoreRfsWearInfo(uint32_t* totalBlocks, uint32_t* blockWritesPerSync,
                             uint32_t* flashWriteCycles);
 

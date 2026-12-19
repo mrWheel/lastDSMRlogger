@@ -159,7 +159,9 @@ function bindElements()
                "inpMqttBroker", "inpMqttPort", "inpMqttUser", "inpMqttPassword", "inpMqttTopic",
                "inpMqttClientId", "inpMqttSubTopic",
                "inpMqttInterval", "inpHostname", "inpFixedIp",
-               "inpRfsSync", "rfsWearEstimate", "inpDynamicTariffs",
+               "inpRfsSyncHours", "rfsWearEstimateHours",
+               "inpRfsSyncDays", "rfsWearEstimateDays",
+               "inpRfsSyncMonths", "rfsWearEstimateMonths", "inpDynamicTariffs",
                "dynOffLabel", "dynOnLabel",
                "inpTariff1", "inpTariff2", "inpTariff1Export", "inpTariff2Export",
                "inpTariffGas", "inpNetworkCosts",
@@ -1919,7 +1921,7 @@ function rfsSyncBounds()
 
   return {
     min: Number.isFinite(choices.rfsSyncMin) ? choices.rfsSyncMin : 1,
-    max: Number.isFinite(choices.rfsSyncMax) ? choices.rfsSyncMax : 60
+    max: Number.isFinite(choices.rfsSyncMax) ? choices.rfsSyncMax : 1440
   };
 }
 
@@ -1957,12 +1959,12 @@ function clampDisplayTimeout()
   return minutes;
 }
 
-// Clamps the entered rfs sync interval to the published bounds, writes the
-// accepted value back into the field and refreshes the wear estimate.
-function clampRfsSync()
+// Clamps one entered per-ring rfs sync interval to the published bounds and
+// writes the accepted value back into its field.
+function clampRfsSync(input)
 {
   const bounds = rfsSyncBounds();
-  let minutes = parseInt(el.inpRfsSync.value, 10);
+  let minutes = parseInt(input.value, 10);
 
   if (!Number.isFinite(minutes) || (minutes < bounds.min))
   {
@@ -1974,45 +1976,58 @@ function clampRfsSync()
     minutes = bounds.max;
   }
 
-  el.inpRfsSync.value = String(minutes);
+  input.value = String(minutes);
   return minutes;
 }
 
-// Rough LittleFS lifetime estimate behind the sync interval field: one
-// synchronisation is estimated (from the device-published inputs) to cause
-// blockWritesPerSync block-sized writes, spread uniformly over the volume's
-// blocks, against the flash program/erase cycle rating. A deliberately
-// pessimistic figure, worded as the estimate it is.
+// The three per-ring rfs sync fields paired with their wear estimate spans.
+function rfsSyncFields()
+{
+  return [
+    { input: el.inpRfsSyncHours, estimate: el.rfsWearEstimateHours },
+    { input: el.inpRfsSyncDays, estimate: el.rfsWearEstimateDays },
+    { input: el.inpRfsSyncMonths, estimate: el.rfsWearEstimateMonths }
+  ];
+}
+
+// Rough LittleFS lifetime estimate behind each per-ring sync interval field:
+// one synchronisation of one ring is estimated (from the device-published
+// inputs) to cause blockWritesPerSync block-sized writes, spread uniformly
+// over the volume's blocks, against the flash program/erase cycle rating. A
+// deliberately pessimistic figure, worded as the estimate it is.
 function updateRfsWearEstimate()
 {
-  if (!el.rfsWearEstimate)
-  {
-    return;
-  }
-
   const choices = (state.config && state.config.choices) ? state.config.choices : {};
   const wear = choices.rfsWear;
 
-  if (!wear || !Number.isFinite(wear.totalBlocks) || (wear.totalBlocks <= 0) ||
-      !Number.isFinite(wear.blockWritesPerSync) || !Number.isFinite(wear.flashWriteCycles))
+  rfsSyncFields().forEach((entry) =>
   {
-    el.rfsWearEstimate.textContent = "";
-    return;
-  }
+    if (!entry.estimate)
+    {
+      return;
+    }
 
-  const minutes = clampRfsSync();
-  const syncsPerYear = (365 * 24 * 60) / minutes;
-  const cyclesPerBlockPerYear = (syncsPerYear * wear.blockWritesPerSync) / wear.totalBlocks;
-  const years = wear.flashWriteCycles / cyclesPerBlockPerYear;
+    if (!wear || !Number.isFinite(wear.totalBlocks) || (wear.totalBlocks <= 0) ||
+        !Number.isFinite(wear.blockWritesPerSync) || !Number.isFinite(wear.flashWriteCycles))
+    {
+      entry.estimate.textContent = "";
+      return;
+    }
 
-  if (!Number.isFinite(years) || (years <= 0))
-  {
-    el.rfsWearEstimate.textContent = "";
-    return;
-  }
+    const minutes = clampRfsSync(entry.input);
+    const syncsPerYear = (365 * 24 * 60) / minutes;
+    const cyclesPerBlockPerYear = (syncsPerYear * wear.blockWritesPerSync) / wear.totalBlocks;
+    const years = wear.flashWriteCycles / cyclesPerBlockPerYear;
 
-  const shown = (years >= 10) ? String(Math.round(years)) : years.toFixed(1);
-  el.rfsWearEstimate.textContent = "~ " + shown + " year LittleFS wear estimate";
+    if (!Number.isFinite(years) || (years <= 0))
+    {
+      entry.estimate.textContent = "";
+      return;
+    }
+
+    const shown = (years >= 10) ? String(Math.round(years)) : years.toFixed(1);
+    entry.estimate.textContent = "~ " + shown + " year LittleFS wear estimate";
+  });
 }
 
 // Clamps one manual tariff price to the device bounds and writes the
@@ -2216,11 +2231,15 @@ function renderSettings(message)
   el.inpHostname.value = (settings && settings.hostname) ? settings.hostname : "";
   el.inpFixedIp.value = (settings && settings.fixedIpLastOctet) ? String(settings.fixedIpLastOctet) : "0";
 
-  // Meter store and tariffs prefill from storage: the sync interval, the
-  // manual tariff prices (the import and export price of both energy
-  // tariffs and the gas price) and the dynamic tariffs switch.
-  el.inpRfsSync.value =
-      (settings && settings.rfsSyncIntervalMinutes) ? String(settings.rfsSyncIntervalMinutes) : "10";
+  // Meter store and tariffs prefill from storage: the three per-ring sync
+  // intervals, the manual tariff prices (the import and export price of both
+  // energy tariffs and the gas price) and the dynamic tariffs switch.
+  el.inpRfsSyncHours.value =
+      (settings && settings.rfsSyncHoursMinutes) ? String(settings.rfsSyncHoursMinutes) : "10";
+  el.inpRfsSyncDays.value =
+      (settings && settings.rfsSyncDaysMinutes) ? String(settings.rfsSyncDaysMinutes) : "60";
+  el.inpRfsSyncMonths.value =
+      (settings && settings.rfsSyncMonthsMinutes) ? String(settings.rfsSyncMonthsMinutes) : "360";
   el.inpTariff1.value =
       (settings && Number.isFinite(settings.tariff1ImportPricePerKwh)) ? String(settings.tariff1ImportPricePerKwh) : "0";
   el.inpTariff2.value =
@@ -2393,12 +2412,14 @@ function saveSettings(event)
 
   el.inpFixedIp.value = String(fixedIp);
 
-  // The rfs sync interval and the manual tariff prices (the import and
-  // export price of both energy tariffs and the gas price) are clamped to
-  // the published bounds; the wear estimate follows the value that will be
-  // applied. The switch position maps to the stored dynamicTariffsEnabled
-  // flag.
-  const rfsSyncMinutes = clampRfsSync();
+  // The three per-ring rfs sync intervals and the manual tariff prices (the
+  // import and export price of both energy tariffs and the gas price) are
+  // clamped to the published bounds; the wear estimates follow the values
+  // that will be applied. The switch position maps to the stored
+  // dynamicTariffsEnabled flag.
+  const rfsSyncHours = clampRfsSync(el.inpRfsSyncHours);
+  const rfsSyncDays = clampRfsSync(el.inpRfsSyncDays);
+  const rfsSyncMonths = clampRfsSync(el.inpRfsSyncMonths);
   updateRfsWearEstimate();
   const tariff1 = clampTariff(el.inpTariff1);
   const tariff2 = clampTariff(el.inpTariff2);
@@ -2481,7 +2502,9 @@ function saveSettings(event)
                "&mqttInterval=" + encodeURIComponent(mqttInterval) +
                "&hostname=" + encodeURIComponent(hostname) +
                "&fixedIp=" + encodeURIComponent(fixedIp) +
-               "&rfsSyncMinutes=" + encodeURIComponent(rfsSyncMinutes) +
+               "&rfsSyncHours=" + encodeURIComponent(rfsSyncHours) +
+               "&rfsSyncDays=" + encodeURIComponent(rfsSyncDays) +
+               "&rfsSyncMonths=" + encodeURIComponent(rfsSyncMonths) +
                "&tariff1=" + encodeURIComponent(tariff1) +
                "&tariff2=" + encodeURIComponent(tariff2) +
                "&tariff1Export=" + encodeURIComponent(tariff1Export) +
@@ -9147,7 +9170,10 @@ function boot()
   el.txPolarityToggle.addEventListener("change", updateTxPolarityLabels);
   el.displayBoardToggle.addEventListener("change", updateBoardModeLabels);
   el.displayRotationToggle.addEventListener("change", updateRotationLabels);
-  el.inpRfsSync.addEventListener("input", updateRfsWearEstimate);
+  rfsSyncFields().forEach((entry) =>
+  {
+    entry.input.addEventListener("input", updateRfsWearEstimate);
+  });
 
   // The settings section picker: one radio button per group shows only the
   // fields of that group; the Save button below the groups stays visible on

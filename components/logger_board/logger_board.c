@@ -1924,8 +1924,9 @@ static void drawSystemDevice2View(void)
 
   drawSystemField(&y, width, "Display Timeout", value);
 
-  snprintf(value, sizeof value, "%" PRIu16 " min", info.rfsSyncIntervalMinutes);
-  drawSystemField(&y, width, "Rfs Interval", value);
+  snprintf(value, sizeof value, "%" PRIu16 "/%" PRIu16 "/%" PRIu16 " min", info.rfsSyncHoursMinutes,
+           info.rfsSyncDaysMinutes, info.rfsSyncMonthsMinutes);
+  drawSystemField(&y, width, "Rfs Interval H/D/M", value);
 
   if (!info.contractInstalled)
   {

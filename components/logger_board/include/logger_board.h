@@ -210,18 +210,21 @@ void loggerBoardSetTariffGetter(loggerBoardTariffGetter getter);
 #define LOGGER_BOARD_HOSTNAME_MAX 33
 
 //-- The device facts of the SYSTEM INFO (Device) screen the board does not
-//-- own: the effective hostname, the rfs synchronisation interval in
-//-- minutes, the energy contract state (installed, and whether its active
-//-- revision prices any channel off the dynamic tariff feed) and the MQTT
-//-- broker state (broker configured, client connected). The board never
-//-- depends on the settings, contract or MQTT components, so the
-//-- application wires them together through this provider, like the tariff
-//-- getter above; without a provider the screen reads the facts as unknown
-//-- (no hostname, zero interval, no contract, MQTT off).
+//-- own: the effective hostname, the three per-ring rfs synchronisation
+//-- intervals in minutes (hours, days and months), the energy contract state
+//-- (installed, and whether its active revision prices any channel off the
+//-- dynamic tariff feed) and the MQTT broker state (broker configured,
+//-- client connected). The board never depends on the settings, contract or
+//-- MQTT components, so the application wires them together through this
+//-- provider, like the tariff getter above; without a provider the screen
+//-- reads the facts as unknown (no hostname, zero interval, no contract,
+//-- MQTT off).
 typedef struct
 {
   char hostname[LOGGER_BOARD_HOSTNAME_MAX];
-  uint16_t rfsSyncIntervalMinutes;
+  uint16_t rfsSyncHoursMinutes;
+  uint16_t rfsSyncDaysMinutes;
+  uint16_t rfsSyncMonthsMinutes;
   bool contractInstalled;
   bool contractDynamic; //-- an active channel plan prices off the tariff feed
   bool mqttBrokerConfigured;
