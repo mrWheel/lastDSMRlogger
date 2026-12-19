@@ -4228,34 +4228,24 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
   return true;
 }
 
-//-- Commits the staged records of all three rings to storage. A clean
-//-- handle performs no write and no sync.
-static void syncRings(uint64_t hourKey)
+//-- Commits the staged records of one ring to storage. A clean handle
+//-- performs no write and no sync. A ring with no open handle (its system
+//-- file was removed and its one-minute freeze runs, or a reopen keeps
+//-- failing) has nothing to commit.
+static void syncRing(loggerMeterRing_t ring)
 {
-  for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+  if (rings[ring].handle == NULL)
   {
-    //-- A ring with no open handle (its system file was removed and its
-    //-- one-minute freeze runs, or a reopen keeps failing) has nothing to
-    //-- commit; the other rings still do.
-    if (rings[ring].handle == NULL)
-    {
-      continue;
-    }
-
-    esp_err_t result = ringFileSync(rings[ring].handle);
-
-    if (result != ESP_OK)
-    {
-      LOGGER_LOGW(tag, "could not synchronize the %s ring: %s", rings[ring].name,
-                  esp_err_to_name(result));
-    }
+    return;
   }
 
-  LOGGER_LOGI(tag, "hour %08" PRIu64 ": all ring files synchronized", hourKey);
+  esp_err_t result = ringFileSync(rings[ring].handle);
 
-  //-- The verbose console hears the same news the serial log gets.
-  loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
-                            "store: all ring files synchronized (hour %08" PRIu64 ")", hourKey);
+  if (result != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "could not synchronize the %s ring: %s", rings[ring].name,
+                esp_err_to_name(result));
+  }
 }
 
 //-- --------------------------------------------------------------------------
@@ -4352,12 +4342,12 @@ static void storeTask(void* argument)
     return;
   }
 
-  //-- Time of the last synchronization and whether one has happened yet:
-  //-- the very first snapshot is synchronized immediately (the behaviour
-  //-- the old hour-change trigger gave), later ones at most once per
-  //-- configured rfs synchronisation interval.
-  uint64_t lastSyncMs = 0u;
-  bool syncedOnce = false;
+  //-- Time of the last synchronization of each ring and whether one has
+  //-- happened yet: the very first snapshot is synchronized immediately
+  //-- (the behaviour the old hour-change trigger gave), later ones at most
+  //-- once per that ring's configured rfs synchronisation interval.
+  uint64_t lastSyncMs[LOGGER_RING_COUNT] = {0u};
+  bool syncedOnce[LOGGER_RING_COUNT] = {false};
 
   for (;;)
   {
@@ -4449,43 +4439,80 @@ static void storeTask(void* argument)
       continue;
     }
 
-    //-- The interval is re-read with every snapshot so a saved change takes
+    //-- The intervals are re-read with every snapshot so a saved change takes
     //-- effect within one minute; an unusable stored value falls back to the
-    //-- documented default.
+    //-- documented default. Each ring synchronises at its own interval.
     loggerSettingsConfig settings;
 
     if (loggerSettingsLoad(&settings) != ESP_OK)
     {
       memset(&settings, 0, sizeof settings);
-      settings.rfsSyncIntervalMinutes = LOGGER_SETTINGS_RFS_SYNC_DEFAULT_MINUTES;
     }
 
-    if ((settings.rfsSyncIntervalMinutes < LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES) ||
-        (settings.rfsSyncIntervalMinutes > LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES))
+    const uint16_t storedIntervals[LOGGER_RING_COUNT] = {
+        settings.rfsSyncHoursMinutes, settings.rfsSyncDaysMinutes, settings.rfsSyncMonthsMinutes};
+    const uint16_t defaultIntervals[LOGGER_RING_COUNT] = {
+        LOGGER_SETTINGS_RFS_SYNC_HOURS_DEFAULT_MINUTES,
+        LOGGER_SETTINGS_RFS_SYNC_DAYS_DEFAULT_MINUTES,
+        LOGGER_SETTINGS_RFS_SYNC_MONTHS_DEFAULT_MINUTES};
+
+    uint64_t syncPeriodMs[LOGGER_RING_COUNT];
+
+    for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
     {
-      settings.rfsSyncIntervalMinutes = LOGGER_SETTINGS_RFS_SYNC_DEFAULT_MINUTES;
+      uint16_t minutes = storedIntervals[ring];
+
+      if ((minutes < LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES) ||
+          (minutes > LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES))
+      {
+        minutes = defaultIntervals[ring];
+      }
+
+      syncPeriodMs[ring] = (uint64_t)minutes * 60000u;
     }
 
     uint64_t nowMs = (uint64_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
-    uint64_t syncPeriodMs = (uint64_t)settings.rfsSyncIntervalMinutes * 60000u;
 
-    //-- A console sync overrides the interval timer; the commit below then
-    //-- restarts the interval from this moment (lastSyncMs is re-stamped).
+    //-- A console sync overrides the interval timers; the commits below then
+    //-- restart every ring's interval from this moment (lastSyncMs is
+    //-- re-stamped per ring).
     bool forcedSync = syncRequested;
     syncRequested = false;
 
-    if (syncedOnce && !forcedSync && ((nowMs - lastSyncMs) < syncPeriodMs))
+    uint32_t syncedCount = 0u;
+
+    for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
     {
-      continue;
+      if (rings[ring].handle == NULL)
+      {
+        continue;
+      }
+
+      if (syncedOnce[ring] && !forcedSync && ((nowMs - lastSyncMs[ring]) < syncPeriodMs[ring]))
+      {
+        continue;
+      }
+
+      syncRing(ring);
+      lastSyncMs[ring] = nowMs;
+      syncedOnce[ring] = true;
+      syncedCount++;
     }
 
-    syncRings(hourKey);
-    lastSyncMs = nowMs;
-    syncedOnce = true;
+    if (syncedCount > 0u)
+    {
+      LOGGER_LOGI(tag, "hour %08" PRIu64 ": %" PRIu32 " ring file(s) synchronized", hourKey,
+                  syncedCount);
+
+      //-- The verbose console hears the same news the serial log gets.
+      loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
+                                "store: %" PRIu32 " ring file(s) synchronized (hour %08" PRIu64 ")",
+                                syncedCount, hourKey);
+    }
 
     //-- The staged records have reached storage: release a waiter of the
     //-- console's restart (loggerStoreRequestSyncAndWait).
-    if (syncDoneSem != NULL)
+    if ((syncDoneSem != NULL) && ((syncedCount > 0u) || forcedSync))
     {
       xSemaphoreGive(syncDoneSem);
     }
@@ -4543,8 +4570,10 @@ bool loggerStoreRfsWearInfo(uint32_t* totalBlocks, uint32_t* blockWritesPerSync,
   }
 
   *totalBlocks = (uint32_t)(total / STORE_LITTLEFS_BLOCK_SIZE);
-  *blockWritesPerSync = (uint32_t)LOGGER_RING_COUNT *
-                        (STORE_SYNC_DATA_BLOCKS_PER_RING + STORE_SYNC_METADATA_BLOCKS_PER_RING);
+  //-- One synchronisation of one ring: every ring's wear estimate is computed
+  //-- from its own interval against this per-ring figure.
+  *blockWritesPerSync =
+      (uint32_t)(STORE_SYNC_DATA_BLOCKS_PER_RING + STORE_SYNC_METADATA_BLOCKS_PER_RING);
   *flashWriteCycles = STORE_FLASH_WRITE_CYCLES;
   return true;
 }

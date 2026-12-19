@@ -217,17 +217,28 @@
           </fieldset>
         </div>
 
-        <!-- Store: the rfs synchronisation interval commits the staged ring
-             records to the LittleFS volume; the span beside the field shows
-             the rough wear estimate for the entered value (computed by
-             app.js from the wear inputs in the config frame). -->
+        <!-- Store: the three per-ring rfs synchronisation intervals commit
+             the staged ring records to the LittleFS volume, each ring at its
+             own cadence; the span beside each field shows the rough wear
+             estimate for the entered value (computed by app.js from the wear
+             inputs in the config frame). -->
         <div class="settingsGroup" data-group="store" hidden>
           <fieldset class="iosGroup">
             <legend>Meter store</legend>
             <div class="iosRow">
-              <label for="inpRfsSync">rfs Sync Interval (minutes)</label>
-              <input id="inpRfsSync" type="number" min="1" max="60" step="1" value="10" inputmode="numeric">
-              <span id="rfsWearEstimate" class="wearEstimate"></span>
+              <label for="inpRfsSyncHours">rfs Sync Interval hours.rfs (minutes)</label>
+              <input id="inpRfsSyncHours" type="number" min="1" max="1440" step="1" value="10" inputmode="numeric">
+              <span id="rfsWearEstimateHours" class="wearEstimate"></span>
+            </div>
+            <div class="iosRow">
+              <label for="inpRfsSyncDays">rfs Sync Interval days.rfs (minutes)</label>
+              <input id="inpRfsSyncDays" type="number" min="1" max="1440" step="1" value="60" inputmode="numeric">
+              <span id="rfsWearEstimateDays" class="wearEstimate"></span>
+            </div>
+            <div class="iosRow">
+              <label for="inpRfsSyncMonths">rfs Sync Interval months.rfs (minutes)</label>
+              <input id="inpRfsSyncMonths" type="number" min="1" max="1440" step="1" value="360" inputmode="numeric">
+              <span id="rfsWearEstimateMonths" class="wearEstimate"></span>
             </div>
           </fieldset>
         </div>

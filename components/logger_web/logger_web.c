@@ -909,10 +909,12 @@ static void appendSettingsJson(stringBuilder* sb, const loggerSettingsConfig* co
   sbAppendJsonString(sb, config->hostname);
   sbAppendFmt(sb, ",\"fixedIpLastOctet\":%u", (unsigned)config->fixedIpLastOctet);
 
-  //-- Meter store and tariffs: the rfs synchronisation interval, the manual
-  //-- tariff prices (the import and export price of both energy tariffs and
-  //-- the gas price) and the dynamic tariffs switch.
-  sbAppendFmt(sb, ",\"rfsSyncIntervalMinutes\":%u", (unsigned)config->rfsSyncIntervalMinutes);
+  //-- Meter store and tariffs: the three per-ring rfs synchronisation
+  //-- intervals, the manual tariff prices (the import and export price of
+  //-- both energy tariffs and the gas price) and the dynamic tariffs switch.
+  sbAppendFmt(sb, ",\"rfsSyncHoursMinutes\":%u", (unsigned)config->rfsSyncHoursMinutes);
+  sbAppendFmt(sb, ",\"rfsSyncDaysMinutes\":%u", (unsigned)config->rfsSyncDaysMinutes);
+  sbAppendFmt(sb, ",\"rfsSyncMonthsMinutes\":%u", (unsigned)config->rfsSyncMonthsMinutes);
   sbAppendFmt(sb, ",\"tariff1ImportPricePerKwh\":%.5f", (double)config->tariff1ImportPricePerKwh);
   sbAppendFmt(sb, ",\"tariff2ImportPricePerKwh\":%.5f", (double)config->tariff2ImportPricePerKwh);
   sbAppendFmt(sb, ",\"tariff1ExportPricePerKwh\":%.5f", (double)config->tariff1ExportPricePerKwh);
@@ -1543,22 +1545,38 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
   candidate.fixedIpLastOctet =
       (uint8_t)((fixedOctet < 1) ? 0 : ((fixedOctet > 254) ? 254 : fixedOctet));
 
-  //-- The rfs synchronisation interval is clamped like the read interval:
-  //-- an unusable value becomes the documented default.
-  int rfsSyncMinutes = (int)LOGGER_SETTINGS_RFS_SYNC_DEFAULT_MINUTES;
-
-  if (formGet(body, "rfsSyncMinutes", text, sizeof text))
+  //-- The three per-ring rfs synchronisation intervals are clamped like the
+  //-- read interval: an unusable value becomes that ring's documented
+  //-- default (10, 60 and 360 minutes).
+  const struct
   {
-    rfsSyncMinutes = atoi(text);
-  }
+    const char* field;
+    uint16_t* target;
+    uint16_t defaultMinutes;
+  } ringSyncFields[] = {
+      {"rfsSyncHours", &candidate.rfsSyncHoursMinutes,
+       LOGGER_SETTINGS_RFS_SYNC_HOURS_DEFAULT_MINUTES},
+      {"rfsSyncDays", &candidate.rfsSyncDaysMinutes, LOGGER_SETTINGS_RFS_SYNC_DAYS_DEFAULT_MINUTES},
+      {"rfsSyncMonths", &candidate.rfsSyncMonthsMinutes,
+       LOGGER_SETTINGS_RFS_SYNC_MONTHS_DEFAULT_MINUTES}};
 
-  if ((rfsSyncMinutes < (int)LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES) ||
-      (rfsSyncMinutes > (int)LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES))
+  for (size_t index = 0u; index < (sizeof ringSyncFields / sizeof ringSyncFields[0]); index++)
   {
-    rfsSyncMinutes = (int)LOGGER_SETTINGS_RFS_SYNC_DEFAULT_MINUTES;
-  }
+    int minutes = (int)ringSyncFields[index].defaultMinutes;
 
-  candidate.rfsSyncIntervalMinutes = (uint16_t)rfsSyncMinutes;
+    if (formGet(body, ringSyncFields[index].field, text, sizeof text))
+    {
+      minutes = atoi(text);
+    }
+
+    if ((minutes < (int)LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES) ||
+        (minutes > (int)LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES))
+    {
+      minutes = (int)ringSyncFields[index].defaultMinutes;
+    }
+
+    *ringSyncFields[index].target = (uint16_t)minutes;
+  }
 
   //-- Manual tariff prices (the import and export price of both energy
   //-- tariffs and the gas price): an unusable value becomes 0.0 (out of
