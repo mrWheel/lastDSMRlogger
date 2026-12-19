@@ -2268,6 +2268,8 @@ function renderSettings(message)
     fillSelect(select, mbus.values, mbus.labels);
   });
 
+  const savedMbus = (settings && settings.mbus) || [];
+
   if (settings)
   {
     el.selCountry.value = settings.country;
@@ -2275,7 +2277,7 @@ function renderSettings(message)
 
     const channels = [el.selMbus1, el.selMbus2, el.selMbus3, el.selMbus4];
 
-    (settings.mbus || []).forEach((selection, index) =>
+    savedMbus.forEach((selection, index) =>
     {
       if (channels[index] && mbus.values.includes(selection))
       {
@@ -2287,6 +2289,18 @@ function renderSettings(message)
   {
     el.selCountry.value = (choices.countries && choices.countries[0]) || "NL";
     fillProfiles(el.selCountry.value, null);
+  }
+
+  //-- A device without a stored M-Bus selection defaults channel 1 to the
+  //-- gas meter: an Auto channel is never declared to the parser, so its
+  //-- readings are never decoded and gas logging would stay off until the
+  //-- operator sets the type by hand. A stored selection — an explicit Auto
+  //-- included — always round-trips unchanged.
+  const gasValue = "expected:gas";
+
+  if (!savedMbus[0] && mbus.values.includes(gasValue))
+  {
+    el.selMbus1.value = gasValue;
   }
 }
 
