@@ -7275,17 +7275,22 @@ function updateActualGraphTooltip()
                          Math.max(0, Math.floor((actualGraph.hoverX - layout.plotLeft) / layout.slot) -
                                        layout.firstSlot));
   const record = layout.records[index];
-  const used = Array.isArray(record.used) ? record.used : [];
-  const returned = Array.isArray(record.returned) ? record.returned : [];
-  const body = [];
   const inGasPanel = (actualGraph.hoverY >= layout.panelSplitY);
+  const timeText = record.time || "--:--:--";
+  let tipText;
 
   if (inGasPanel)
   {
-    body.push("gas  m³/h  " + (record.gas || 0).toFixed(3));
+    //-- The gas chip carries the gas trace's value and the window's start
+    // time only: the electricity consumption stays out of it (issue #92).
+    tipText = "gas  m³/h  " + (record.gas || 0).toFixed(3) + "   " + timeText;
   }
   else
   {
+    const used = Array.isArray(record.used) ? record.used : [];
+    const returned = Array.isArray(record.returned) ? record.returned : [];
+    const body = [];
+
     // The energy panel reads both directions at once (issue #82): the
     // Import line and the Export line of the window, each listing the
     // phases the checkboxes keep visible with the window's energy in Wh; a
@@ -7322,35 +7327,36 @@ function updateActualGraphTooltip()
     {
       body.push("Export Wh  " + returnedParts.join("  "));
     }
-  }
 
-  //-- The first line (issues #77 and #82): the window's total Import +
-  // Export energy left aligned — the sum of the phases the checkboxes keep
-  // visible — with the window's start time right aligned on that same
-  // line, over the Import and the Export lines below.
-  let usedSum = 0;
-  let returnedSum = 0;
+    //-- The first line (issues #77 and #82): the window's total Import +
+    // Export energy left aligned — the sum of the phases the checkboxes keep
+    // visible — with the window's start time right aligned on that same
+    // line, over the Import and the Export lines below.
+    let usedSum = 0;
+    let returnedSum = 0;
 
-  for (let phase = 0; phase < 3; phase++)
-  {
-    if (layout.visible.used[phase])
+    for (let phase = 0; phase < 3; phase++)
     {
-      usedSum += Math.max(0, used[phase] || 0);
+      if (layout.visible.used[phase])
+      {
+        usedSum += Math.max(0, used[phase] || 0);
+      }
+
+      if (layout.visible.returned[phase])
+      {
+        returnedSum += Math.max(0, returned[phase] || 0);
+      }
     }
 
-    if (layout.visible.returned[phase])
-    {
-      returnedSum += Math.max(0, returned[phase] || 0);
-    }
+    const totalText = (usedSum + returnedSum).toFixed(1) + " Wh";
+    const headWidth = Math.max((body.length > 0) ? body[0].length : 0,
+                               totalText.length + timeText.length + 1);
+    const head = totalText + " ".repeat(headWidth - totalText.length - timeText.length) + timeText;
+
+    tipText = [head].concat(body).join("\n");
   }
 
-  const totalText = (usedSum + returnedSum).toFixed(1) + " Wh";
-  const timeText = record.time || "--:--:--";
-  const headWidth = Math.max((body.length > 0) ? body[0].length : 0,
-                             totalText.length + timeText.length + 1);
-  const head = totalText + " ".repeat(headWidth - totalText.length - timeText.length) + timeText;
-
-  tip.textContent = [head].concat(body).join("\n");
+  tip.textContent = tipText;
   tip.hidden = false;
 
   const centre = layout.plotLeft + (layout.firstSlot + index + 0.5) * layout.slot;
