@@ -221,6 +221,29 @@ static volatile esp_err_t systemRemoveOutcome;
 //-- frame the wait already gave up on.
 static char systemRemoveReason[160];
 
+//-- Ring file upload (the API's complete-file replacement, issue #93):
+//-- ringUploadPending names a request the store task picks up between two
+//-- snapshots (the wake semaphore pulls the task out of its minute sleep),
+//-- ringUploadRing / ringUploadData / ringUploadLength carry the uploaded
+//-- bytes (a heap copy the store task frees when it answers), ringUploadDoneSem
+//-- releases the waiting HTTP handler and ringUploadRecords / ringUploadReason
+//-- carry the answer. One web control slot serves the upload, so one request
+//-- at a time is enough.
+#define STORE_UPLOAD_MAX_BYTES 16384u
+static volatile bool ringUploadPending = false;
+static volatile loggerMeterRing_t ringUploadRing;
+static char* ringUploadData;
+static size_t ringUploadLength;
+static SemaphoreHandle_t ringUploadDoneSem;
+static volatile esp_err_t ringUploadOutcome;
+static uint32_t ringUploadRecords;
+static char ringUploadReason[224];
+
+//-- The bound the upload waits for the store task's answer: the publication
+//-- itself waits up to 60 s for the store writer locks (an editor Save or
+//-- an import in flight), plus the write, the verification and the rename.
+#define RING_UPLOAD_TIMEOUT_MS 90000u
+
 //-- The one-minute write freeze a removed ring file gets: until the
 //-- deadline the store neither reopens nor commits that ring, so the
 //-- operator can upload a replacement over the SMB share. The deadline
@@ -4334,6 +4357,215 @@ static esp_err_t runSystemRemove(loggerMeterRing_t ring)
   return ESP_OK;
 }
 
+//-- --------------------------------------------------------------------------
+//-- Ring file upload (the API's complete-file replacement, issue #93)
+//-- --------------------------------------------------------------------------
+
+//-- Writes the failure detail of a ring upload into the fixed reason buffer
+//-- the waiting HTTP handler reads when the store task answers.
+static void uploadFail(const char* fmt, ...)
+{
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(ringUploadReason, sizeof ringUploadReason, fmt, args);
+  va_end(args);
+}
+
+//-- Validates and publishes one uploaded complete ring file. The bytes go
+//-- down beside the live file, the library opens them as a ring of this
+//-- ring's schema, record size and capacity and walks every record (the
+//-- component checks the per-record CRCs while reading), and only then the
+//-- publication swaps the files through the same journal/backup rename
+//-- dance an editor Save uses: close the live handle, move the live file
+//-- aside, move the uploaded file in, reopen; every failure restores the
+//-- old ring. Runs under the editor locks so no walk or import meets the
+//-- closing handle.
+static esp_err_t publishUploadedRing(MeterRing* active, const char* data, size_t length,
+                                     uint32_t* outRecords)
+{
+  if (!storeTakeLocks(pdMS_TO_TICKS(60000)))
+  {
+    uploadFail("another store writer (an editor Save or an import) is still running; try again");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  char uploadPath[EDITOR_PATH_BYTES];
+  char backupPath[EDITOR_PATH_BYTES];
+  snprintf(uploadPath, sizeof uploadPath, "%s.upload.tmp", active->path);
+  snprintf(backupPath, sizeof backupPath, "%s%s", active->path, EDITOR_BACKUP_SUFFIX);
+
+  (void)unlink(uploadPath);
+
+  FILE* file = fopen(uploadPath, "wb");
+
+  if (file == NULL)
+  {
+    uploadFail("the uploaded file could not be written to the volume (errno %d)", errno);
+    storeReleaseLocks();
+    return ESP_FAIL;
+  }
+
+  size_t written = fwrite(data, 1, length, file);
+  bool flushed = (written == length) && (fflush(file) == 0) && (fclose(file) == 0);
+
+  if (!flushed)
+  {
+    (void)unlink(uploadPath);
+    uploadFail("the uploaded file could not be written to the volume");
+    storeReleaseLocks();
+    return ESP_FAIL;
+  }
+
+  //-- Open the uploaded bytes as a ring of this ring's schema and record
+  //-- size: a foreign or damaged file fails here.
+  ringFileOpenConfig_t openConfig;
+  memset(&openConfig, 0, sizeof openConfig);
+  openConfig.expectedSchemaId = active->schemaId;
+  openConfig.expectedRecordSize = sizeof(loggerMeterRecord);
+  openConfig.readOnly = true;
+
+  ringFileHandle_t* uploaded = NULL;
+  esp_err_t result = ringFileOpen(uploadPath, &openConfig, &uploaded);
+
+  if (result != ESP_OK)
+  {
+    //-- The bytes do not open as a ring of this ring's schema and record
+    //-- size: that is invalid input (a client error), not storage trouble.
+    (void)unlink(uploadPath);
+    uploadFail("the uploaded file is not a %s ring file (schema or record size)", active->name);
+    storeReleaseLocks();
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  ringFileInfo_t info;
+  memset(&info, 0, sizeof info);
+  bool verifiedOk = (ringFileGetInfo(uploaded, &info) == ESP_OK) &&
+                    (info.capacity == active->maxRecords) && (info.count <= info.capacity);
+
+  if (verifiedOk)
+  {
+    //-- Walk every record so a corrupted payload is caught before the
+    //-- publication (the component verifies the per-record CRCs while
+    //-- reading).
+    MeterRingEntry entry;
+    ringFileIterator_t iterator;
+    memset(&entry, 0, sizeof entry);
+    memset(&iterator, 0, sizeof iterator);
+
+    result = ringFileIteratorBegin(uploaded, &iterator, RING_FILE_ITER_NEWEST, NULL, &entry);
+    uint32_t walked = 0u;
+
+    while ((result == ESP_OK) && (walked < info.count))
+    {
+      result = ringFileIteratorPrevious(uploaded, &iterator, &entry);
+      walked++;
+    }
+
+    verifiedOk =
+        (walked == info.count) && ((result == RING_FILE_STORE_ERR_ITER_END) || (result == ESP_OK));
+  }
+
+  ringFileClose(uploaded);
+
+  if (!verifiedOk)
+  {
+    (void)unlink(uploadPath);
+    uploadFail("the uploaded file does not verify as a %s ring (schema, capacity or records)",
+               active->name);
+    storeReleaseLocks();
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  //-- The publication: close the live handle so littlefs lets both files
+  //-- go, move the live file aside, move the uploaded file in, reopen.
+  (void)ringFileSync(active->handle);
+  ringFileClose(active->handle);
+  active->handle = NULL;
+
+  (void)unlink(backupPath);
+  result = rename(active->path, backupPath);
+
+  if (result != 0)
+  {
+    openMeterRing(active);
+    storeReleaseLocks();
+    uploadFail("the live ring could not be moved aside (errno %d): the old ring stays in place",
+               errno);
+    return ESP_FAIL;
+  }
+
+  result = rename(uploadPath, active->path);
+
+  if (result != 0)
+  {
+    (void)rename(backupPath, active->path);
+    openMeterRing(active);
+    storeReleaseLocks();
+    uploadFail("the uploaded ring could not be published (errno %d): the old ring was restored",
+               errno);
+    return ESP_FAIL;
+  }
+
+  if (!openMeterRing(active))
+  {
+    (void)unlink(active->path);
+    (void)rename(backupPath, active->path);
+    (void)openMeterRing(active);
+    storeReleaseLocks();
+    uploadFail("the uploaded ring could not be opened after the swap: the old ring was restored");
+    return ESP_FAIL;
+  }
+
+  (void)unlink(backupPath);
+  *outRecords = info.count;
+  storeReleaseLocks();
+  return ESP_OK;
+}
+
+//-- The ring upload on the store task between two snapshots: the checks the
+//-- caller could not make (the ring open), the write and the publication,
+//-- then the heap copy of the uploaded bytes is released either way.
+static esp_err_t runRingUpload(void)
+{
+  loggerMeterRing_t ring = ringUploadRing;
+  MeterRing* active = &rings[ring];
+  const char* data = ringUploadData;
+  size_t length = ringUploadLength;
+  uint32_t records = 0u;
+  esp_err_t outcome;
+
+  if (active->handle == NULL)
+  {
+    uploadFail("the ring file is not open (the store is not running)");
+    outcome = ESP_ERR_INVALID_STATE;
+  }
+  else if ((length == 0u) || (length > STORE_UPLOAD_MAX_BYTES))
+  {
+    uploadFail("the uploaded file is empty or exceeds the upload bound");
+    outcome = ESP_ERR_INVALID_SIZE;
+  }
+  else
+  {
+    outcome = publishUploadedRing(active, data, length, &records);
+  }
+
+  if (outcome == ESP_OK)
+  {
+    ringUploadRecords = records;
+
+    LOGGER_LOGI(tag, "ring file upload published the %s ring: %" PRIu32 " record(s)", active->name,
+                records);
+    loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
+                              "store: ring file upload replaced the %s ring (%" PRIu32
+                              " record(s))",
+                              active->name, records);
+  }
+
+  free((void*)data);
+  ringUploadData = NULL;
+  return outcome;
+}
+
 static void storeTask(void* argument)
 {
   (void)argument;
@@ -4389,6 +4621,20 @@ static void storeTask(void* argument)
       if (systemRemoveDoneSem != NULL)
       {
         xSemaphoreGive(systemRemoveDoneSem);
+      }
+    }
+
+    //-- The ring file upload (the API's complete-file replacement): the
+    //-- store task validates and publishes the uploaded bytes as one
+    //-- transaction; the waiting HTTP handler is released with the outcome.
+    if (ringUploadPending)
+    {
+      ringUploadPending = false;
+      ringUploadOutcome = runRingUpload();
+
+      if (ringUploadDoneSem != NULL)
+      {
+        xSemaphoreGive(ringUploadDoneSem);
       }
     }
 
@@ -4684,6 +4930,20 @@ esp_err_t loggerStoreInit(void)
     }
   }
 
+  //-- The completion token of a ring file upload (created once, kept for
+  //-- life): the store task gives it once the waiting HTTP handler's upload
+  //-- has run, whatever its outcome.
+  if (ringUploadDoneSem == NULL)
+  {
+    ringUploadDoneSem = xSemaphoreCreateBinary();
+
+    if (ringUploadDoneSem == NULL)
+    {
+      LOGGER_LOGE(tag, "could not create the store ring-upload semaphore");
+      return ESP_ERR_NO_MEM;
+    }
+  }
+
   //-- The editor transaction guards and the Save job queue (created once,
   //-- kept for life; see the RFS history editor section).
   if (storeAccessMutex == NULL)
@@ -4838,6 +5098,86 @@ esp_err_t loggerStoreRemoveSystemFile(const char* fileName, char* outReason, siz
   }
 
   return systemRemoveOutcome;
+}
+
+esp_err_t loggerStoreUploadRingFile(loggerMeterRing_t ring, const char* data, size_t length,
+                                    uint32_t* outRecords, char* outReason, size_t reasonSize)
+{
+  if ((data == NULL) || (length == 0u) || ((outReason != NULL) && (reasonSize == 0u)))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if ((ring >= LOGGER_RING_COUNT) || (storeWakeSem == NULL) || (ringUploadDoneSem == NULL) ||
+      (rings[ring].handle == NULL) || (!volumeMounted))
+  {
+    if (outReason != NULL)
+    {
+      snprintf(outReason, reasonSize, "the meter store is not running with the ring file open");
+    }
+
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  if (length > STORE_UPLOAD_MAX_BYTES)
+  {
+    if (outReason != NULL)
+    {
+      snprintf(outReason, reasonSize, "the uploaded file exceeds the upload bound");
+    }
+
+    return ESP_ERR_INVALID_SIZE;
+  }
+
+  //-- The heap copy of the uploaded bytes: the store task frees it when it
+  //-- has run the upload, whatever its outcome. A wait that gave up must
+  //-- not free it (the task would free it twice later).
+  char* copy = (char*)malloc(length);
+
+  if (copy == NULL)
+  {
+    if (outReason != NULL)
+    {
+      snprintf(outReason, reasonSize, "out of memory");
+    }
+
+    return ESP_ERR_NO_MEM;
+  }
+
+  memcpy(copy, data, length);
+
+  //-- Drop a token an earlier upload may have left behind: only an upload
+  //-- completing from this moment on may release the wait below.
+  xSemaphoreTake(ringUploadDoneSem, 0);
+
+  ringUploadReason[0] = '\0';
+  ringUploadRing = ring;
+  ringUploadData = copy;
+  ringUploadLength = length;
+  ringUploadPending = true;
+  xSemaphoreGive(storeWakeSem);
+
+  if (xSemaphoreTake(ringUploadDoneSem, pdMS_TO_TICKS(RING_UPLOAD_TIMEOUT_MS)) != pdTRUE)
+  {
+    if (outReason != NULL)
+    {
+      snprintf(outReason, reasonSize, "the store task did not answer the upload in time");
+    }
+
+    return ESP_ERR_TIMEOUT;
+  }
+
+  if (outReason != NULL)
+  {
+    snprintf(outReason, reasonSize, "%s", ringUploadReason);
+  }
+
+  if (outRecords != NULL)
+  {
+    *outRecords = ringUploadRecords;
+  }
+
+  return ringUploadOutcome;
 }
 
 //-- The bound the open-period correction waits for a commit, the same bound
