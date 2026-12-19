@@ -4445,10 +4445,26 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
   if (strcmp(command, "sync") == 0)
   {
-    //-- The first step of the SPA [Restart] flow (and the telnet sync
-    //-- command's behaviour on the web side): commit all three ring files
-    //-- now and answer whether the commit completed, so the popup can name
-    //-- the result before it asks for the reboot.
+    //-- The SPA [Sync] flow names one ring per press of its per-file popup;
+    //-- that request commits this single ring now. The plain request (the
+    //-- first step of the [Restart] flow and the telnet sync command's
+    //-- behaviour on the web side) commits all three ring files at once.
+    char ringName[16];
+    loggerMeterRing_t syncRing;
+
+    if (formGet(body, "ring", ringName, sizeof ringName) &&
+        loggerStoreRingFromName(ringName, &syncRing))
+    {
+      bool synced = loggerStoreSyncRingAndWait(syncRing, WEB_RESTART_SYNC_TIMEOUT_MS);
+      char reply[160];
+
+      snprintf(reply, sizeof reply, "{\"type\":\"sync\",\"ok\":%s,\"ring\":\"%s\"%s}",
+               synced ? "true" : "false", ringName,
+               synced ? "" : ",\"error\":\"the meter store did not confirm in time\"");
+      wsSendReply(req, reply);
+      return;
+    }
+
     bool synced = loggerStoreRequestSyncAndWait(WEB_RESTART_SYNC_TIMEOUT_MS);
 
     wsSendReply(req, synced ? "{\"type\":\"sync\",\"ok\":true}"

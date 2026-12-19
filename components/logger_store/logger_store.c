@@ -178,6 +178,9 @@ static uint64_t pricingPeriodKey[LOGGER_RING_COUNT];
 //-- lands at once instead of on the next minute boundary.
 static SemaphoreHandle_t storeWakeSem;
 static volatile bool syncRequested = false;
+//-- The ring a ring-scoped sync request forces (-1: no ring-scoped request
+//-- pending; the plain request above commits every ring).
+static volatile int8_t syncForcedRing = -1;
 
 //-- Completion token of a synchronisation (the console's restart waits on
 //-- it): the store task gives it after every commit of all three rings, so
@@ -4475,9 +4478,11 @@ static void storeTask(void* argument)
 
     //-- A console sync overrides the interval timers; the commits below then
     //-- restart every ring's interval from this moment (lastSyncMs is
-    //-- re-stamped per ring).
+    //-- re-stamped per ring). A ring-scoped request forces only its ring.
     bool forcedSync = syncRequested;
     syncRequested = false;
+    int8_t forcedRing = syncForcedRing;
+    syncForcedRing = -1;
 
     uint32_t syncedCount = 0u;
 
@@ -4488,7 +4493,10 @@ static void storeTask(void* argument)
         continue;
       }
 
-      if (syncedOnce[ring] && !forcedSync && ((nowMs - lastSyncMs[ring]) < syncPeriodMs[ring]))
+      bool ringForced = (forcedRing == (int8_t)ring);
+
+      if (syncedOnce[ring] && !forcedSync && !ringForced &&
+          ((nowMs - lastSyncMs[ring]) < syncPeriodMs[ring]))
       {
         continue;
       }
@@ -4511,8 +4519,9 @@ static void storeTask(void* argument)
     }
 
     //-- The staged records have reached storage: release a waiter of the
-    //-- console's restart (loggerStoreRequestSyncAndWait).
-    if ((syncDoneSem != NULL) && ((syncedCount > 0u) || forcedSync))
+    //-- console's restart (loggerStoreRequestSyncAndWait) or of the
+    //-- ring-scoped sync (loggerStoreSyncRingAndWait).
+    if ((syncDoneSem != NULL) && ((syncedCount > 0u) || forcedSync || (forcedRing >= 0)))
     {
       xSemaphoreGive(syncDoneSem);
     }
@@ -4758,6 +4767,26 @@ bool loggerStoreRequestSyncAndWait(uint32_t timeoutMs)
   //-- rings; the token arrives when that commit has completed. A store task
   //-- that cannot deliver (wall clock not synchronised yet) only costs the
   //-- caller the timeout.
+  return (xSemaphoreTake(syncDoneSem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
+}
+
+bool loggerStoreSyncRingAndWait(loggerMeterRing_t ring, uint32_t timeoutMs)
+{
+  if ((ring >= LOGGER_RING_COUNT) || (storeWakeSem == NULL) || (syncDoneSem == NULL) ||
+      (!volumeMounted))
+  {
+    return false;
+  }
+
+  //-- Drop a token an earlier commit may have left behind: only a commit
+  //-- completing from this moment on may release the wait below.
+  xSemaphoreTake(syncDoneSem, 0);
+
+  //-- The ring-scoped force wakes the store task; the pass commits this one
+  //-- ring (the other rings keep their own intervals) and gives the token.
+  syncForcedRing = (int8_t)ring;
+  xSemaphoreGive(storeWakeSem);
+
   return (xSemaphoreTake(syncDoneSem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
 }
 

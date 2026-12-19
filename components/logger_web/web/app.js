@@ -69,6 +69,10 @@ const state =
   // the reboot command on its way (see startRestartFlow).
   restartSyncPending: false,
   restartSent: false,
+  // The [Sync] flow of the system bar: syncFlowRing names the ring file whose
+  // sync answer is awaited ("" when no sync walk runs); each answer lifts
+  // that file's popup and moves on to the next ring (see startSyncFlow).
+  syncFlowRing: "",
   lastStatus: null,
   powerLastSeq: null,
   powerHistory: [],
@@ -334,8 +338,10 @@ function wsConnect()
     //-- The restart popup only lives while the link holds: a closing socket
     // (the reboot itself, or a network blip) retires it and re-arms its
     // button; the reconnect loop below takes the page back when the device
-    // is up again.
+    // is up again. The [Sync] walk retires with it (its popup already lifted
+    // with the overlays above), so a blip never leaves the walk half-run.
     closeRestartModal();
+    state.syncFlowRing = "";
 
     // Control was taken over (or the socket was closed right after the
     // takeover message): the popup owns the screen now and auto-reconnect
@@ -553,11 +559,24 @@ function startRestartFlow()
   wsSend("cmd=sync");
 }
 
-// The sync answer of the restart flow opens the popup: its text names
-// whether the ring files reached storage, and the [Are you sure] button
-// now asks for the reboot.
+// The sync answer of the [Sync] walk or of the restart flow: the walk
+// consumes the answer of the ring file it named (its popup lifts and the
+// walk moves on), the restart flow's plain answer opens the popup with the
+// [Are you sure] button.
 function handleSyncResult(message)
 {
+  if (state.syncFlowRing !== "")
+  {
+    //-- Only the answer of the ring this walk awaits moves it on; an
+    // unrelated sync answer (the restart flow's plain request) stays out.
+    if (message.ring === state.syncFlowRing)
+    {
+      advanceSyncFlow(message);
+    }
+
+    return;
+  }
+
   if (!state.restartSyncPending)
   {
     return;
@@ -596,6 +615,75 @@ function closeRestartModal()
   state.restartSyncPending = false;
   state.restartSent = false;
   el.restartConfirm.disabled = false;
+}
+
+//-- --------------------------------------------------------------------------
+//-- Sync flow (the [Sync] button of the system bar)
+//-- --------------------------------------------------------------------------
+//
+// The button synchronises the three ring files one after another: each file
+// gets its own request (cmd=sync&ring=<file>) and its own popup naming that
+// file, which lifts when the device's answer for it lands. The walk moves on
+// with the next ring and ends after the last one with the result on the
+// status line; a file the store cannot confirm stops the walk and names it.
+// A closing socket retires the walk (the popup rides with the other
+// overlays), so a blip never leaves a popup standing.
+
+const SYNC_FLOW_RINGS = ["hours", "days", "months"];
+
+function startSyncFlow()
+{
+  if (!state.wsReady)
+  {
+    el.statusStrip.textContent = "Not connected to the logger — the [Sync] button needs the web link.";
+    return;
+  }
+
+  showSyncPopup(SYNC_FLOW_RINGS[0]);
+  wsSend("cmd=sync&ring=" + SYNC_FLOW_RINGS[0]);
+}
+
+// Shows the per-file sync popup: the heading names the action, the body the
+// ring file being synchronized right now.
+function showSyncPopup(ring)
+{
+  state.syncFlowRing = ring;
+  showScreenLoading("Synchronising " + ring + ".rfs ...", "Syncing the ring files ...");
+  el.statusStrip.textContent = "Synchronising " + ring + ".rfs ...";
+}
+
+// Ends the [Sync] walk: the popup lifts and the status line carries the
+// result (or the failure that stopped the walk).
+function endSyncFlow(text)
+{
+  state.syncFlowRing = "";
+  hideWaitingOverlay();
+  el.statusStrip.textContent = text;
+}
+
+// The answer of the ring file the walk awaits: a confirmed file lifts its
+// popup and moves the walk on to the next ring (the walk ends after the
+// last one); a refused file stops the walk and names it on the status line.
+function advanceSyncFlow(message)
+{
+  const done = state.syncFlowRing;
+
+  if (!message.ok)
+  {
+    endSyncFlow(done + ".rfs could not be synchronized (is the meter store running?).");
+    return;
+  }
+
+  const next = SYNC_FLOW_RINGS[SYNC_FLOW_RINGS.indexOf(done) + 1];
+
+  if (next === undefined)
+  {
+    endSyncFlow("The ring files are synchronized.");
+    return;
+  }
+
+  showSyncPopup(next);
+  wsSend("cmd=sync&ring=" + next);
 }
 
 function handleRawFrame(buffer)
@@ -9017,12 +9105,21 @@ function buildTabBar()
     tabButtons[view.id] = button;
   });
 
-  //-- The [Restart] button rides the system bar (just before [Back]): it
-  // synchronises the ring files and then asks for the reboot confirmation
-  // in the popup (see startRestartFlow). It is an action, not a view, so it
-  // carries no tab role and never joins the tab map.
+  //-- The [Sync] and [Restart] buttons ride the system bar ([Sync] between
+  // the last view and [Restart], [Restart] just before [Back]): [Sync] walks
+  // the three ring files one by one behind a popup per file (see
+  // startSyncFlow), [Restart] synchronises the ring files and then asks for
+  // the reboot confirmation in the popup (see startRestartFlow). They are
+  // actions, not views, so they carry no tab role and never join the tab map.
   if (state.bar === "system")
   {
+    const syncButton = document.createElement("button");
+    syncButton.type = "button";
+    syncButton.className = "tab";
+    syncButton.textContent = "Sync";
+    syncButton.addEventListener("click", startSyncFlow);
+    el.tabBar.appendChild(syncButton);
+
     const restartButton = document.createElement("button");
     restartButton.type = "button";
     restartButton.className = "tab";
