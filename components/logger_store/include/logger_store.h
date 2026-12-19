@@ -560,6 +560,25 @@ bool loggerStoreIsSystemFile(const char* fileName);
 //-- receives a human-readable failure detail.
 esp_err_t loggerStoreRemoveSystemFile(const char* fileName, char* outReason, size_t reasonSize);
 
+//-- Replaces one ring file with an uploaded complete copy (issue #93): the
+//-- bytes are the whole ring file as another device's volume carries it,
+//-- not row edits. The store task writes them beside the live file, opens
+//-- and verifies them as a ring of this ring's schema, record size and
+//-- capacity (walking every record, the component checks the per-record
+//-- CRCs while reading), and only then publishes them through the same
+//-- journal/backup rename dance an editor Save uses, so an interrupted
+//-- upload leaves the old ring in place. The published ring reopens with
+//-- its records; the open period continues from the next snapshot like any
+//-- replaced ring. Blocks until the store task has answered (bounded at
+//-- 90 s). Returns ESP_OK on success, ESP_ERR_INVALID_ARG for an empty,
+//-- oversized or non-verifying file, ESP_ERR_INVALID_STATE when the store
+//-- is not running, the ring is not open or another store writer holds the
+//-- locks, and ESP_ERR_TIMEOUT when the store task did not answer in time.
+//-- outRecords (optional) receives the record count of the published file;
+//-- outReason (optional) receives a human-readable failure detail.
+esp_err_t loggerStoreUploadRingFile(loggerMeterRing_t ring, const char* data, size_t length,
+                                    uint32_t* outRecords, char* outReason, size_t reasonSize);
+
 //-- VFS mount point of the LittleFS storage volume, published for the SMB
 //-- network share (the component exposes an already mounted VFS path and
 //-- the store task owns this mount). Returns the absolute mount point while

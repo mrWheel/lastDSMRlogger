@@ -131,6 +131,11 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- edit bound. Both travel as heap buffers of their own.
 #define WEB_RINGEDIT_JSON_BYTES (40u * 1024u)
 #define WEB_RINGEDIT_BODY_MAX (20u * 1024u)
+//-- The ring file upload (issue #93) carries a complete ring file as the
+//-- raw request body: the fullest ring file today is the hours ring at a
+//-- few kilobytes, the bound leaves headroom above it and above any
+//-- capacity the rings may grow to.
+#define WEB_RINGUPLOAD_BODY_MAX (16u * 1024u)
 
 //-- Result codes from the ring library up from this value (its documented
 //-- error base) are storage trouble: the editor answers those as 500.
@@ -3112,6 +3117,80 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
   return sendJson(req, "{\"ok\":true}");
 }
 
+//-- ------------------------------------------------------------------------
+//-- v3 API: ring file upload (the complete-file replacement, issue #93)
+//-- ------------------------------------------------------------------------
+
+//-- Replaces one ring file with an uploaded complete copy: the raw request
+//-- body is the whole .rfs file as another device's volume carries it (not
+//-- row edits — the editor POST above applies pinned row edits only), and
+//-- ?ring= names the ring file to replace. The store task validates the
+//-- bytes as a ring of the selected ring's schema and publishes them as one
+//-- transaction; the answer names the ring and its record count.
+static esp_err_t handleRingUploadPost(httpd_req_t* req)
+{
+  int contentLength = req->content_len;
+
+  if ((contentLength <= 0) || (contentLength > WEB_RINGUPLOAD_BODY_MAX))
+  {
+    return sendError(req, 400,
+                     (contentLength <= 0) ? "missing file body" : "the upload exceeds the bound");
+  }
+
+  loggerMeterRing_t ring = LOGGER_RING_HOURS;
+  const char* query = strchr(req->uri, '?');
+
+  if ((query == NULL) || !ringFromParameters(query + 1, &ring))
+  {
+    return sendError(req, 400, "the upload needs ?ring=<hours|days|months>");
+  }
+
+  char* body = webAllocate((size_t)contentLength + 1u);
+
+  if (body == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  int received = 0;
+
+  while (received < contentLength)
+  {
+    int chunk = httpd_req_recv(req, body + received, (size_t)(contentLength - received));
+
+    if (chunk <= 0)
+    {
+      free(body);
+      return sendError(req, 400, "cannot read body");
+    }
+
+    received += chunk;
+  }
+
+  //-- The body is raw file bytes; the NUL only keeps string helpers away
+  //-- from it — the store receives the length, never a string view.
+  body[contentLength] = '\0';
+
+  uint32_t records = 0u;
+  char reason[224] = "";
+  esp_err_t outcome =
+      loggerStoreUploadRingFile(ring, body, (size_t)contentLength, &records, reason, sizeof reason);
+  free(body);
+
+  if (outcome != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "ring file upload refused (%s ring): %s", loggerStoreRingName(ring), reason);
+    return sendRingEditError(req, outcome, reason);
+  }
+
+  char reply[160];
+  snprintf(reply, sizeof reply,
+           "{\"ok\":true,\"type\":\"ringfile\",\"ring\":\"%s\",\"records\":%" PRIu32 "}",
+           loggerStoreRingName(ring), records);
+
+  return sendJson(req, reply);
+}
+
 static esp_err_t handleGraphGet(httpd_req_t* req)
 {
   //-- The usage series of one ring for the Hours, Days and Months Graph
@@ -3638,6 +3717,10 @@ static const ApiV3Entry apiV3Entries[] = {
     {"GET", "/api/v3/power", "realtime power frame of the newest telegram with its sample history"},
     {"GET", "/api/v3/ringfile?ring=<hours|days|months>",
      "stored records of one meter ring, newest first"},
+    {"POST", "/api/v3/ringfile",
+     "replaces one ring file with an uploaded complete copy: the raw request "
+     "body is the whole .rfs file (not row edits); ?ring=<hours|days|months> "
+     "selects the ring file to replace"},
     {"GET", "/api/v3/graph?ring=<hours|days|months>",
      "per-period used/returned kWh and gas m3 of one ring, oldest first"},
     {"GET", "/api/v3/actualgraph", "five-minute energy windows of the Actual view (Wh per phase)"},
@@ -5370,6 +5453,9 @@ esp_err_t loggerWebStart(void)
   registerUri(server, "/api/v3/raw", HTTP_GET, false, handleApiV3RawGet);
   registerUri(server, "/api/v3/power", HTTP_GET, false, handlePowerGet);
   registerUri(server, "/api/v3/ringfile", HTTP_GET, false, handleRingFileGet);
+  //-- The ring file upload (issue #93): the POST replaces one ring file with
+  // an uploaded complete copy (the raw body is the whole .rfs file).
+  registerUri(server, "/api/v3/ringfile", HTTP_POST, false, handleRingUploadPost);
   registerUri(server, "/api/v3/graph", HTTP_GET, false, handleGraphGet);
   registerUri(server, "/api/v3/actualgraph", HTTP_GET, false, handleActualGraphGet);
   registerUri(server, "/api/v3/store", HTTP_GET, false, handleApiV3StoreGet);
