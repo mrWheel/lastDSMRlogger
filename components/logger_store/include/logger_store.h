@@ -230,6 +230,14 @@ bool loggerStoreRequestSync(void);
 //-- the reboot tears the stack down.
 bool loggerStoreRequestSyncAndWait(uint32_t timeoutMs);
 
+//-- Like loggerStoreRequestSyncAndWait() but scoped to one ring file: the
+//-- store task commits that ring's staged records now (the other rings keep
+//-- their own interval) and the answer arrives when that commit completed.
+//-- The SPA's [Sync] action walks the three rings one by one behind a popup
+//-- per file; false when the ring is unknown, the store task is not running
+//-- or the wait timed out.
+bool loggerStoreSyncRingAndWait(loggerMeterRing_t ring, uint32_t timeoutMs);
+
 //-- Replaces one amount of the open period of one ring with the given value
 //-- (the console's bucketfix command): the pricing engine holds the amounts
 //-- of the period that is accumulating now, and the store mirrors them into
