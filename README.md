@@ -1,9 +1,9 @@
 # lastDSMRlogger
 <!--
-fileVersion: [122] - 18-12-2026 - 20:12
+fileVersion: [123] - 19-12-2026 - 08:26
 
-Buildnumber: 92
-Last update-date: 2026-12-18
+Buildnumber: 93
+Last update-date: 2026-12-19
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -360,7 +360,12 @@ restart, with the popup saying so.
   version reported by the meter), and M-Bus channels 1–4 with Auto, Disabled
   or an explicit device type (gas, water, heat, cooling, electricity or
   other). All dropdowns are filled from the valid
-  choices the device reports. A **Display** group holds the **Board display**
+  choices the device reports. A configuration that carries no channel-1
+  selection yet (a fresh install, an ini import without the section)
+  defaults channel 1 to gas and channels 2–4 to Auto: an undeclared
+  channel is never decoded by the parser, so its readings — gas included
+  — would never reach the rings; a stored selection, an explicit Auto
+  included, always round-trips unchanged. A **Display** group holds the **Board display**
   toggle (**Piggyback board** / **No Display**), the **Display orientation**
   toggle (**Normal** / **Upside down**) and the **Display timeout
   (minutes)** field (1–60, default 10 — the backlight goes off that many

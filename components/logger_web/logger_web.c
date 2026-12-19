@@ -1690,6 +1690,13 @@ static const char* applySettingsFromIni(char* body, char* errText, size_t errSiz
     //-- leaves both toggles inverted.
     candidate.rxInverted = true;
     candidate.txInverted = true;
+
+    //-- A fresh device defaults M-Bus channel 1 to the gas meter: an Auto
+    //-- channel is never declared to the parser, so its readings are never
+    //-- decoded and gas logging would stay off until the operator sets the
+    //-- type by hand. A file that carries its own channel1 line still wins.
+    candidate.mbusMode[1] = LOGGER_MBUS_MODE_EXPECTED;
+    candidate.mbusType[1] = DSMR_MBUS_DEVICE_GAS;
   }
 
   //-- The password outcome: "kept" when the file carried no password of its

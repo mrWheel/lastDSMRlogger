@@ -1,10 +1,10 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [87] - 18-12-2026 - 20:12
+fileVersion: [88] - 19-12-2026 - 08:18
 
-Buildnumber: 114
-Last update-date: 2026-12-18
+Buildnumber: 115
+Last update-date: 2026-12-19
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
 -->
@@ -71,7 +71,7 @@ The settings form is organised in seven groups, and the telnet `settings save` s
 |-----|----------------|
 |P1 port|Data source (live/test); P1 RX polarity and P1 TX polarity (normal/inverted, both default inverted); read interval (seconds, clamped 2..600); country; protocol profile.|
 |Display|Board display (Piggyback board / No Display); display orientation (normal / rotated 180°); display timeout in minutes (1..60, default 10).|
-|M-Bus|Channels 1..4, each **Auto** (default), **Disabled**, or an explicit device type (gas, water, heat, cooling, electricity, other) supported for the selected profile.|
+|M-Bus|Channels 1..4, each **Auto**, **Disabled**, or an explicit device type (gas, water, heat, cooling, electricity, other) supported for the selected profile. A configuration that carries no channel-1 selection yet (a fresh install, an ini import without the section) defaults channel 1 to **gas** and channels 2..4 to **Auto**: an undeclared channel follows the parser's unknown-field policy and its readings never reach the rings, so gas logging must not depend on a manual change. A stored selection — an explicit Auto included — always round-trips unchanged and every channel stays user-selectable.|
 |MQTT|Broker IP/host or full `mqtt://`/`mqtts://` URI (empty keeps publication off); broker port (default 1883 when the URL carries none); user; password; top topic (empty selects `lastdsmrlogger`); client id (empty lets the broker assign one); sub topic (empty selects `newTariffs`); broadcast interval in seconds (0 = no broadcast, upper bound 86400).|
 |Network|Hostname announced to DHCP and mDNS; fixed IP as last octet only (0..254; empty or 0 returns to plain DHCP, the network part comes from the granted lease).|
 |Store|rfs synchronisation interval in minutes (1..60, default 10).|
