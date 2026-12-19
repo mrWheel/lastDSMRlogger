@@ -2116,7 +2116,12 @@ function updateRfsWearEstimate()
     cyclesPerBlockPerYear += (syncsPerYear * wear.blockWritesPerSync) / wear.totalBlocks;
   });
 
-  const years = wear.flashWriteCycles / cyclesPerBlockPerYear;
+  // Safety margin on the raw lifetime: the uniform-wear model is optimistic,
+  // so the shown figure is cut to 50 % of the raw estimate (issue #100). This
+  // is a display-layer derating - the device's published wear inputs stay
+  // factual; only the computed lifetime is shortened.
+  const LIFETIME_SAFETY_FACTOR = 0.5;
+  const years = (wear.flashWriteCycles / cyclesPerBlockPerYear) * LIFETIME_SAFETY_FACTOR;
 
   if (!Number.isFinite(years) || (years <= 0))
   {
