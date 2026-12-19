@@ -1,9 +1,9 @@
 lastDSMRlogger — Project Specification
 
 <!--
-fileVersion: [92] - 19-12-2026 - 12:40
+fileVersion: [93] - 19-12-2026 - 13:25
 
-Buildnumber: 119
+Buildnumber: 120
 Last update-date: 2026-12-19
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
@@ -74,7 +74,7 @@ The settings form is organised in seven groups, and the telnet `settings save` s
 |M-Bus|Channels 1..4, each **Auto**, **Disabled**, or an explicit device type (gas, water, heat, cooling, electricity, other) supported for the selected profile. A configuration that carries no channel-1 selection yet (a fresh install, an ini import without the section) defaults channel 1 to **gas** and channels 2..4 to **Auto**: an undeclared channel follows the parser's unknown-field policy and its readings never reach the rings, so gas logging must not depend on a manual change. A stored selection — an explicit Auto included — always round-trips unchanged and every channel stays user-selectable.|
 |MQTT|Broker IP/host or full `mqtt://`/`mqtts://` URI (empty keeps publication off); broker port (default 1883 when the URL carries none); user; password; top topic (empty selects `lastdsmrlogger`); client id (empty lets the broker assign one); sub topic (empty selects `newTariffs`); broadcast interval in seconds (0 = no broadcast, upper bound 86400).|
 |Network|Hostname announced to DHCP and mDNS; fixed IP as last octet only (0..254; empty or 0 returns to plain DHCP, the network part comes from the granted lease).|
-|Store|Per-ring rfs synchronisation intervals in minutes (each 1..1440): hours.rfs defaults to 10, days.rfs to 60 and months.rfs to 360. The store task commits each ring at its own interval; the settings ini carries one key per ring (the legacy single-interval key still imports and seeds the rings without a key of their own).|
+|Store|Per-ring rfs synchronisation intervals in minutes (each 1..1440): hours.rfs defaults to 10, days.rfs to 60 and months.rfs to 360. The store task commits each ring at its own interval; the settings ini carries one key per ring (the legacy single-interval key still imports and seeds the rings without a key of their own). The wear estimate behind the three fields is system-wide: the sum of the three ring files' write rates over the volume's blocks (the shortest interval dominates the wear of the whole system), shown identically behind all three fields and moving when any interval changes; the fields keep a fixed readable width so the entered minutes fit.|
 |Tariffs|Dynamic tariffs switch; manual prices **Tariff 1/2 Delivered (kWh)**, **Tariff 1/2 Received (kWh)** and **Tariff Gas Delivered (m3)**, each validated within ±5 EUR; **Network & transport costs (month)** in EUR, validated 0..1000. While an energy contract is installed the group shows a notice naming the active revision. The contract does not price the records: the group's own live prices (with their Effective-from changes) price every record in both dynamic-tariff states (operator ruling 17-12-2026, issues #68/#70); the contract stays a stored document and the schedule stays queryable in the Tariffs view.|
 
 The MQTT password shall never leave the device: no settings frame (HTTP or WebSocket) carries it, the SPA's field starts empty, a save that omits the field keeps the stored password, and a present empty value clears it explicitly.
