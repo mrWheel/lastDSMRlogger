@@ -40,7 +40,7 @@ static const char* tag = "events";
 //-- The ring holds the 50 newest events; the oldest falls off as new ones
 //-- arrive. The schema is the second-granularity ring type so every record
 //-- carries its own date/time.
-#define EVENTS_RING_CAPACITY 50u
+#define EVENTS_RING_CAPACITY LOGGER_EVENTS_CAPACITY
 #define EVENTS_RING_SCHEMA RING_FILE_SCHEMA_YYMMDDHHMMSS
 
 //-- System-time floor for a usable wall clock; before the first SNTP sync
@@ -591,6 +591,73 @@ bool loggerEventsFlushAndWait(uint32_t timeoutMs)
 
   xSemaphoreGive(s_flushMutex);
   return completed;
+}
+
+//-- Reads the retained ring without taking the writer's lock. A short-lived
+//-- read-only handle lets the HTTP task inspect the committed records while
+//-- the events task remains the only writer. The iterator starts at the
+//-- oldest record so the SPA does not have to reverse the array.
+esp_err_t loggerEventsListRecords(loggerEventsRecordVisitor visitor, void* userData)
+{
+  if (visitor == NULL)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  ringFileOpenConfig_t openConfig;
+  memset(&openConfig, 0, sizeof openConfig);
+  openConfig.expectedSchemaId = EVENTS_RING_SCHEMA;
+  openConfig.expectedRecordSize = sizeof(loggerEventRecord);
+  openConfig.readOnly = true;
+  openConfig.persistMode = RING_FILE_PERSIST_IMMEDIATE;
+
+  ringFileHandle_t* handle = NULL;
+  esp_err_t result = ringFileOpen(EVENTS_RING_PATH, &openConfig, &handle);
+
+  if (result != ESP_OK)
+  {
+    return result;
+  }
+
+  loggerEventFullRecord entry;
+  ringFileIterator_t iterator;
+  memset(&entry, 0, sizeof entry);
+  memset(&iterator, 0, sizeof iterator);
+
+  result = ringFileIteratorBegin(handle, &iterator, RING_FILE_ITER_OLDEST, NULL, &entry);
+  bool stopped = false;
+
+  while (result == ESP_OK)
+  {
+    //-- A damaged fixed-width field must not run past its storage boundary
+    //-- when the JSON builder treats it as a C string.
+    entry.event.subsystem[sizeof entry.event.subsystem - 1u] = '\0';
+    entry.event.reason[sizeof entry.event.reason - 1u] = '\0';
+
+    if (!visitor(entry.keys.timeStamp, entry.event.subsystem, entry.event.reason, userData))
+    {
+      stopped = true;
+      break;
+    }
+
+    //-- Keep the HTTP task watchdog-friendly during a full 50-record walk.
+    vTaskDelay(1);
+    result = ringFileIteratorNext(handle, &iterator, &entry);
+  }
+
+  ringFileClose(handle);
+
+  if (stopped)
+  {
+    return ESP_OK;
+  }
+
+  if ((result == RING_FILE_STORE_ERR_ITER_END) || (result == RING_FILE_STORE_ERR_RING_EMPTY))
+  {
+    return ESP_OK;
+  }
+
+  return result;
 }
 
 void loggerEventsLog(const char* subsystem, const char* format, ...)

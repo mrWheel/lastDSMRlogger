@@ -126,6 +126,10 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- tariff amounts each), so it is sized with headroom above the fullest
 //-- table.
 #define WEB_RINGFILE_JSON_BYTES (16u * 1024u)
+//-- The event log holds fifty records. JSON escaping can expand each fixed-
+//-- width text field sixfold, so the frame needs room for the worst case as
+//-- well as the timestamp and field names.
+#define WEB_EVENTS_JSON_BYTES (24u * 1024u)
 //-- The editor snapshot lists at most the largest ring capacity (seventy-
 //-- three rows: key, five readings, three amounts, the row pin and the key
 //-- repair preview each), and the Save request is bounded by the store's
@@ -2039,6 +2043,49 @@ static void appendRingFileJson(stringBuilder* sb, loggerMeterRing_t ring)
 }
 
 //-- --------------------------------------------------------------------------
+//-- Persistent event log (Events view)
+//-- --------------------------------------------------------------------------
+
+//-- The event reader walks oldest first, which is the order the SPA table
+//-- displays. Each record keeps the ring's numeric timestamp alongside the
+//-- two bounded text fields; the browser formats the timestamp for display.
+typedef struct
+{
+  stringBuilder* sb;
+  uint32_t emitted;
+} EventsEmit;
+
+static bool appendEventRecord(uint64_t timeStamp, const char* subsystem, const char* reason,
+                              void* userData)
+{
+  EventsEmit* emit = (EventsEmit*)userData;
+  stringBuilder* sb = emit->sb;
+
+  sbAppendFmt(sb, "%s{\"timestamp\":%" PRIu64 ",\"subsystem\":", (emit->emitted > 0u) ? "," : "",
+              timeStamp);
+  sbAppendJsonString(sb, subsystem);
+  sbAppend(sb, ",\"reason\":");
+  sbAppendJsonString(sb, reason);
+  sbAppend(sb, "}");
+  emit->emitted++;
+
+  return !sb->overflow;
+}
+
+static void appendEventsJson(stringBuilder* sb)
+{
+  EventsEmit emit;
+  memset(&emit, 0, sizeof emit);
+  emit.sb = sb;
+
+  sbAppendFmt(sb, "{\"type\":\"events\",\"capacity\":%" PRIu32 ",\"records\":[",
+              (uint32_t)LOGGER_EVENTS_CAPACITY);
+  esp_err_t walked = loggerEventsListRecords(appendEventRecord, &emit);
+  sbAppend(sb, "],\"available\":");
+  sbAppendFmt(sb, "%s}", ((walked == ESP_OK) && !sb->overflow) ? "true" : "false");
+}
+
+//-- --------------------------------------------------------------------------
 //-- Hours graph (Hours Graph view)
 //-- --------------------------------------------------------------------------
 
@@ -2704,6 +2751,33 @@ static esp_err_t handleRingFileGet(httpd_req_t* req)
   if (sb.overflow)
   {
     LOGGER_LOGE(tag, "ring file json overflow");
+  }
+
+  esp_err_t result = sendJson(req, buffer);
+  free(buffer);
+  return result;
+}
+
+//-- Read-only event log endpoint used by the SPA's Events view. The browser
+//-- never supplies a path or writes events.rfs; the component opens its own
+//-- read-only handle and returns the retained records oldest first.
+static esp_err_t handleEventsGet(httpd_req_t* req)
+{
+  char* buffer = webAllocate(WEB_EVENTS_JSON_BYTES);
+
+  if (buffer == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  stringBuilder sb;
+  sbInit(&sb, buffer, WEB_EVENTS_JSON_BYTES);
+  appendEventsJson(&sb);
+
+  if (sb.overflow)
+  {
+    free(buffer);
+    return sendError(req, 500, "event log json overflow");
   }
 
   esp_err_t result = sendJson(req, buffer);
@@ -3724,6 +3798,8 @@ static const ApiV3Entry apiV3Entries[] = {
      "replaces one ring file with an uploaded complete copy: the raw request "
      "body is the whole .rfs file (not row edits); ?ring=<hours|days|months> "
      "selects the ring file to replace"},
+    {"GET", "/api/v3/events",
+     "persistent serious-event log, oldest first, with timestamp, subsystem and reason"},
     {"GET", "/api/v3/graph?ring=<hours|days|months>",
      "per-period used/returned kWh and gas m3 of one ring, oldest first"},
     {"GET", "/api/v3/actualgraph", "five-minute energy windows of the Actual view (Wh per phase)"},
@@ -5463,6 +5539,7 @@ esp_err_t loggerWebStart(void)
   registerUri(server, "/api/v3/raw", HTTP_GET, false, handleApiV3RawGet);
   registerUri(server, "/api/v3/power", HTTP_GET, false, handlePowerGet);
   registerUri(server, "/api/v3/ringfile", HTTP_GET, false, handleRingFileGet);
+  registerUri(server, "/api/v3/events", HTTP_GET, false, handleEventsGet);
   //-- The ring file upload (issue #93): the POST replaces one ring file with
   // an uploaded complete copy (the raw body is the whole .rfs file).
   registerUri(server, "/api/v3/ringfile", HTTP_POST, false, handleRingUploadPost);
