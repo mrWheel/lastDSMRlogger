@@ -3413,7 +3413,9 @@ function renderEvents(message)
   const tbody = el.eventsTable.tBodies[0];
   tbody.textContent = "";
 
-  const records = (message && Array.isArray(message.records)) ? message.records : [];
+  // The API keeps its oldest-first contract for other clients; this view is
+  // presented newest first as requested in #112.
+  const records = (message && Array.isArray(message.records)) ? message.records.slice().reverse() : [];
 
   if (!message || !message.available)
   {
@@ -3428,7 +3430,7 @@ function renderEvents(message)
   }
 
   setEventsState(records.length + " event" + ((records.length === 1) ? "" : "s") +
-                 " shown, oldest first.");
+                 " shown, newest first.");
 
   records.forEach((record) =>
   {
