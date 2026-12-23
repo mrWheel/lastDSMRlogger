@@ -129,6 +129,9 @@ static const char* tag = "loggerTelnet";
 #define TELNET_RECV_BUFFER_BYTES 256
 #define TELNET_PRINT_LINE_BYTES 512
 #define TELNET_OUT_BUFFER_BYTES 4096
+//-- Fifty event rows with a formatted timestamp and both bounded text fields
+//-- need more than the generic 4 KiB staging buffer.
+#define TELNET_EVENTS_OUT_BUFFER_BYTES 8192
 //-- Mount point plus a full d_name (NAME_MAX) plus separator and terminator.
 #define TELNET_PATH_BYTES 320
 #define TELNET_PROMPT "logger> "
@@ -230,9 +233,10 @@ static char pendingQuestion[TELNET_LINE_MAX];
 //-- (raw for the raw telegram dump, ringfile and exit as older spellings)
 //-- so a shortened word can name them too.
 static const char* const telnetCommands[] = {
-    "help",     "status",     "version",  "telegram",     "raw",       "power",    "showring",
-    "ringfile", "filesystem", "settings", "populate",     "quit",      "exit",     "ring2csv",
-    "sync",     "verbose",    "restart",  "zerocounters", "bucketfix", "contract", "wifi",
+    "help",         "status",    "version",  "telegram",   "raw",      "power",
+    "events",       "showring",  "ringfile", "filesystem", "settings", "populate",
+    "quit",         "exit",      "ring2csv", "sync",       "verbose",  "restart",
+    "zerocounters", "bucketfix", "contract", "wifi",
 };
 
 //-- The option words of the commands that take them: the unique leading-part
@@ -612,6 +616,7 @@ static void printCommandList(int fd)
                      "  telegram\r\n"
                      "  raw\r\n"
                      "  power\r\n"
+                     "  events\r\n"
                      "  showring {month|days|hours}\r\n"
                      "  ring2csv {month|days|hours} [csv]\r\n"
                      "  populate {hours|days|months} [overwrite|update] [file]\r\n"
@@ -645,6 +650,7 @@ static void printHelp(int fd)
           "  telegram           decoded fields of the last accepted telegram\r\n"
           "  raw                exact bytes of the last accepted telegram\r\n"
           "  power              the realtime power frame of the newest telegram\r\n"
+          "  events             persistent serious-event log, oldest first (read-only)\r\n"
           "  showring {month|days|hours}\r\n"
           "                     the stored records of one meter ring (default hours)\r\n"
           "  ring2csv {month|days|hours} [csv]\r\n"
@@ -1555,6 +1561,90 @@ static void printRingFile(int fd, const char* periodText)
   if (walked != ESP_OK)
   {
     outAppendFmt(&out, "(ring file not available: %s)\r\n", esp_err_to_name(walked));
+  }
+
+  telnetSend(fd, out.buffer, out.length);
+  free(buffer);
+}
+
+//-- Formats the ring's EEYYMMDDhhmmss timestamp without passing it through a
+//-- time-zone conversion. The first four digits are the four-digit year.
+static void formatTelnetEventTimestamp(uint64_t timeStamp, char* out, size_t outSize)
+{
+  char digits[32];
+  int written = snprintf(digits, sizeof digits, "%014" PRIu64, timeStamp);
+
+  if (written == 14)
+  {
+    snprintf(out, outSize, "%.4s-%.2s-%.2s %.2s:%.2s:%.2s", digits, digits + 4, digits + 6,
+             digits + 8, digits + 10, digits + 12);
+    return;
+  }
+
+  snprintf(out, outSize, "%s", digits);
+}
+
+//-- Visitor of the event walk: builds the complete answer in RAM so the
+//-- read-only ring handle is closed before anything can block on the socket.
+typedef struct
+{
+  TelnetOut* out;
+  uint32_t count;
+} TelnetEventsPrint;
+
+static bool appendTelnetEventRecord(uint64_t timeStamp, const char* subsystem, const char* reason,
+                                    void* userData)
+{
+  TelnetEventsPrint* print = (TelnetEventsPrint*)userData;
+  char timestamp[32];
+  formatTelnetEventTimestamp(timeStamp, timestamp, sizeof timestamp);
+
+  bool appended = outAppendFmt(print->out, "%s  %-12s  %s\r\n", timestamp, subsystem, reason);
+
+  if (appended)
+  {
+    print->count++;
+  }
+
+  return appended;
+}
+
+static void printEvents(int fd)
+{
+  TelnetOut out;
+  char* buffer = telnetAllocate(TELNET_EVENTS_OUT_BUFFER_BYTES);
+
+  if (buffer == NULL)
+  {
+    telnetPrintf(fd, "out of memory\r\n");
+    return;
+  }
+
+  out.buffer = buffer;
+  out.capacity = TELNET_EVENTS_OUT_BUFFER_BYTES;
+  out.length = 0u;
+  out.overflow = false;
+  outAppendFmt(&out, "\r\nevents.rfs records (oldest first):\r\n");
+
+  TelnetEventsPrint print;
+  memset(&print, 0, sizeof print);
+  print.out = &out;
+  esp_err_t walked = loggerEventsListRecords(appendTelnetEventRecord, &print);
+
+  if (out.overflow)
+  {
+    free(buffer);
+    telnetPrintf(fd, "\r\nevent log output overflow\r\n");
+    return;
+  }
+
+  if (walked != ESP_OK)
+  {
+    outAppendFmt(&out, "(event log not available: %s)\r\n", esp_err_to_name(walked));
+  }
+  else if (print.count == 0u)
+  {
+    outAppendFmt(&out, "no events retained\r\n");
   }
 
   telnetSend(fd, out.buffer, out.length);
@@ -3233,6 +3323,10 @@ static bool handleLine(int fd, char* line)
   else if (strcmp(command, "power") == 0)
   {
     printPower(fd);
+  }
+  else if (strcmp(command, "events") == 0)
+  {
+    printEvents(fd);
   }
   else if ((strcmp(command, "showring") == 0) || (strcmp(command, "ringfile") == 0))
   {
