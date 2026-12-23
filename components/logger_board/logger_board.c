@@ -621,6 +621,23 @@ static uint8_t bootLogWrapLines(const char* text, char rows[][BOARD_TEXT_MAX])
   return count;
 }
 
+//-- Pushes one physical row into the scrolling log: the oldest row makes
+//-- room when the log is full. Called with the drawing mutex held.
+static void bootLogPushRowLocked(const char* row)
+{
+  if (board.bootLogCount >= BOARD_BOOT_LOG_LINES)
+  {
+    //-- Scroll: every stored row moves up one row and the oldest one
+    //-- leaves the log for good.
+    memmove(&board.bootLog[0], &board.bootLog[1],
+            (BOARD_BOOT_LOG_LINES - 1u) * sizeof board.bootLog[0]);
+    board.bootLogCount = (uint8_t)(BOARD_BOOT_LOG_LINES - 1u);
+  }
+
+  snprintf(board.bootLog[board.bootLogCount], sizeof board.bootLog[0], "%s", row);
+  board.bootLogCount++;
+}
+
 //-- The append body, called with the drawing mutex held: the line is
 //-- wrapped into the physical rows the panel width carries and the oldest
 //-- rows make room when the log is full, while the board task renders the
@@ -653,19 +670,25 @@ static void bootLogAppendLocked(const char* line, bool telegramLine)
 
   for (uint8_t index = 0; index < rowCount; index++)
   {
-    if (board.bootLogCount >= BOARD_BOOT_LOG_LINES)
-    {
-      //-- Scroll: every stored row moves up one row and the oldest one
-      //-- leaves the log for good.
-      memmove(&board.bootLog[0], &board.bootLog[1],
-              (BOARD_BOOT_LOG_LINES - 1u) * sizeof board.bootLog[0]);
-      board.bootLogCount = (uint8_t)(BOARD_BOOT_LOG_LINES - 1u);
-    }
-
-    snprintf(board.bootLog[board.bootLogCount], sizeof board.bootLog[0], "%s", rows[index]);
-    board.bootLogCount++;
+    bootLogPushRowLocked(rows[index]);
   }
 
+  board.redrawRequested = true;
+}
+
+//-- Appends one serious event as a single line: the line is stored whole
+//-- and clipped to the panel width when it is drawn (issue #104), never
+//-- wrapped onto the rows below the way a long boot line is. The full
+//-- reason also reaches the persistent event ring; only the panel copy is
+//-- clipped. Called with the drawing mutex held.
+static void bootLogAppendEventLocked(const char* line)
+{
+  if ((line == NULL) || (line[0] == '\0') || !board.available)
+  {
+    return;
+  }
+
+  bootLogPushRowLocked(line);
   board.redrawRequested = true;
 }
 
@@ -2179,21 +2202,9 @@ static void restoreScreenAfterGesture(void)
 
 //-- Screen navigation helpers; every caller holds the drawing mutex.
 
-//-- The names the panel screens join the logged screen changes with
-//-- (issue #56): short lowercase words, like the web view names the SPA
-//-- reports through loggerBoardShowScreen. Indexed by BoardScreen.
-static const char* const boardScreenNames[BOARD_SCREEN_COUNT] = {
-    "phase load",       "actual",        "phase power 1",    "phase power 2",
-    "phase power 3",    "phase total",   "system reception", "system p1 input",
-    "system meter net", "system device", "system device 2",  "system mqtt",
-    "system mqtt 2",    "log",
-};
-
 //-- Switch to the given screen; the rotary encoder is the only means to
-//-- browse, so there is no history to remember. The screen change joins
-//-- the logged serious events (issue #56): the navigation already holds
-//-- the drawing mutex, so the locked append runs directly (bootLogAppend
-//-- would deadlock on the mutex the caller holds).
+//-- browse, so there is no history to remember. Navigation is deliberately
+//-- not written to the serious-event log (issue #104).
 static void gotoScreen(BoardScreen next)
 {
   if (next == board.currentScreen)
@@ -2203,15 +2214,9 @@ static void gotoScreen(BoardScreen next)
 
   board.currentScreen = next;
 
-  //-- The walk to the LOG screen itself stays out of the log (issue #62):
-  //-- the line would land on the very glass the operator is already
-  //-- reading. Every other screen change logs.
-  if (next != BOARD_SCREEN_LOG)
-  {
-    char line[BOARD_TEXT_MAX];
-    snprintf(line, sizeof line, "screen : %s", boardScreenNames[next]);
-    bootLogAppendLocked(line, false);
-  }
+  //-- Screen changes are navigation, not serious events (issue #104): the
+  //-- encoder walk stays out of the log, which keeps only the events that
+  //-- say something about the state of the logger.
 
   drawActiveViewCleared();
 }
@@ -2775,11 +2780,30 @@ void loggerBoardBootLog(const char* line)
   bootLogAppend(line, false);
 }
 
-void loggerBoardShowScreen(const char* screen)
+void loggerBoardEventLog(const char* subsystem, const char* reason)
 {
+  if (!boardEnsurePrepared())
+  {
+    return;
+  }
+
+  //-- One serious event as a single line "subsystem : reason". The line is
+  //-- clipped to the panel width when drawn and never wrapped (issue
+  //-- #104); the persistent ring keeps the full reason.
   char line[BOARD_TEXT_MAX];
-  snprintf(line, sizeof line, "screen : %s", (screen != NULL) ? screen : "");
-  bootLogAppend(line, false);
+  snprintf(line, sizeof line, "%s : %s", (subsystem != NULL) ? subsystem : "?",
+           (reason != NULL) ? reason : "");
+
+  //-- A console or network task must never wait behind a long panel redraw.
+  //-- The persistent event ring still receives the event when this short
+  //-- panel update has to be skipped (issue #104).
+  if (xSemaphoreTake(board.mutex, pdMS_TO_TICKS(50)) != pdPASS)
+  {
+    return;
+  }
+
+  bootLogAppendEventLocked(line);
+  xSemaphoreGive(board.mutex);
 }
 
 void loggerBoardShowParserVersion(const char* version)

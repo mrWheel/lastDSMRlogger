@@ -101,9 +101,12 @@ void loggerBoardSetDisplayTimeoutMinutes(uint16_t minutes);
 //-- lines. A NULL or empty line appends nothing.
 void loggerBoardBootLog(const char* line);
 
-//-- Shows the name of the screen the browser is currently on as a boot
-//-- log line ("screen : <name>").
-void loggerBoardShowScreen(const char* screen);
+//-- Shows one serious event on the log screen as a single line
+//-- "subsystem : reason" (issue #104). The line is clipped to the panel
+//-- width and never wrapped onto the rows below; the persistent event ring
+//-- (events.rfs) keeps the full reason. Navigation and button events are
+//-- deliberately not shown here.
+void loggerBoardEventLog(const char* subsystem, const char* reason);
 
 //-- Shows the parserDSMR library version on the boot log ("parser : <v>"),
 //-- taken from dsmrParserVersion(). An empty or NULL value leaves the

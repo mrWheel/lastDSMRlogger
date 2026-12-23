@@ -1,10 +1,10 @@
 # lastDSMRlogger
 <!--
-fileVersion: [126] - 19-12-2026 - 13:25
+fileVersion: [127] - 23-12-2026 - 10:21
 
-Buildnumber: 96
+Buildnumber: 97
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
-Last update-date: 2026-12-19
+Last update-date: 2026-12-23
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -66,14 +66,15 @@ What the logger offers, in short — every topic is covered in its own section:
   answer lands (section 6);
 - **On-device TFT panel** — fourteen user screens (watt bars, per-minute
   import/export history, per-phase import/export with live price boxes,
-  system info and the scrolling log of **serious events only** — panel
-  and web screen changes (never the walk to the log screen itself),
-  state transitions, diagnostics and the MQTT broker link — the newest
-  line at the bottom row, older ones shifting
-  up one row per new line, unchanged rows never redrawn; a per-telegram
-  line is not logged, the accepted counter rides the status row of every
-  screen) browsed with the rotary encoder; piggyback-board mode only
-  (section 6);
+  system info and the scrolling log of **serious events only** — state
+  transitions, diagnostics, Wi-Fi/MQTT link changes, web/telnet control
+  events, boots/restarts and real storage errors; panel and web navigation
+  and button events are not logged). The newest line stays at the bottom
+  row, older ones shift up one row per new line, and each serious
+  notification is drawn on one truncated line. The 50 newest events also
+  persist in `events.rfs` across reboots; a per-telegram line is not logged,
+  and the accepted counter rides the status row of every screen. Browsed
+  with the rotary encoder; piggyback-board mode only (section 6);
 - **OTA firmware upload** — push a fresh build over the local network, no
   screwdriver needed (section 2);
 - **Wi-Fi provisioning and recovery** — captive-portal first boot and a
@@ -81,7 +82,10 @@ What the logger offers, in short — every topic is covered in its own section:
 
 Configuration lives in NVS and survives a power cycle; the recent telegram
 history sits in RAM and the long-term meter history in three LittleFS ring
-files on the device.
+files on the device. Serious events are retained separately in `events.rfs`
+(50 records with timestamp, subsystem and reason). The current SMB component
+exposes no file-action callback, so SMB uploads, downloads, deletes and
+renames are not yet included in that persistent event set.
 
 ## 1. Project layout
 
@@ -91,6 +95,7 @@ files on the device.
 |`components/logger_settings/`     |Versioned NVS settings service, validation against parser profiles, data source and interval rules, telnet ini export/import |
 |`components/logger_receiver/`     |Receive task ownership of UART adapter + parser, diagnostics, RAM telegram history, power history, UART0 TX forwarding, test-data generator |
 |`components/logger_store/`        |Meter store: three LittleFS ring files (hours, days, months), snapshot task, ring2csv/populate, ring editor transactions |
+|`components/logger_events/`       |Persistent serious-event ring (`events.rfs`, 50 records), single writer task and panel notifications |
 |`components/logger_web/`          |esp_http_server: SPA assets, JSON API under `/api/v3/` and the WebSocket transport     |
 |`components/logger_tariffs/`      |Dynamic electricity tariffs: JSON validation, atomic merge, LittleFS persistence (`tariffs.dat`), aggregation, per-minute tariff calculator |
 |`components/logger_mqtt/`         |MQTT client: telegram publication and the retained tariff subscription                 |

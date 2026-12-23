@@ -49,6 +49,7 @@
 #include "logger_board.h"
 #include "logger_control.h"
 #include "logger_contract.h"
+#include "logger_events.h"
 #include "logger_mqtt.h"
 #include "logger_pricing.h"
 #include "logger_receiver.h"
@@ -3269,7 +3270,9 @@ static esp_err_t handleViewReport(httpd_req_t* req)
     return sendError(req, 400, "missing screen");
   }
 
-  loggerBoardShowScreen(screen);
+  //-- The viewed screen is navigation, not a serious event (issue #104):
+  //-- the report is acknowledged but no longer reaches the panel log.
+  (void)screen;
   return sendJson(req, "{\"ok\":true}");
 }
 
@@ -4521,7 +4524,9 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
       return;
     }
 
-    loggerBoardShowScreen(screen);
+    //-- The viewed screen is navigation, not a serious event (issue #104):
+    //-- the report is acknowledged but no longer reaches the panel log.
+    (void)screen;
     wsSendReply(req, "{\"type\":\"view\",\"ok\":true}");
     return;
   }
@@ -4596,7 +4601,12 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
   //-- through its registered callback; the telnet console owns a separate
   //-- slot and is never touched from here. For the current owner this is a
   //-- cheap no-op, same per-frame check as the reference project uses.
-  loggerControlClaim(LOGGER_CONTROL_WEB, clientFd);
+  //-- A browser taking the control slot (logging in or taking over) is a
+  //-- serious event (issue #104); navigation within the session is not.
+  if (loggerControlClaim(LOGGER_CONTROL_WEB, clientFd))
+  {
+    loggerEventsLog("web", "browser took control");
+  }
 
   if (req->method == HTTP_GET)
   {
