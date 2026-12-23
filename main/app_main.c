@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.3.23";
+static const char* PROG_VERSION = "v1.3.24";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -45,6 +45,7 @@ static const char* PROG_VERSION = "v1.3.23";
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_random.h"
+#include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -1320,12 +1321,27 @@ uint8_t wifiManagerLastDropReason(void)
 static uint32_t bootStartCount = 0u;
 static uint32_t bootLastResetReason = (uint32_t)ESP_RST_UNKNOWN;
 
+#if CONFIG_ESP_SYSTEM_SINGLE_CORE_MODE
+#define BOOT_CPU_COUNT 1u
+#else
+#define BOOT_CPU_COUNT 2u
+#endif
+
+//-- The ROM keeps a separate reset cause for each CPU. Keep those raw values
+//-- beside the combined esp_reset_reason() value used by the status reporters.
+static soc_reset_reason_t bootCpuResetReasons[BOOT_CPU_COUNT];
+
 //-- Counts this start and stores the reason it happened for. Runs once per
 //-- boot, right after NVS comes up; a failed NVS access only costs the
 //-- persistence, the running counter still counts from zero.
 static void bootStatsInit(void)
 {
   bootLastResetReason = (uint32_t)esp_reset_reason();
+
+  for (uint32_t cpu = 0u; cpu < BOOT_CPU_COUNT; cpu++)
+  {
+    bootCpuResetReasons[cpu] = esp_rom_get_reset_reason((int)cpu);
+  }
 
   nvs_handle_t handle;
   esp_err_t result = nvs_open(BOOT_NVS_NAMESPACE, NVS_READWRITE, &handle);
@@ -1404,6 +1420,49 @@ static const char* bootResetShortName(uint32_t reason)
     return "USB";
   case ESP_RST_JTAG:
     return "JTAG";
+  default:
+    return "unknown reset";
+  }
+}
+
+//-- Short name of one CPU's raw ROM reset cause. Software resets use the
+//-- combined esp_reset_reason() name so a panic hint is not lost; the other
+//-- ROM values are mapped without relying on CPU0/CPU1 alias numbers.
+static const char* bootCpuResetShortName(uint32_t cpu)
+{
+  soc_reset_reason_t reason = bootCpuResetReasons[cpu];
+
+  if ((reason == RESET_REASON_CORE_SW) || (reason == RESET_REASON_CPU0_SW))
+  {
+    return bootResetShortName(bootLastResetReason);
+  }
+
+  switch (reason)
+  {
+  case RESET_REASON_CHIP_POWER_ON:
+    return "power-on";
+  case RESET_REASON_CORE_DEEP_SLEEP:
+    return "deep-sleep wake";
+  case RESET_REASON_CORE_MWDT0:
+  case RESET_REASON_CORE_MWDT1:
+  case RESET_REASON_CORE_RTC_WDT:
+  case RESET_REASON_CPU0_MWDT0:
+  case RESET_REASON_CPU0_RTC_WDT:
+  case RESET_REASON_CPU0_MWDT1:
+  case RESET_REASON_SYS_RTC_WDT:
+  case RESET_REASON_SYS_SUPER_WDT:
+    return "watchdog reset";
+  case RESET_REASON_SYS_BROWN_OUT:
+    return "brownout";
+  case RESET_REASON_SYS_CLK_GLITCH:
+    return "clock glitch";
+  case RESET_REASON_CORE_EFUSE_CRC:
+    return "efuse CRC error";
+  case RESET_REASON_CORE_USB_UART:
+  case RESET_REASON_CORE_USB_JTAG:
+    return "USB reset";
+  case RESET_REASON_CORE_PWR_GLITCH:
+    return "power glitch";
   default:
     return "unknown reset";
   }
@@ -1671,7 +1730,12 @@ void app_main(void)
     LOGGER_LOGE(tag, "event log could not start: %s", esp_err_to_name(eventsStarted));
   }
 
-  loggerEventsLog("system", "boot (%s)", bootResetShortName(bootLastResetReason));
+  //-- Keep the reset cause for each CPU in the persistent log. The combined
+  //-- status reason remains available through bootResetReasonGet().
+  for (uint32_t cpu = 0u; cpu < BOOT_CPU_COUNT; cpu++)
+  {
+    loggerEventsLog("system", "boot CPU%" PRIu32 " (%s)", cpu, bootCpuResetShortName(cpu));
+  }
 
   //-- The AUX button carries the physical restart gesture (issue #23): the
   //-- board task completes the gesture and calls the callback above.

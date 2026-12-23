@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [128] - 23-12-2026 - 12:25
+fileVersion: [129] - 23-12-2026 - 16:12
 
-Buildnumber: 98
+Buildnumber: 99
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-23
 -->
@@ -83,7 +83,8 @@ What the logger offers, in short — every topic is covered in its own section:
 Configuration lives in NVS and survives a power cycle; the recent telegram
 history sits in RAM and the long-term meter history in three LittleFS ring
 files on the device. Serious events are retained separately in `events.rfs`
-(50 records with timestamp, subsystem and reason). The current SMB component
+(50 records with timestamp, subsystem and reason). Boot events include the reset
+cause for each CPU where the ROM exposes it. The current SMB component
 exposes no file-action callback, so SMB uploads, downloads, deletes and
 renames are not yet included in that persistent event set.
 
@@ -486,10 +487,11 @@ restart, with the popup saying so.
   while no tariff calculator runs — and the stored *Netw. €* figure.
   `cmd=ringfile&ring=<period>` on the WebSocket, `GET /api/v3/ringfile` with
   the optional `?ring=` query serve the same JSON.
-- **Events**: the complete persistent serious-event log from `GET /api/v3/events`,
-  oldest on top and newest at the bottom. Each row shows the date/time, subsystem
-  and reason (log line); the view uses the shared table styling and is read-only.
-  It loads when opened and on **Refresh**, without a WebSocket command.
+- **Events**: the complete persistent serious-event log from `GET /api/v3/events`.
+  The SPA shows the newest event on top and the oldest at the bottom; the read-only
+  API response remains oldest first for other clients. Each row shows the date/time,
+  subsystem and reason (log line); the view uses the shared table styling and is
+  read-only. It loads when opened and on **Refresh**, without a WebSocket command.
 - **Hours Graph / Days Graph / Months Graph**: the usage overview of one
   meter ring (the months view styled after the `assets/MonthlyNew.png` and
   `assets/MonthlyOld.png` mockups): two stacked
