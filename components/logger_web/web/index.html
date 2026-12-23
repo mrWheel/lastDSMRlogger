@@ -628,6 +628,25 @@
       </div>
     </section>
 
+    <section id="viewEvents" class="card" hidden>
+      <h2>Events</h2>
+      <div id="eventsState" class="message"></div>
+      <div class="listToolbar">
+        <!-- The complete persistent serious-event log is read from
+             GET /api/v3/events when this view opens and on Refresh. Rows are
+             rendered oldest first, with the newest retained event last. -->
+        <button id="refreshEvents" type="button">Refresh</button>
+      </div>
+      <div class="tableWrap">
+        <table id="eventsTable">
+          <thead>
+            <tr><th>Date/Time</th><th>Subsystem</th><th>Log line</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
     <section id="viewRingEdit" class="card" hidden>
       <h2>Edit (Experimental)</h2>
       <div id="ringEditState" class="message"></div>

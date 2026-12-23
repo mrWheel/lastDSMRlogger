@@ -1536,6 +1536,37 @@ footer
 }
 
 /* --------------------------------------------------------------------------
+   Events view: keep the timestamp and subsystem compact so the reason gets
+   the remaining width. The shared table wrapper scrolls on narrow screens;
+   the log line wraps instead of forcing the other columns wider.
+   ------------------------------------------------------------------------ */
+#eventsTable
+{
+  table-layout: fixed;
+  min-width: 36rem;
+}
+
+#eventsTable th:nth-child(1),
+#eventsTable td:nth-child(1)
+{
+  width: 10.5rem;
+  white-space: nowrap;
+}
+
+#eventsTable th:nth-child(2),
+#eventsTable td:nth-child(2)
+{
+  width: 6.5rem;
+}
+
+#eventsTable th:nth-child(3),
+#eventsTable td:nth-child(3)
+{
+  width: auto;
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------------------
    Responsive behaviour: on phone widths the layout collapses to one fluid
    column, the segmented control takes the full width so every feature tab
    fits, and wide tables scroll inside their wrapper (see .tableWrap)

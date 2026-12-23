@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [127] - 23-12-2026 - 10:21
+fileVersion: [128] - 23-12-2026 - 12:25
 
-Buildnumber: 97
+Buildnumber: 98
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-23
 -->
@@ -41,8 +41,8 @@ runs on standard hardware. Either:
 
 What the logger offers, in short — every topic is covered in its own section:
 
-- **Single-page web application** — twelve views (Settings, Telegrams, Phase
-  Load, Show RingFile, Edit, Hours/Days/Months Graph, Actual Graph, Status,
+- **Single-page web application** — thirteen views (Settings, Telegrams, Phase
+  Load, Show RingFile, Events, Edit, Hours/Days/Months Graph, Actual Graph, Status,
   Tariffs and API), iOS-style, served by the device itself (section 6);
 - **HTTP API and WebSocket** — everything the console and the SPA show is
   also a plain GET under `/api/v3/`, listed live by the device (section 6,
@@ -330,7 +330,7 @@ answer to the view's command on the device. The registry's `group` property
 assigns every view to one of the two bars: the **logger bar** shows the
 feature views (Telegrams, Phase Load, Hours, Days, Months, Actual, Status)
 and ends with a **System** button, the **system bar** shows the settings views
-(Settings, Show RingFile, Edit, Tariffs, API), carries a **Restart**
+(Settings, Show RingFile, Events, Edit, Tariffs, API), carries a **Restart**
 action button and ends with a **Back** button.
 Pressing System swaps to the system bar and opens its first view (Settings);
 pressing Back swaps to the logger bar and restores the logger screen last
@@ -486,6 +486,10 @@ restart, with the popup saying so.
   while no tariff calculator runs — and the stored *Netw. €* figure.
   `cmd=ringfile&ring=<period>` on the WebSocket, `GET /api/v3/ringfile` with
   the optional `?ring=` query serve the same JSON.
+- **Events**: the complete persistent serious-event log from `GET /api/v3/events`,
+  oldest on top and newest at the bottom. Each row shows the date/time, subsystem
+  and reason (log line); the view uses the shared table styling and is read-only.
+  It loads when opened and on **Refresh**, without a WebSocket command.
 - **Hours Graph / Days Graph / Months Graph**: the usage overview of one
   meter ring (the months view styled after the `assets/MonthlyNew.png` and
   `assets/MonthlyOld.png` mockups): two stacked
@@ -803,6 +807,7 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/raw`                           |Exact bytes of the most recently accepted telegram (`text/plain`) |
 |GET    |`/api/v3/power`                         |Realtime power frame of the newest accepted telegram (phases and total watts/amps/volts, meter time, scale ladder step, history of the newest 100 accepted total watts) |
 |GET    |`/api/v3/ringfile?ring=hours\|days\|months` |Records of one meter ring (hours by default), newest first |
+|GET    |`/api/v3/events`                        |Complete persistent serious-event log, oldest first, with timestamp, subsystem and reason |
 |GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and network costs (`nc`) stored with the period, oldest first |
 |GET    |`/api/v3/actualgraph`                   |Rolling table of the newest ~100 accepted telegrams: delivered and returned watts per phase, held gas m³/h and sample time, oldest first |
 |GET    |`/api/v3/store`                         |Console `filesystem list` command as JSON: every LittleFS volume file with its size, plus capacity, used and free bytes |

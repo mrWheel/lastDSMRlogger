@@ -8,7 +8,7 @@
 // the published endpoint index over plain HTTP instead — see its refresh
 // hook). Every registry entry also carries a bar group: the logger bar shows
 // the feature views and ends with [System], the system bar shows the
-// settings views (Settings, Show RingFile, Tariffs, API) and ends with
+// settings views (Settings, Show RingFile, Events, Edit, Tariffs, API) and ends with
 // [Back], which returns to the logger screen last shown. Every bar is named
 // by a macOS-style leading caption ("Logger:" / "System:"). The realtime
 // Phase Load view opens first (at every start and reload of the page).
@@ -102,6 +102,10 @@ const VIEWS =
    group: "logger"},
   {id: "ringfile", label: "Show RingFile", section: "viewRingFile",
    command: () => "cmd=ringfile&ring=" + selectedRing(), group: "system"},
+  // The persistent event log is read over plain HTTP, oldest first, like the
+  // Status and Tariffs views; there is no browser write path for events.rfs.
+  {id: "events", label: "Events", section: "viewEvents", command: null,
+   refresh: refreshEventsView, group: "system"},
   // The RFS history editor (see the ring editor module below): reading and
   // saving run over plain HTTP (GET/POST /api/v3/ringedit) like the Tariffs
   // view. Nothing is fetched when the view opens or when the ring radio
@@ -179,6 +183,7 @@ function bindElements()
                "powerPanel", "powerTelegram", "powerRows",
                "powerScaleLabel", "powerSpark",
                "ringFileState", "refreshRingFile", "ringFileTable", "ringFileKeyHeader",
+               "eventsState", "refreshEvents", "eventsTable",
                "ringEditState", "ringEditHint", "ringEditTableWrap", "ringEditTable",
                "ringEditKeyHeader", "ringEditLoad", "ringEditCancel", "ringEditSave",
                "ringEditSaveTop", "ringEditFillGaps", "ringEditAddTariffs",
@@ -193,7 +198,7 @@ function bindElements()
                "statusState", "refreshStatus", "statusTable",
                "tariffsState", "refreshTariffs", "tariffsTable", "tariffsTableWrap",
                "tariffsGraphCanvasWrap", "tariffsGraphCanvas",
-               "viewSettings", "viewTelegrams", "viewPower", "viewRingFile", "viewRingEdit",
+               "viewSettings", "viewTelegrams", "viewPower", "viewRingFile", "viewEvents", "viewRingEdit",
                "viewHoursGraph",
                "viewDaysGraph", "viewMonthsGraph", "viewActualGraph", "viewStatus",
                "viewTariffs", "viewApi",
@@ -3375,6 +3380,99 @@ function renderRingFileList(message)
 
     tbody.appendChild(row);
   });
+}
+
+//-- --------------------------------------------------------------------------
+//-- Events view
+//-- --------------------------------------------------------------------------
+
+// The ring stores EEYYMMDDhhmmss as a number. Format its wall-clock fields
+// directly instead of passing them through the browser's time-zone conversion.
+function formatEventTimestamp(timestamp)
+{
+  const text = String(timestamp).padStart(14, "0");
+
+  if (!/^\d{14}$/.test(text))
+  {
+    return text;
+  }
+
+  return text.slice(0, 4) + "-" + text.slice(4, 6) + "-" + text.slice(6, 8) + " " +
+         text.slice(8, 10) + ":" + text.slice(10, 12) + ":" + text.slice(12, 14);
+}
+
+function setEventsState(message)
+{
+  el.eventsState.textContent = message;
+}
+
+function renderEvents(message)
+{
+  hideWaitingOverlay();
+
+  const tbody = el.eventsTable.tBodies[0];
+  tbody.textContent = "";
+
+  const records = (message && Array.isArray(message.records)) ? message.records : [];
+
+  if (!message || !message.available)
+  {
+    setEventsState("The event log is not available on the device.");
+    return;
+  }
+
+  if (records.length === 0)
+  {
+    setEventsState("No events retained yet.");
+    return;
+  }
+
+  setEventsState(records.length + " event" + ((records.length === 1) ? "" : "s") +
+                 " shown, oldest first.");
+
+  records.forEach((record) =>
+  {
+    const row = document.createElement("tr");
+    const cells = [
+      formatEventTimestamp(record.timestamp),
+      String(record.subsystem || ""),
+      String(record.reason || ""),
+    ];
+
+    cells.forEach((text) =>
+    {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.appendChild(cell);
+    });
+
+    tbody.appendChild(row);
+  });
+}
+
+function refreshEventsView()
+{
+  setEventsState("Loading the event log from /api/v3/events...");
+
+  fetch("/api/v3/events", {cache: "no-store"})
+    .then((response) =>
+    {
+      if (!response.ok)
+      {
+        throw new Error("HTTP " + response.status);
+      }
+
+      return response.json();
+    })
+    .then((data) =>
+    {
+      renderEvents(data);
+    })
+    .catch((error) =>
+    {
+      setEventsState("Could not load the event log: " + error.message + ".");
+      hideWaitingOverlay();
+    });
 }
 
 //-- --------------------------------------------------------------------------
@@ -9112,7 +9210,7 @@ function updateTariffsTooltip(hoverX, hoverY)
 
 // Builds the segmented control from the VIEWS registry for the active bar:
 // the logger bar shows the logger views and ends with [System], the system
-// bar shows the system views (Settings, Show RingFile, Tariffs, API) and
+// bar shows the system views (Settings, Show RingFile, Events, Edit, Tariffs, API) and
 // ends with [Back]. Every button carries the same .tab pill styling, so the
 // look and feel of the bar stays as it was and every future feature button
 // gets the styling and click wiring for free.
@@ -9399,6 +9497,12 @@ function boot()
     {
       sendRingFile();
     });
+  });
+
+  // The Events view reads the persistent log on demand and whenever it opens.
+  el.refreshEvents.addEventListener("click", () =>
+  {
+    refreshEventsView();
   });
 
   // The Edit view never reads a ring on its own: the radio group only names
