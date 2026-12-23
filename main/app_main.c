@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.3.25";
+static const char* PROG_VERSION = "v1.3.26";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -154,7 +154,12 @@ static volatile bool pendingDisplayOff = false;
 static loggerSettingsConfig activeNetworkConfig;
 
 //-- True while the station address is the fixed one from the settings.
-static bool fixedIpApplied = false;
+static volatile bool fixedIpApplied = false;
+
+//-- True when a fixed-mode session must obtain a fresh lease before the
+//-- requested last octet is pinned again. The network part comes from that
+//-- lease, so retaining an old static address across a reconnect is not enough.
+static volatile bool fixedIpRenewLease = false;
 
 //-- Lease work requested by a settings save, performed later by the Wi-Fi
 //-- task. Re-announcing the hostname or moving the address briefly leaves
@@ -262,6 +267,11 @@ static void applyNetworkIdentity(const loggerSettingsConfig* config, bool connec
   //-- address may come and go with the router, the .local name must not.
   announceMdns(wanted);
 
+  if (config->fixedIpLastOctet == 0u)
+  {
+    fixedIpRenewLease = false;
+  }
+
   if (!connected)
   {
     return;
@@ -277,8 +287,14 @@ static void applyNetworkIdentity(const loggerSettingsConfig* config, bool connec
     }
 
     uint8_t* octets = (uint8_t*)&ipInfo.ip.addr;
+    esp_netif_dhcp_status_t dhcpStatus = ESP_NETIF_DHCP_INIT;
+    esp_err_t statusResult = esp_netif_dhcpc_get_status(station, &dhcpStatus);
+    bool completeLease =
+        (ipInfo.ip.addr != 0) && (ipInfo.netmask.addr != 0) && (ipInfo.gw.addr != 0);
 
-    if (octets[3] != config->fixedIpLastOctet)
+    //-- A fixed-mode reconnect starts with a fresh DHCP lease. A static GOT_IP
+    //-- carries the old address and must not be mistaken for that lease.
+    if (fixedIpRenewLease)
     {
       if (deferLeaseWork)
       {
@@ -286,13 +302,65 @@ static void applyNetworkIdentity(const loggerSettingsConfig* config, bool connec
         return;
       }
 
+      if ((statusResult == ESP_OK) && (dhcpStatus == ESP_NETIF_DHCP_STARTED) && completeLease)
+      {
+        fixedIpRenewLease = false;
+      }
+      else
+      {
+        esp_err_t startResult = esp_netif_dhcpc_start(station);
+
+        if ((startResult != ESP_OK) && (startResult != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED))
+        {
+          LOGGER_LOGW(tag, "DHCP client could not be re-armed for fixed IP: %s",
+                      esp_err_to_name(startResult));
+        }
+
+        fixedIpApplied = false;
+        return;
+      }
+    }
+
+    bool alreadyFixed = (statusResult == ESP_OK) && (dhcpStatus == ESP_NETIF_DHCP_STOPPED) &&
+                        completeLease && (octets[3] == config->fixedIpLastOctet);
+
+    //-- A matching last octet is not enough while DHCP is still running: the
+    //-- next lease or reconnect could replace the address again. Only an
+    //-- already stopped DHCP client with the requested address is idempotent.
+    if (!alreadyFixed)
+    {
+      if (deferLeaseWork)
+      {
+        pendingFixedIp = true;
+        return;
+      }
+
+      if (!completeLease)
+      {
+        LOGGER_LOGW(tag, "fixed IP waits for a complete DHCP lease");
+        return;
+      }
+
       octets[3] = config->fixedIpLastOctet;
-      esp_netif_dhcpc_stop(station);
+      esp_err_t stopResult = esp_netif_dhcpc_stop(station);
+
+      if ((stopResult != ESP_OK) && (stopResult != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED))
+      {
+        LOGGER_LOGW(tag, "DHCP client could not be stopped for fixed IP: %s",
+                    esp_err_to_name(stopResult));
+        return;
+      }
 
       if (esp_netif_set_ip_info(station, &ipInfo) == ESP_OK)
       {
         fixedIpApplied = true;
+        fixedIpRenewLease = false;
         LOGGER_LOGI(tag, "station fixed to " IPSTR " (DHCP released)", IP2STR(&ipInfo.ip));
+
+        //-- esp_netif_set_ip_info() can emit GOT_IP before the mDNS responder
+        //-- has announced the new address. Re-create the records now so OTA,
+        //-- telnet and SMB clients resolve the fixed address, not the lease.
+        announceMdns(wanted);
       }
       else
       {
@@ -314,9 +382,20 @@ static void applyNetworkIdentity(const loggerSettingsConfig* config, bool connec
       return;
     }
 
-    esp_netif_dhcpc_start(station);
-    fixedIpApplied = false;
-    LOGGER_LOGI(tag, "fixed IP withdrawn, the station is on DHCP again");
+    esp_err_t startResult = esp_netif_dhcpc_start(station);
+
+    if ((startResult == ESP_OK) || (startResult == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED))
+    {
+      fixedIpApplied = false;
+      fixedIpRenewLease = false;
+      LOGGER_LOGI(tag, "fixed IP withdrawn, the station is on DHCP again");
+      announceMdns(wanted);
+    }
+    else
+    {
+      LOGGER_LOGW(tag, "DHCP client could not be restarted after fixed IP: %s",
+                  esp_err_to_name(startResult));
+    }
   }
   else if (hostnameChanged)
   {
@@ -331,6 +410,89 @@ static void applyNetworkIdentity(const loggerSettingsConfig* config, bool connec
     esp_netif_dhcpc_stop(station);
     esp_netif_dhcpc_start(station);
   }
+}
+
+//-- Return a fixed-mode session to DHCP before the next association. The
+//-- next lease supplies a current network part; the requested last octet is
+//-- pinned again only after that lease arrives.
+static void requestFixedIpRenewal(void)
+{
+  if (activeNetworkConfig.fixedIpLastOctet == 0u)
+  {
+    fixedIpRenewLease = false;
+  }
+
+  if ((activeNetworkConfig.fixedIpLastOctet == 0u) && !fixedIpApplied)
+  {
+    return;
+  }
+
+  if (activeNetworkConfig.fixedIpLastOctet != 0u)
+  {
+    fixedIpRenewLease = true;
+  }
+
+  esp_netif_t* station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+
+  if (station == NULL)
+  {
+    return;
+  }
+
+  esp_netif_dhcp_status_t dhcpStatus = ESP_NETIF_DHCP_INIT;
+  esp_err_t statusResult = esp_netif_dhcpc_get_status(station, &dhcpStatus);
+
+  if ((statusResult == ESP_OK) && (dhcpStatus == ESP_NETIF_DHCP_STARTED))
+  {
+    fixedIpApplied = false;
+    return;
+  }
+
+  esp_err_t startResult = esp_netif_dhcpc_start(station);
+
+  if ((startResult == ESP_OK) || (startResult == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED))
+  {
+    fixedIpApplied = false;
+    LOGGER_LOGI(tag, "fixed IP session released for a fresh DHCP lease");
+  }
+  else
+  {
+    LOGGER_LOGW(tag, "DHCP client could not be re-armed during recovery: %s",
+                esp_err_to_name(startResult));
+  }
+}
+
+//-- Services are armed only after the address and the selected address mode
+//-- agree. In particular, a fixed-to-DHCP withdrawal waits for the new lease
+//-- instead of starting listeners while lwIP is resetting the interface.
+static bool stationAddressReady(void)
+{
+  esp_netif_t* station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  esp_netif_ip_info_t ipInfo;
+
+  if ((station == NULL) || (esp_netif_get_ip_info(station, &ipInfo) != ESP_OK) ||
+      (ipInfo.ip.addr == 0))
+  {
+    return false;
+  }
+
+  if (activeNetworkConfig.fixedIpLastOctet != 0u)
+  {
+    if (fixedIpRenewLease)
+    {
+      return false;
+    }
+
+    esp_netif_dhcp_status_t dhcpStatus = ESP_NETIF_DHCP_INIT;
+    esp_err_t statusResult = esp_netif_dhcpc_get_status(station, &dhcpStatus);
+    uint8_t* octets = (uint8_t*)&ipInfo.ip.addr;
+
+    return (statusResult == ESP_OK) && (dhcpStatus == ESP_NETIF_DHCP_STOPPED) &&
+           (ipInfo.netmask.addr != 0) && (ipInfo.gw.addr != 0) &&
+           (octets[3] == activeNetworkConfig.fixedIpLastOctet);
+  }
+
+  return !fixedIpApplied;
 }
 
 //-- Notification from the settings view: the complete configuration was
@@ -612,11 +774,26 @@ static void wifiManagerResetPolicy(void)
 //-- (section 4: idempotent).
 static void handleStationUp(void)
 {
+  //-- Reapply the identity on every address event, including the event
+  //-- generated by esp_netif_set_ip_info(). The fixed-IP path is idempotent,
+  //-- so this cannot recurse; it also refreshes mDNS after a lease change.
+  applyNetworkIdentity(&activeNetworkConfig, true, false);
+
   if (servicesUp)
   {
     //-- A duplicated address signal (re-granted lease, or the periodic
     //-- reconciliation meeting the join event) must not stack a second
     //-- anything: the first arm of this session stands.
+    return;
+  }
+
+  if (!stationAddressReady())
+  {
+    stationHasIp = false;
+    ipDeadlineMs = managerNowMs() + WIFI_IP_DEADLINE_MS;
+    dhcpRetried = false;
+    loggerMqttSetNetworkReady(false);
+    LOGGER_LOGW(tag, "network services wait for a usable station address");
     return;
   }
 
@@ -662,11 +839,8 @@ static void handleStationUp(void)
   loggerBoardWifiConnected(ssid, ip);
   LOGGER_LOGI(tag, "station joined '%s' with IP %s, SPA reachable there", ssid, ip);
 
-  //-- The station now has an address: announce the stored hostname and,
-  //-- when a fixed last octet is configured, pin the address on top of the
-  //-- lease. Nothing is answered on these sockets yet, so the work runs at
-  //-- once.
-  applyNetworkIdentity(&activeNetworkConfig, true, false);
+  //-- The identity was applied before the address was read above, so the
+  //-- panel and log name the fixed address and every service starts there.
 
   //-- LWIP is up with the join: this is the moment the MQTT client may
   //-- resolve its broker, so publication is released here (it stays off
@@ -808,6 +982,9 @@ static void wifiManagerResync(void)
       LOGGER_LOGW(tag, "address gone (seen by the link reconciliation)");
       servicesUp = false;
       loggerMqttSetNetworkReady(false);
+      requestFixedIpRenewal();
+      ipDeadlineMs = managerNowMs() + WIFI_IP_DEADLINE_MS;
+      dhcpRetried = false;
     }
   }
 
@@ -890,6 +1067,7 @@ static void wifiManagerProcessEvent(const wifiManagerEvent* event)
     //-- no route to the broker. handleStationUp releases it again.
     servicesUp = false;
     loggerMqttSetNetworkReady(false);
+    requestFixedIpRenewal();
 
     if (!reconnectDue)
     {
@@ -940,6 +1118,7 @@ static void wifiManagerProcessEvent(const wifiManagerEvent* event)
     LOGGER_LOGW(tag, "station lost its address while still associated");
     servicesUp = false;
     loggerMqttSetNetworkReady(false);
+    requestFixedIpRenewal();
     ipDeadlineMs = now + WIFI_IP_DEADLINE_MS;
     dhcpRetried = false;
     break;

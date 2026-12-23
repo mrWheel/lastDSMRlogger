@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [130] - 23-12-2026 - 17:05
+fileVersion: [131] - 23-12-2026 - 18:46
 
-Buildnumber: 100
+Buildnumber: 101
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-23
 -->
@@ -1103,13 +1103,19 @@ live when the settings are saved.
 The hostname and fixed IP in the **Network** group take effect at the same
 save: the hostname is stored right away and announced to DHCP and mDNS, and
 the fixed IP pins the last octet of the granted address (the network part
-comes from the router's lease; empty or 0 returns to plain DHCP). The mDNS
-announcement comes from the `espressif/mdns` responder started with the
-network identity: the SPA is reachable as `http://<hostname>.local/`
-whatever the current lease address is (the default hostname gives
-`http://dsmrlogger.local/` when no name is configured), and the responder
-also publishes an `_http._tcp` service for service browsers. A save that
-renames the device moves the `.local` name along with the DHCP name. Work
+comes from the router's lease; empty or 0 returns to plain DHCP). A complete
+lease is required before DHCP is stopped and the static address is installed,
+even when the router happened to assign the requested last octet already. The
+mDNS records are refreshed after the address change so the SPA, OTA, telnet
+and SMB names resolve to the fixed address. On a fixed-mode reconnect a fresh
+lease is obtained first, and services are armed only when the address and the
+selected address mode agree; withdrawing the fixed IP likewise waits for the
+new DHCP lease. The mDNS announcement comes from the `espressif/mdns`
+responder started with the network identity: the SPA is reachable as
+`http://<hostname>.local/` whatever the current lease address is (the default
+hostname gives `http://dsmrlogger.local/` when no name is configured), and the
+responder also publishes an `_http._tcp` service for service browsers. A save
+that renames the device moves the `.local` name along with the DHCP name. Work
 that touches the lease itself — re-requesting it for a new name, pinning or
 withdrawing a fixed address — is performed by the Wi-Fi task within seconds
 after the save replies, because it briefly leaves the station interface and
