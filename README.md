@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [129] - 23-12-2026 - 16:12
+fileVersion: [130] - 23-12-2026 - 17:05
 
-Buildnumber: 99
+Buildnumber: 100
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-23
 -->
@@ -967,6 +967,7 @@ synchronises the ring files and reboots into the setup portal):
 |`telegram`       |decoded fields of the most recently accepted telegram (there is no `[seq]` argument any more) |
 |`raw`            |exact accepted bytes of the most recently accepted telegram, same newest-only rule |
 |`power`          |the realtime power frame of the newest accepted telegram         |
+|`events`         |complete persistent serious-event log from `events.rfs`, oldest first (up to 50 records), with date/time, subsystem and reason; read-only |
 |`showring <ring>`|stored records of one meter ring: `month`, `days` or `hours` (hours by default; `ringfile` stays as the old synonym) |
 |`ring2csv <ring> [csv]`|writes one meter ring to the volume; the ring selector is required (exporting is a write), the csv file name is asked unless it follows the command (empty = `YYMMDDhhmm-<ring>.csv`, newest period first) (see below) |
 |`populate <ring> [mode] [file]`|imports a LittleFS csv file into one meter ring: `hours`, `days` or `months`, mode `merge` (the default), `overwrite` or `update`; the file may follow the command directly (see below) |
