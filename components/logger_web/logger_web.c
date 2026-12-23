@@ -27,13 +27,16 @@
 
 #include "logger_web.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -4681,7 +4684,35 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
   //-- serious event (issue #104); navigation within the session is not.
   if (loggerControlClaim(LOGGER_CONTROL_WEB, clientFd))
   {
-    loggerEventsLog("web", "browser took control");
+    //-- Resolve the peer only when control changes hands; ordinary frames
+    //-- must not pay for another socket lookup.
+    char peerIp[INET6_ADDRSTRLEN] = "unknown";
+    struct sockaddr_storage peer;
+    socklen_t peerLength = sizeof peer;
+
+    if (getpeername(clientFd, (struct sockaddr*)&peer, &peerLength) == 0)
+    {
+      if (peer.ss_family == AF_INET)
+      {
+        const struct sockaddr_in* peer4 = (const struct sockaddr_in*)&peer;
+        (void)inet_ntop(AF_INET, &peer4->sin_addr, peerIp, sizeof peerIp);
+      }
+      else if (peer.ss_family == AF_INET6)
+      {
+        const struct sockaddr_in6* peer6 = (const struct sockaddr_in6*)&peer;
+
+        if (IN6_IS_ADDR_V4MAPPED(&peer6->sin6_addr))
+        {
+          (void)inet_ntop(AF_INET, &peer6->sin6_addr.s6_addr[12], peerIp, sizeof peerIp);
+        }
+        else
+        {
+          (void)inet_ntop(AF_INET6, &peer6->sin6_addr, peerIp, sizeof peerIp);
+        }
+      }
+    }
+
+    loggerEventsLog("web", "browser took control from %s", peerIp);
   }
 
   if (req->method == HTTP_GET)
