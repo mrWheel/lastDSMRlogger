@@ -27,13 +27,16 @@
 
 #include "logger_web.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -4681,7 +4684,18 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
   //-- serious event (issue #104); navigation within the session is not.
   if (loggerControlClaim(LOGGER_CONTROL_WEB, clientFd))
   {
-    loggerEventsLog("web", "browser took control");
+    //-- Resolve the peer only when control changes hands; ordinary frames
+    //-- must not pay for another socket lookup.
+    char peerIp[16] = "unknown";
+    struct sockaddr_in peer;
+    socklen_t peerLength = sizeof peer;
+
+    if (getpeername(clientFd, (struct sockaddr*)&peer, &peerLength) == 0)
+    {
+      (void)inet_ntop(AF_INET, &peer.sin_addr, peerIp, sizeof peerIp);
+    }
+
+    loggerEventsLog("web", "browser took control from %s", peerIp);
   }
 
   if (req->method == HTTP_GET)
