@@ -78,6 +78,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "logger_control.h"
+#include "logger_events.h"
 #include "logger_receiver.h"
 #include "logger_settings.h"
 #include "ring_file_store.h"
@@ -786,6 +787,7 @@ static bool openMeterRing(MeterRing* ring)
   if (result != ESP_OK)
   {
     LOGGER_LOGE(tag, "could not open ring file %s: %s", ring->path, esp_err_to_name(result));
+    loggerEventsLog("littlefs", "%s open failed: %s", ring->name, esp_err_to_name(result));
     return false;
   }
 
@@ -819,6 +821,7 @@ static bool openMeterRing(MeterRing* ring)
     if (result != ESP_OK)
     {
       LOGGER_LOGE(tag, "could not rebuild ring file %s: %s", ring->path, esp_err_to_name(result));
+      loggerEventsLog("littlefs", "%s rebuild failed: %s", ring->name, esp_err_to_name(result));
       return false;
     }
 
@@ -881,6 +884,7 @@ static void ensureRingRecordLayout(void)
   else
   {
     LOGGER_LOGW(tag, "could not write the ring layout marker: the rings rebuild again next boot");
+    loggerEventsLog("littlefs", "ring layout marker write failed");
   }
 }
 
@@ -1072,6 +1076,7 @@ static bool openMeterRings(void)
   {
     LOGGER_LOGE(tag, "could not mount LittleFS partition '%s' at %s: %s", STORE_PARTITION_LABEL,
                 STORE_MOUNT_POINT, esp_err_to_name(result));
+    loggerEventsLog("littlefs", "volume mount failed: %s", esp_err_to_name(result));
     return false;
   }
 
@@ -1118,6 +1123,10 @@ static bool openMeterRings(void)
   //-- published, even while one ring's system file is removed under its
   //-- freeze (the ring reopens by itself when the freeze expires).
   volumeMounted = true;
+
+  //-- The event writer may now open events.rfs beside the three meter rings.
+  //-- It waits for this signal, so it cannot race the store's mount sequence.
+  loggerEventsVolumeReady();
   return true;
 }
 
@@ -2543,6 +2552,7 @@ static void recoverPendingRingEdits(void)
       {
         LOGGER_LOGE(tag, "could not restore the %s ring backup (errno %d)", rings[ring].name,
                     errno);
+        loggerEventsLog("littlefs", "%s ring backup restore failed", rings[ring].name);
       }
 
       (void)unlink(journalPath);
@@ -2564,6 +2574,7 @@ static void recoverPendingRingEdits(void)
         {
           LOGGER_LOGE(tag, "could not restore the %s ring copy (errno %d)", rings[ring].name,
                       errno);
+          loggerEventsLog("littlefs", "%s ring copy restore failed", rings[ring].name);
         }
       }
       else
@@ -4228,6 +4239,7 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
     {
       LOGGER_LOGW(tag, "%s ring record for key %" PRIu64 " refused: %s", rings[ring].name, ringKey,
                   esp_err_to_name(result));
+      loggerEventsLog("littlefs", "%s ring write failed", rings[ring].name);
     }
 
     if (ring == LOGGER_RING_HOURS)
@@ -4271,6 +4283,7 @@ static void syncRing(loggerMeterRing_t ring)
   {
     LOGGER_LOGW(tag, "could not synchronize the %s ring: %s", rings[ring].name,
                 esp_err_to_name(result));
+    loggerEventsLog("littlefs", "%s ring sync failed", rings[ring].name);
   }
 }
 
@@ -4316,7 +4329,13 @@ static esp_err_t runSystemRemove(loggerMeterRing_t ring)
 
   //-- Flush what the ring staged, then release the handle: from here on
   //-- littlefs lets both files go.
-  (void)ringFileSync(active->handle);
+  esp_err_t syncResult = ringFileSync(active->handle);
+
+  if (syncResult != ESP_OK)
+  {
+    loggerEventsLog("littlefs", "%s ring sync failed before delete", active->name);
+  }
+
   ringFileClose(active->handle);
   active->handle = NULL;
 
@@ -4334,6 +4353,8 @@ static esp_err_t runSystemRemove(loggerMeterRing_t ring)
 
   if (removeErrno != 0)
   {
+    loggerEventsLog("littlefs", "%s ring delete failed", active->name);
+
     //-- The file would not go: reopen at once so the ring keeps logging
     //-- and let the console report the failure (no freeze started).
     openMeterRing(active);

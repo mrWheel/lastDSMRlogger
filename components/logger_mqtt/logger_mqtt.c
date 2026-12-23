@@ -39,6 +39,7 @@
 #include "freertos/task.h"
 #include "logger_board.h"
 #include "logger_control.h"
+#include "logger_events.h"
 #include "logger_receiver.h"
 #include "logger_tariffs.h"
 #include "mqtt_client.h"
@@ -97,6 +98,11 @@ static SemaphoreHandle_t settingsMutex;
 static esp_mqtt_client_handle_t client;
 static SemaphoreHandle_t clientMutex;
 static bool taskStarted = false;
+
+//-- Last broker-link state reported by the event handler. Persistent events
+//-- are edge-triggered: repeated disconnect notifications from one failed
+//-- reconnect attempt do not fill the 50-record serious-event ring.
+static volatile bool brokerLinkUp = false;
 
 //-- Telegram documents the client has published since boot: the MQTT task
 //-- increments it under clientMutex right after a successful publish and
@@ -353,11 +359,15 @@ static void mqttEventHandler(void* argument, esp_event_base_t eventBase, int32_t
     loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
                               "mqtt: connected to the broker");
 
-    //-- The panel log collects the broker link as a serious event (issue
-    //-- #56): one line when the connection comes up, at boot and on every
-    //-- reconnect. The wording fits the panel's single line (issue #60:
-    //-- the longer text wrapped). The password is never involved.
-    loggerBoardBootLog("mqtt : connected");
+    //-- The broker link coming up is a serious event (issue #104): it is
+    //-- persisted to the event ring and shown on the panel log, at boot and
+    //-- on every reconnect. Duplicate connected notifications do not create
+    //-- duplicate records. The password is never involved.
+    if (!brokerLinkUp)
+    {
+      brokerLinkUp = true;
+      loggerEventsLog("mqtt", "broker connected");
+    }
 
     //-- A fresh connection broadcasts at once: a subscriber that just
     //-- appeared sees the latest telegram without waiting a whole interval.
@@ -374,6 +384,12 @@ static void mqttEventHandler(void* argument, esp_event_base_t eventBase, int32_t
     LOGGER_LOGW(tag, "disconnected from the broker (retrying on its own)");
     loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
                               "mqtt: disconnected from the broker");
+
+    if (brokerLinkUp)
+    {
+      brokerLinkUp = false;
+      loggerEventsLog("mqtt", "broker disconnected");
+    }
   }
   else if (eventId == MQTT_EVENT_ERROR)
   {
@@ -419,6 +435,7 @@ static esp_err_t startClient(const MqttSettings* source)
   config.credentials.client_id = (source->clientId[0] != '\0') ? source->clientId : NULL;
 
   esp_mqtt_client_handle_t created = esp_mqtt_client_init(&config);
+  brokerLinkUp = false;
 
   if (created == NULL)
   {
@@ -450,6 +467,8 @@ static void stopClient(void)
     esp_mqtt_client_destroy(client);
     client = NULL;
   }
+
+  brokerLinkUp = false;
 
   //-- A new client carries no subscription yet.
   tariffSubscribed = false;

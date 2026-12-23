@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.3.18";
+static const char* PROG_VERSION = "v1.3.19";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -55,6 +55,7 @@ static const char* PROG_VERSION = "v1.3.18";
 #include "logger_board.h"
 #include "logger_contract.h"
 #include "logger_control.h"
+#include "logger_events.h"
 #include "logger_mqtt.h"
 #include "logger_pricing.h"
 #include "logger_receiver.h"
@@ -365,6 +366,15 @@ static void onSntpSynced(struct timeval* tv)
   LOGGER_LOGI(tag, "clock synchronised via %s", SNTP_SERVER);
 }
 
+//-- Keeps an existing boot-log line on the panel while also handing its text
+//-- to the persistent serious-event ring. The panel keeps its established
+//-- wrapping; the ring stores the subsystem and reason as separate fields.
+static void logBootEvent(const char* subsystem, const char* line)
+{
+  loggerBoardBootLog(line);
+  loggerEventsRecord(subsystem, line);
+}
+
 //-- The SMB share exposes the meter store's mounted LittleFS volume to the
 //-- local network through mrwheel's smb_server component. The share is
 //-- read/write and guest-accessible: a visitor can inspect, copy, replace,
@@ -404,7 +414,7 @@ static void startSmbShare(void)
 
   LOGGER_LOGI(tag, "SMB share '%s' open on port %u (read/write, guest access)", config.share_name,
               (unsigned)config.port);
-  loggerBoardBootLog("smb share up");
+  logBootEvent("smb", "smb share up");
 }
 
 //-- Direct firmware upload from the local network through mrwheel's
@@ -429,6 +439,13 @@ static esp_err_t prepareForOtaUpload(void* ctx)
   if (!loggerStoreRequestSyncAndWait(OTA_PREPARE_SYNC_TIMEOUT_MS))
   {
     LOGGER_LOGW(tag, "meter store did not synchronise within the OTA bound, continuing");
+  }
+
+  loggerEventsLog("system", "restart (OTA upload)");
+
+  if (!loggerEventsFlushAndWait(2000u))
+  {
+    LOGGER_LOGW(tag, "event log did not flush before the OTA restart");
   }
 
   return ESP_OK;
@@ -461,7 +478,7 @@ static void startOtaUpload(void)
 
   LOGGER_LOGI(tag, "OTA upload ready on TCP port %u (idf.py ota --host %s.local)",
               (unsigned)config.port, hostname);
-  loggerBoardBootLog("ota listener up");
+  logBootEvent("ota", "ota listener up");
 }
 
 //-- ==========================================================================
@@ -502,6 +519,11 @@ static QueueHandle_t wifiManagerQueue = NULL;
 static bool managerActive = false;
 static bool stationAssociated = false;
 static bool servicesUp = false;
+
+//-- True while a runtime Wi-Fi outage is open: set on the first station
+//-- drop after the handoff and cleared when the address returns, so the
+//-- loss and the recovery are each logged once per outage (issue #104).
+static bool wifiOutagePending = false;
 
 //-- Attempt bookkeeping for the current outage, owned by the Wi-Fi task.
 static bool reconnectDue = false;
@@ -650,25 +672,25 @@ static void handleStationUp(void)
   //-- while the station is down). On a recovery this is the re-arm the old
   //-- code missed: publication must travel again after the outage.
   loggerMqttSetNetworkReady(true);
-  loggerBoardBootLog("mqtt network ready");
+  logBootEvent("mqtt", "mqtt network ready");
 
   //-- The captive portal released port 80 when it stopped: serve the SPA and
   //-- open the telnet console. Each channel arbitrates its own clients: one
   //-- browser page and one telnet session may be active at the same time.
   loggerWebStart();
-  loggerBoardBootLog("web server up");
+  logBootEvent("web", "web server up");
 
   esp_err_t telnetStarted = loggerTelnetStart();
 
   if (telnetStarted != ESP_OK)
   {
     LOGGER_LOGE(tag, "telnet console could not start: %s", esp_err_to_name(telnetStarted));
-    loggerBoardBootLog("telnet failed");
+    logBootEvent("telnet", "telnet failed");
   }
   else
   {
     LOGGER_LOGI(tag, "telnet console open on port 23");
-    loggerBoardBootLog("telnet console up");
+    logBootEvent("telnet", "telnet console up");
   }
 
   startSmbShare();
@@ -689,11 +711,18 @@ static void handleStationUp(void)
     wifiPortalUsed = false;
 
     LOGGER_LOGW(tag, "portal setup complete: restarting into the stored credentials");
-    loggerBoardBootLog("setup done, restarting");
+    logBootEvent("system", "setup done, restarting");
 
     if (loggerStoreRequestSyncAndWait(WIFI_PORTAL_RESTART_SYNC_MS))
     {
       LOGGER_LOGI(tag, "ring files synchronised before the portal restart");
+    }
+
+    //-- The restart event is queued before the reboot; give the single event
+    //-- writer a bounded chance to commit it as well.
+    if (!loggerEventsFlushAndWait(2000u))
+    {
+      LOGGER_LOGW(tag, "event log did not flush before the portal restart");
     }
 
     vTaskDelay(pdMS_TO_TICKS(WIFI_PORTAL_RESTART_PAUSE_MS));
@@ -848,6 +877,14 @@ static void wifiManagerProcessEvent(const wifiManagerEvent* event)
     LOGGER_LOGW(tag, "station dropped (reason %" PRIu8 ", was associated %s, had address %s)",
                 event->reason, wasAssociated ? "yes" : "no", hadIp ? "yes" : "no");
 
+    //-- Wi-Fi loss is a serious event (issue #104): logged once per outage
+    //-- (edge-triggered); the recovery is logged when the address returns.
+    if (!wifiOutagePending)
+    {
+      wifiOutagePending = true;
+      loggerEventsLog("wifi", "station down (reason %" PRIu8 ")", event->reason);
+    }
+
     //-- Publication goes down with the link: without a station there is
     //-- no route to the broker. handleStationUp releases it again.
     servicesUp = false;
@@ -866,6 +903,19 @@ static void wifiManagerProcessEvent(const wifiManagerEvent* event)
     wifiManagerResetPolicy();
     stationAssociated = true;
     stationHasIp = true;
+
+    //-- Wi-Fi recovery after a logged loss is a serious event (issue
+    //-- #104). The first join of a run is recorded quietly because the
+    //-- established Wi-Fi panel lines already show it.
+    if (wifiOutagePending)
+    {
+      wifiOutagePending = false;
+      loggerEventsLog("wifi", "station up (recovered)");
+    }
+    else
+    {
+      loggerEventsRecord("wifi", "station joined");
+    }
 
     if (managerActive)
     {
@@ -1067,6 +1117,7 @@ static void onWifiPortalStart(void)
   //-- the restart that follows the join through the portal.
   wifiPortalUsed = true;
   loggerBoardWifiPortal(wifiPortalApSsid, "http://192.168.4.1/");
+  loggerEventsRecord("wifi", "setup portal open");
   LOGGER_LOGW(tag,
               "WIFI SETUP: captive portal open - join access point '%s' and open "
               "http://192.168.4.1/ to enter the Wi-Fi credentials",
@@ -1083,9 +1134,14 @@ static void onWifiPortalStart(void)
 static void onAuxGestureRestart(void)
 {
   LOGGER_LOGW(tag, "AUX gesture completed: restarting the device, ring files synchronise first");
-  loggerBoardBootLog("aux gesture: restart");
+  logBootEvent("system", "aux gesture: restart");
 
   loggerStoreRequestSyncAndWait(10000);
+
+  if (!loggerEventsFlushAndWait(2000u))
+  {
+    LOGGER_LOGW(tag, "event log did not flush before the panel restart");
+  }
 
   vTaskDelay(pdMS_TO_TICKS(1000));
   esp_restart();
@@ -1143,7 +1199,7 @@ static void wifiTask(void* argument)
   provisionerConfig.on_connected = onWifiConnected;
   provisionerConfig.on_portal_start = onWifiPortalStart;
 
-  loggerBoardBootLog("wifi connecting...");
+  logBootEvent("wifi", "wifi connecting...");
 
   esp_err_t result = wifi_prov_start(&provisionerConfig);
 
@@ -1316,6 +1372,41 @@ uint32_t bootCountGet(void)
 uint32_t bootResetReasonGet(void)
 {
   return bootLastResetReason;
+}
+
+//-- Short, readable name of a boot's reset reason for the event log: the
+//-- telnet console's full names are too long for the 48-character event
+//-- reason. A crash reason names the crash and a software reset names the
+//-- restart, so the boot event tells why the logger came up (issue #104).
+static const char* bootResetShortName(uint32_t reason)
+{
+  switch (reason)
+  {
+  case ESP_RST_POWERON:
+    return "power-on";
+  case ESP_RST_SW:
+    return "software restart";
+  case ESP_RST_PANIC:
+    return "crash: panic";
+  case ESP_RST_INT_WDT:
+    return "crash: interrupt watchdog";
+  case ESP_RST_TASK_WDT:
+    return "crash: task watchdog";
+  case ESP_RST_WDT:
+    return "crash: watchdog";
+  case ESP_RST_BROWNOUT:
+    return "brownout";
+  case ESP_RST_DEEPSLEEP:
+    return "deep-sleep wake";
+  case ESP_RST_EXT:
+    return "external pin";
+  case ESP_RST_USB:
+    return "USB";
+  case ESP_RST_JTAG:
+    return "JTAG";
+  default:
+    return "unknown reset";
+  }
 }
 
 //-- Zeroes the start counter on operator request (telnet `zerocounters`):
@@ -1514,14 +1605,14 @@ static void receiverStartTask(void* argument)
   if (started != ESP_OK)
   {
     LOGGER_LOGE(tag, "receiver could not start with stored settings: %s", esp_err_to_name(started));
-    loggerBoardBootLog("p1 receiver failed");
+    logBootEvent("receiver", "p1 receiver failed");
   }
   else
   {
     //-- The last boot line before the first telegram takes the screen over:
     //-- the panel keeps this log until then, and the log screen keeps it
     //-- alive afterwards (issue #18).
-    loggerBoardBootLog("Waiting for Telegram");
+    logBootEvent("receiver", "Waiting for Telegram");
   }
 
   vTaskDelete(NULL);
@@ -1570,6 +1661,18 @@ void app_main(void)
 
   loggerBoardSetEnabled(true);
 
+  //-- Start the persistent event writer before the first boot line. The
+  //-- writer waits for the store's volume-ready signal, so early boot events
+  //-- are queued rather than lost.
+  esp_err_t eventsStarted = loggerEventsStart();
+
+  if (eventsStarted != ESP_OK)
+  {
+    LOGGER_LOGE(tag, "event log could not start: %s", esp_err_to_name(eventsStarted));
+  }
+
+  loggerEventsLog("system", "boot (%s)", bootResetShortName(bootLastResetReason));
+
   //-- The AUX button carries the physical restart gesture (issue #23): the
   //-- board task completes the gesture and calls the callback above.
   loggerBoardSetGestureRestartCallback(onAuxGestureRestart);
@@ -1579,7 +1682,7 @@ void app_main(void)
   //-- the screen over with the power screens.
   char bootLine[48];
   snprintf(bootLine, sizeof bootLine, "start %s", PROG_VERSION);
-  loggerBoardBootLog(bootLine);
+  logBootEvent("system", bootLine);
 
   //-- The phase power price boxes ask this application for the active price
   //-- per kWh (the board itself never depends on the tariff or settings
@@ -1605,6 +1708,7 @@ void app_main(void)
   //-- The parser library version rides along on the boot log so the panel
   //-- shows which parser build is decoding the telegrams.
   loggerBoardShowParserVersion(dsmrParserVersion());
+  loggerEventsRecord("parser", dsmrParserVersion());
 
   //-- The single-operator arbiter for the web and telnet control channels:
   //-- ready before any server can claim control.
@@ -1642,7 +1746,7 @@ void app_main(void)
     //-- The boot still ends on the same final line: with no stored
     //-- configuration the receiver task never starts, and without this
     //-- line the boot log would end mid-sequence (issue #18).
-    loggerBoardBootLog("Waiting for Telegram");
+    logBootEvent("receiver", "Waiting for Telegram");
   }
 
   //-- The settings view notifies this application after a complete save so
@@ -1652,27 +1756,27 @@ void app_main(void)
   //-- The meter store runs on its own task: it mounts the LittleFS storage
   //-- partition and keeps the last 73 hour, 47 day and 25 month records in
   //-- three buffered ring files, synchronized together at every hour change.
-  loggerBoardBootLog("store task starting");
+  logBootEvent("littlefs", "store task starting");
 
   esp_err_t storeStarted = loggerStoreInit();
 
   if (storeStarted != ESP_OK)
   {
     LOGGER_LOGE(tag, "meter store could not start: %s", esp_err_to_name(storeStarted));
-    loggerBoardBootLog("store task failed");
+    logBootEvent("littlefs", "store task failed");
   }
 
   //-- The dynamic electricity tariffs: shared ingestion for the MQTT
   //-- tariff topic and the API, with the accepted schedule persisted on the
   //-- meter store's volume (loaded lazily once that volume is mounted).
-  loggerBoardBootLog("tariffs task starting");
+  logBootEvent("tariffs", "tariffs task starting");
 
   esp_err_t tariffsStarted = loggerTariffsInit();
 
   if (tariffsStarted != ESP_OK)
   {
     LOGGER_LOGE(tag, "tariffs could not start: %s", esp_err_to_name(tariffsStarted));
-    loggerBoardBootLog("tariffs task failed");
+    logBootEvent("tariffs", "tariffs task failed");
   }
   else
   {
@@ -1700,7 +1804,7 @@ void app_main(void)
     }
   }
 
-  loggerBoardBootLog("wifi task starting");
+  logBootEvent("wifi", "wifi task starting");
 
   BaseType_t created =
       xTaskCreate(wifiTask, "wifiProvision", WIFI_TASK_STACK_BYTES, NULL, WIFI_TASK_PRIORITY, NULL);

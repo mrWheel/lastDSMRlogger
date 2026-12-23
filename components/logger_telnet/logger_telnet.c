@@ -78,6 +78,7 @@
 #include "freertos/task.h"
 #include "logger_contract.h"
 #include "logger_control.h"
+#include "logger_events.h"
 #include "logger_mqtt.h"
 #include "logger_receiver.h"
 #include "logger_settings.h"
@@ -2838,6 +2839,13 @@ static bool handleLine(int fd, char* line)
 
       //-- A short grace period so the farewell really leaves the socket
       //-- before the reboot takes the stack down.
+      loggerEventsLog("system", "restart (telnet)");
+
+      if (!loggerEventsFlushAndWait(2000u))
+      {
+        LOGGER_LOGW(tag, "event log did not flush before the telnet restart");
+      }
+
       vTaskDelay(pdMS_TO_TICKS(500));
       esp_restart();
     }
@@ -2863,6 +2871,7 @@ static bool handleLine(int fd, char* line)
       {
         telnetPrintf(fd, "\r\nerasing the Wi-Fi credentials failed: %s\r\n",
                      esp_err_to_name(erased));
+        loggerEventsLog("wifi", "credential erase failed");
       }
       else
       {
@@ -2882,6 +2891,13 @@ static bool handleLine(int fd, char* line)
         {
           telnetSendText(fd, "ring synchronisation did not confirm in time "
                              "(is the meter store running?)\r\n");
+        }
+
+        loggerEventsLog("system", "restart (Wi-Fi erase)");
+
+        if (!loggerEventsFlushAndWait(2000u))
+        {
+          LOGGER_LOGW(tag, "event log did not flush before the Wi-Fi erase restart");
         }
 
         //-- A short grace period so the farewell really leaves the socket
@@ -3766,16 +3782,17 @@ static void telnetEvictCallback(loggerControlClient evicted, int evictedFd)
 //-- Console task
 //-- --------------------------------------------------------------------------
 
-//-- No board (TFT) calls on this task: loggerBoardShowScreen() draws under
-//-- the board mutex, which the panel refresh path can hold for a long
-//-- window while it repaints. A console task must never wait behind a
-//-- screen redraw, so telnet activity is reported on the console only.
+//-- The panel event update uses a short bounded mutex wait, never the
+//-- unbounded wait used by the boot-log path: a console task must not wait
+//-- behind a screen redraw. Persistent events still reach the ring when the
+//-- panel update is skipped.
 static void telnetCloseClient(int fd)
 {
   loggerControlConsoleSetPrompt(NULL);
   loggerControlRelease(LOGGER_CONTROL_TELNET, fd);
   close(fd);
   LOGGER_LOGI(tag, "telnet client %d disconnected", fd);
+  loggerEventsLog("telnet", "client disconnected");
 }
 
 //-- Creates, binds and listens on the console port. Returns the socket or -1.
@@ -4009,8 +4026,11 @@ static void telnetTaskLoop(void* argument)
         //-- Claiming the console slot evicts an older telnet session
         //-- through its arbiter callback (farewell line and shut-down
         //-- socket); the web page holds its own slot and keeps running
-        //-- untouched.
-        loggerControlClaim(LOGGER_CONTROL_TELNET, newFd);
+        //-- untouched. A client connecting is a serious event (issue #104).
+        if (loggerControlClaim(LOGGER_CONTROL_TELNET, newFd))
+        {
+          loggerEventsLog("telnet", "client connected %s", peerIp);
+        }
 
         if ((clientFd >= 0) && (clientFd != newFd))
         {
