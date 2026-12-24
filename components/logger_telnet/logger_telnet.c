@@ -148,7 +148,7 @@ static const char* tag = "loggerTelnet";
   "empty line cancels): "
 
 //-- Question the populate command asks when the column names of the chosen
-//-- csv file are not the standard OBIS ones; y/yes takes the columns in the
+//-- csv file are not the standard consumption ones; y/yes takes the columns in the
 //-- ring's own order, anything else (empty line included) cancels.
 #define TELNET_POPULATE_COLUMN_QUESTION                                                            \
   "Import file column names are not standard - Continue (N/y)? "
@@ -662,7 +662,7 @@ static void printHelp(int fd)
           "                     (default) fills free slots, overwrite clears the ring\r\n"
           "                     first, update only revises stored periods; the file\r\n"
           "                     may follow the command directly; a file whose column\r\n"
-          "                     names are not the standard OBIS ones asks Continue\r\n"
+          "                     names are not the standard consumption ones asks Continue\r\n"
           "                     (N/y) and then takes the columns in the ring's order\r\n"
           "  filesystem {list|delete|rename|show} [file]\r\n"
           "                     LittleFS volume: list files with sizes, capacity\r\n"
@@ -2099,7 +2099,7 @@ static void runPopulate(int fd, const char* fileName, bool byColumn)
 
 //-- Entry of both populate paths (the typed file-name answer and a file that
 //-- follows the command directly): checks the column names of the file
-//-- before importing. A header whose names are not the standard OBIS ones
+//-- before importing. A header whose names are not the standard consumption ones
 //-- asks the operator first; y/yes on the next line takes the columns in the
 //-- ring's own order, anything else cancels. A file that cannot be inspected
 //-- (missing, unmounted volume) goes straight to the import, which reports

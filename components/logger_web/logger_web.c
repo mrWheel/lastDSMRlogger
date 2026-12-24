@@ -125,10 +125,10 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 #define WEB_POWER_JSON_BYTES 6144
 #define WEB_DETAIL_JSON_BYTES (24u * 1024u)
 //-- The ring file JSON lists every retained record of one ring (the hours
-//-- ring is the largest at seventy-three: key, five counters and three
-//-- tariff amounts each), so it is sized with headroom above the fullest
-//-- table.
-#define WEB_RINGFILE_JSON_BYTES (16u * 1024u)
+//-- ring is the largest at seventy-three) with cumulative readings,
+//-- consumption deltas, amounts, row pins and snapshot metadata, so it has
+//-- headroom above the fullest table.
+#define WEB_RINGFILE_JSON_BYTES (40u * 1024u)
 //-- The event log holds fifty records. JSON escaping can expand each fixed-
 //-- width text field sixfold, so the frame needs room for the worst case as
 //-- well as the timestamp and field names.
@@ -1971,42 +1971,82 @@ static void appendPowerJson(stringBuilder* sb)
   sbAppend(sb, "]}");
 }
 
-//-- Ring file frame for the SPA Show RingFile view: every retained record
-//-- of the selected meter ring (hours, days or months), newest period
-//-- first, exactly as the ring walk returns them. The counters keep the
-//-- units of the telegram (kWh and m³), the tariff amounts are in EUR under
-//-- the direction rubrics ti (import), te (export) and tG (gas) — the
-//-- fictional billing cents while no calculator is registered — and the
-//-- stored network and transport amount under the rubric nc. ring echoes
-//-- the walked selector and
-//-- available reports whether the store walk completed: while the store
-//-- task never opened its rings the records array simply stays empty.
-typedef struct
+//-- Ring file frame for the SPA Show RingFile view and the v3 API. The
+//-- established edT1/.../gas fields remain cumulative readings for existing
+//-- clients. The consumption object carries the same per-period deltas and
+//-- channel names as the editor POST, and the row pins make the snapshot
+//-- suitable for the corresponding typed save API. The oldest row has no
+//-- older baseline and therefore reports zero consumption with hasBaseline
+//-- false.
+static float ringFileConsumptionDelta(const loggerMeterRecord* newer,
+                                      const loggerMeterRecord* older, uint32_t channel)
 {
-  stringBuilder* sb;
-  uint32_t emitted;
-} RingFileEmit;
+  const float* newerField = NULL;
+  const float* olderField = NULL;
 
-//-- Visitor of the ring walk: appends one record as a JSON object. Runs on
-//-- the httpd task between the walk's own cursor operations.
-static bool appendRingFileRecord(uint64_t key, const loggerMeterRecord* record, void* userData)
+  switch (channel)
+  {
+  case 0u:
+    newerField = &newer->energyDeliveredTariff1Kwh;
+    olderField = &older->energyDeliveredTariff1Kwh;
+    break;
+  case 1u:
+    newerField = &newer->energyDeliveredTariff2Kwh;
+    olderField = &older->energyDeliveredTariff2Kwh;
+    break;
+  case 2u:
+    newerField = &newer->energyReturnedTariff1Kwh;
+    olderField = &older->energyReturnedTariff1Kwh;
+    break;
+  case 3u:
+    newerField = &newer->energyReturnedTariff2Kwh;
+    olderField = &older->energyReturnedTariff2Kwh;
+    break;
+  default:
+    newerField = &newer->gasDeliveredM3;
+    olderField = &older->gasDeliveredM3;
+    break;
+  }
+
+  const int64_t newerMilli = llroundf(*newerField * 1000.0f);
+  const int64_t olderMilli = llroundf(*olderField * 1000.0f);
+  return (float)(newerMilli - olderMilli) / 1000.0f;
+}
+
+static void appendRingFileRecordJson(stringBuilder* sb, uint32_t index,
+                                     const loggerStoreEditorRecord* row,
+                                     const loggerStoreEditorRecord* older, bool first)
 {
-  RingFileEmit* emit = (RingFileEmit*)userData;
-  stringBuilder* sb = emit->sb;
+  static const char* const consumptionNames[LOGGER_STORE_EDITOR_CHANNELS] = {"edT1", "edT2", "erT1",
+                                                                             "erT2", "gas"};
+  const loggerMeterRecord* record = &row->record;
 
   sbAppendFmt(sb,
               "%s{\"key\":%" PRIu64 ",\"edT1\":%.3f,\"edT2\":%.3f,\"erT1\":%.3f,\"erT2\":%.3f,"
-              "\"gas\":%.3f,\"ti\":%.2f,\"te\":%.2f,\"tG\":%.2f,\"nc\":%.2f}",
-              (emit->emitted > 0u) ? "," : "", key, record->energyDeliveredTariff1Kwh,
+              "\"gas\":%.3f,\"ti\":%.2f,\"te\":%.2f,\"tG\":%.2f,\"nc\":%.2f",
+              first ? "" : ",", row->key, record->energyDeliveredTariff1Kwh,
               record->energyDeliveredTariff2Kwh, record->energyReturnedTariff1Kwh,
               record->energyReturnedTariff2Kwh, record->gasDeliveredM3,
               record->tariffAmountImportEuro, record->tariffAmountExportEuro,
               record->tariffAmountGasEuro, record->networkCostsEuro);
-  emit->emitted++;
+  sbAppendFmt(sb, ",\"index\":%" PRIu32 ",\"checksum\":%" PRIu32 ",\"staged\":%s,\"locked\":%s",
+              index, row->checksum, row->staged ? "true" : "false", row->locked ? "true" : "false");
+  sbAppend(sb, ",\"consumption\":{");
 
-  //-- Stop the walk the moment the buffer is full: the client receives the
-  //-- records that fit instead of a truncated JSON tail.
-  return !sb->overflow;
+  for (uint32_t channel = 0u; channel < LOGGER_STORE_EDITOR_CHANNELS; channel++)
+  {
+    const float value =
+        (older != NULL) ? ringFileConsumptionDelta(record, &older->record, channel) : 0.0f;
+    sbAppendFmt(sb, "%s\"%s\":%.3f", (channel > 0u) ? "," : "", consumptionNames[channel],
+                (double)value);
+  }
+
+  sbAppendFmt(sb,
+              "},\"amounts\":{\"ti\":%.2f,\"te\":%.2f,\"tg\":%.2f},\"network\":%.2f,"
+              "\"hasBaseline\":%s}",
+              (double)record->tariffAmountImportEuro, (double)record->tariffAmountExportEuro,
+              (double)record->tariffAmountGasEuro, (double)record->networkCostsEuro,
+              (older != NULL) ? "true" : "false");
 }
 
 //-- The optional ring selector of a ring file request: "ring=hours|days|"
@@ -2034,15 +2074,41 @@ static bool ringFromParameters(const char* parameters, loggerMeterRing_t* ring)
 
 static void appendRingFileJson(stringBuilder* sb, loggerMeterRing_t ring)
 {
-  RingFileEmit emit;
-  memset(&emit, 0, sizeof emit);
-  emit.sb = sb;
+  loggerStoreEditorMeta meta;
+  memset(&meta, 0, sizeof meta);
+  loggerStoreEditorRecord* rows =
+      webAllocate(sizeof(loggerStoreEditorRecord) * LOGGER_STORE_EDITOR_MAX_EDITS);
+
+  if (rows == NULL)
+  {
+    sbAppendFmt(sb, "{\"type\":\"ringfile\",\"ring\":\"%s\",\"records\":[],\"available\":false}",
+                loggerStoreRingName(ring));
+    return;
+  }
+
+  uint32_t count = 0u;
+  const esp_err_t walked =
+      loggerStoreEditorSnapshot(ring, &meta, rows, LOGGER_STORE_EDITOR_MAX_EDITS, &count);
 
   sbAppendFmt(sb, "{\"type\":\"ringfile\",\"ring\":\"%s\",\"records\":[",
               loggerStoreRingName(ring));
-  esp_err_t walked = loggerStoreListRecords(ring, appendRingFileRecord, &emit);
-  sbAppend(sb, "],\"available\":");
-  sbAppendFmt(sb, "%s}", (walked == ESP_OK) ? "true" : "false");
+
+  for (uint32_t index = 0u; index < count; index++)
+  {
+    appendRingFileRecordJson(sb, index, &rows[index],
+                             ((index + 1u) < count) ? &rows[index + 1u] : NULL, index == 0u);
+  }
+
+  sbAppendFmt(sb,
+              "],\"available\":%s,\"count\":%" PRIu32 ",\"newestKey\":%" PRIu64
+              ",\"capacity\":%" PRIu32 ",\"clockSynced\":%s,\"openPeriodKey\":%" PRIu64
+              ",\"anchorOk\":%s,\"anchorProblem\":",
+              (walked == ESP_OK) ? "true" : "false", meta.count, (count > 0u) ? rows[0].key : 0u,
+              meta.capacity, meta.clockSynced ? "true" : "false", meta.openPeriodKey,
+              meta.anchorOk ? "true" : "false");
+  sbAppendJsonString(sb, meta.anchorProblem);
+  sbAppend(sb, "}");
+  free(rows);
 }
 
 //-- --------------------------------------------------------------------------
@@ -3199,20 +3265,40 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
 //-- v3 API: ring file upload (the complete-file replacement, issue #93)
 //-- ------------------------------------------------------------------------
 
-//-- Replaces one ring file with an uploaded complete copy: the raw request
-//-- body is the whole .rfs file as another device's volume carries it (not
-//-- row edits — the editor POST above applies pinned row edits only), and
-//-- ?ring= names the ring file to replace. The store task validates the
-//-- bytes as a ring of the selected ring's schema and publishes them as one
-//-- transaction; the answer names the ring and its record count.
+//-- A JSON body applies the pinned consumption/amount edits exposed by the
+//-- ring-file GET, using the same store transaction as the editor POST. A
+//-- binary body instead replaces one ring file with an uploaded complete
+//-- copy: the raw request body is the whole .rfs file as another device's
+//-- volume carries it, and ?ring= names the ring file to replace. The store
+//-- task validates raw bytes as a ring of the selected schema and publishes
+//-- them as one transaction; the answer names the ring and its record count.
 static esp_err_t handleRingUploadPost(httpd_req_t* req)
 {
   int contentLength = req->content_len;
 
-  if ((contentLength <= 0) || (contentLength > WEB_RINGUPLOAD_BODY_MAX))
+  if (contentLength <= 0)
   {
-    return sendError(req, 400,
-                     (contentLength <= 0) ? "missing file body" : "the upload exceeds the bound");
+    return sendError(req, 400, "missing file body");
+  }
+
+  //-- A JSON body is the ring-file snapshot/edit form of the same API. Keep
+  //-- the raw .rfs path for binary uploads, but let clients use the consumption
+  //-- fields and row pins exposed by GET /api/v3/ringfile without another
+  //-- endpoint or a filesystem path.
+  char contentType[128];
+  contentType[0] = '\0';
+  const bool jsonBody = (httpd_req_get_hdr_value_str(req, "Content-Type", contentType,
+                                                     sizeof contentType) == ESP_OK) &&
+                        (strstr(contentType, "application/json") != NULL);
+
+  if (jsonBody)
+  {
+    return handleRingEditPost(req);
+  }
+
+  if (contentLength > WEB_RINGUPLOAD_BODY_MAX)
+  {
+    return sendError(req, 400, "the upload exceeds the bound");
   }
 
   loggerMeterRing_t ring = LOGGER_RING_HOURS;
@@ -3767,7 +3853,7 @@ static esp_err_t handleTariffsElectricityPost(httpd_req_t* req)
 //-- volume listing and the csv rendering of a ring — are added as JSON (or
 //-- csv text) in this section. The two actions the SPA normally sends over
 //-- the WebSocket (save settings, report the viewed screen) are the POST
-//-- endpoints below; a populate import stays on the console. There is no
+//-- endpoints below; CSV import has its own POST below. There is no
 //-- unversioned /api/ surface anymore: everything lives under /api/v3/.
 
 typedef struct
@@ -3796,11 +3882,11 @@ static const ApiV3Entry apiV3Entries[] = {
     {"GET", "/api/v3/raw", "exact bytes of the most recently accepted telegram (text/plain)"},
     {"GET", "/api/v3/power", "realtime power frame of the newest telegram with its sample history"},
     {"GET", "/api/v3/ringfile?ring=<hours|days|months>",
-     "stored records of one meter ring, newest first"},
+     "stored records of one meter ring, newest first, with cumulative readings, consumption deltas "
+     "and editor row pins"},
     {"POST", "/api/v3/ringfile",
-     "replaces one ring file with an uploaded complete copy: the raw request "
-     "body is the whole .rfs file (not row edits); ?ring=<hours|days|months> "
-     "selects the ring file to replace"},
+     "applies a JSON ring-file snapshot/edit body like /api/v3/ringedit, or replaces one ring with "
+     "an uploaded raw .rfs body; ?ring=<hours|days|months> selects a raw upload"},
     {"GET", "/api/v3/events",
      "persistent serious-event log, oldest first, with timestamp, subsystem and reason"},
     {"GET", "/api/v3/graph?ring=<hours|days|months>",
@@ -3808,7 +3894,11 @@ static const ApiV3Entry apiV3Entries[] = {
     {"GET", "/api/v3/actualgraph", "five-minute energy windows of the Actual view (Wh per phase)"},
     {"GET", "/api/v3/store", "LittleFS volume: files with sizes, capacity and free space"},
     {"GET", "/api/v3/csv?ring=<hours|days|months>",
-     "one meter ring as re-importable csv (text/csv, the ring2csv content)"},
+     "one meter ring as consumption csv (text/csv, English columns and period deltas)"},
+    {"POST", "/api/v3/csv",
+     "imports a CSV body through the populate conversion; ?ring=<hours|days|months> is required "
+     "and "
+     "?mode=merge|overwrite|update is optional"},
     {"POST", "/api/v3/view", "reports the active browser screen name to the device display"},
     {"GET", "/api/v3/ringedit?ring=<hours|days|months>",
      "editor snapshot of one meter ring: retained records newest first with row pins and calendar "
@@ -4189,10 +4279,10 @@ static esp_err_t handleApiV3StoreGet(httpd_req_t* req)
 
 static esp_err_t handleApiV3CsvGet(httpd_req_t* req)
 {
-  //-- The csv content the console's ring2csv command writes to the volume,
-  //-- served directly as a download: same header, same lines, same file
-  //-- name (the text re-imports through populate unchanged). The optional
-  //-- ?ring= query selects the ring (hours by default).
+  //-- The consumption csv content the console's ring2csv command writes to
+  //-- the volume, served directly as a download: same English header and
+  //-- period deltas, re-importable through populate with the latest-telegram
+  //-- anchor. The optional ?ring= query selects the ring (hours by default).
   loggerMeterRing_t ring = LOGGER_RING_HOURS;
   const char* query = strchr(req->uri, '?');
 
@@ -4229,6 +4319,107 @@ static esp_err_t handleApiV3CsvGet(httpd_req_t* req)
   esp_err_t result = httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
   free(text);
   return result;
+}
+
+static bool csvPopulateModeFromParameters(const char* parameters, loggerPopulateMode_t* outMode)
+{
+  *outMode = LOGGER_POPULATE_MERGE;
+  char name[16];
+
+  if (!formGet(parameters, "mode", name, sizeof name))
+  {
+    return true;
+  }
+
+  if (strcmp(name, "merge") == 0)
+  {
+    *outMode = LOGGER_POPULATE_MERGE;
+  }
+  else if (strcmp(name, "overwrite") == 0)
+  {
+    *outMode = LOGGER_POPULATE_OVERWRITE;
+  }
+  else if (strcmp(name, "update") == 0)
+  {
+    *outMode = LOGGER_POPULATE_UPDATE;
+  }
+  else
+  {
+    return false;
+  }
+
+  return true;
+}
+
+//-- Imports a CSV document through the same store path as the console's
+//-- populate command. The ring and optional mode are query parameters; the
+//-- body is CSV text, never a filesystem path or a raw RFS image.
+static esp_err_t handleApiV3CsvPost(httpd_req_t* req)
+{
+  const int contentLength = req->content_len;
+
+  if ((contentLength <= 0) || ((size_t)contentLength > WEB_RINGEDIT_BODY_MAX))
+  {
+    return sendError(req, 400,
+                     (contentLength <= 0) ? "missing CSV body" : "the CSV body exceeds the bound");
+  }
+
+  const char* query = strchr(req->uri, '?');
+  loggerMeterRing_t ring = LOGGER_RING_HOURS;
+  loggerPopulateMode_t mode = LOGGER_POPULATE_MERGE;
+
+  if ((query == NULL) || !ringFromParameters(query + 1, &ring))
+  {
+    return sendError(req, 400, "the CSV import needs ?ring=<hours|days|months>");
+  }
+
+  if (!csvPopulateModeFromParameters(query + 1, &mode))
+  {
+    return sendError(req, 400, "unknown populate mode");
+  }
+
+  char* body = webAllocate((size_t)contentLength);
+
+  if (body == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  int received = 0;
+
+  while (received < contentLength)
+  {
+    const int chunk = httpd_req_recv(req, body + received, (size_t)(contentLength - received));
+
+    if (chunk <= 0)
+    {
+      free(body);
+      return sendError(req, 400, "cannot read CSV body");
+    }
+
+    received += chunk;
+  }
+
+  loggerStoreImportResult result;
+  const esp_err_t outcome =
+      loggerStorePopulateRingText(ring, body, (size_t)contentLength, mode, &result);
+  free(body);
+
+  if (outcome != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "v3 csv import refused (%s ring): %s", loggerStoreRingName(ring),
+                (result.firstError[0] != '\0') ? result.firstError : esp_err_to_name(outcome));
+    return sendRingEditError(req, outcome,
+                             (result.firstError[0] != '\0') ? result.firstError
+                                                            : "the CSV import was refused");
+  }
+
+  char reply[192];
+  snprintf(reply, sizeof reply,
+           "{\"ok\":true,\"type\":\"csv\",\"ring\":\"%s\",\"rows\":%" PRIu32 ",\"written\":%" PRIu32
+           "}",
+           loggerStoreRingName(ring), result.rowsRead, result.bucketsWritten);
+  return sendJson(req, reply);
 }
 
 //-- Sequence of the most recently accepted telegram (the newest entry of
@@ -5578,6 +5769,7 @@ esp_err_t loggerWebStart(void)
   registerUri(server, "/api/v3/actualgraph", HTTP_GET, false, handleActualGraphGet);
   registerUri(server, "/api/v3/store", HTTP_GET, false, handleApiV3StoreGet);
   registerUri(server, "/api/v3/csv", HTTP_GET, false, handleApiV3CsvGet);
+  registerUri(server, "/api/v3/csv", HTTP_POST, false, handleApiV3CsvPost);
   registerUri(server, "/api/v3/view", HTTP_POST, false, handleViewReport);
 
   //-- The RFS history editor (the SPA's Edit view): the bounded typed SPA

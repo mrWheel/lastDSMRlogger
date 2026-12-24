@@ -26,19 +26,18 @@
 //-- once per configured rfs synchronisation interval so the staged records
 //-- reach storage; snapshots of one period coalesce in the staging buffers.
 //-- The console's populate command feeds historical periods in through
-//-- loggerStorePopulateRing(): a semicolon separated csv file from the
-//-- volume root (the import csv files are shipped there by the storage
-//-- partition image built from the project's storageImage/ folder), keyed
-//-- by period and columned by OBIS code, is edited into one ring: missing
-//-- counter values become 0.0, while a missing or blank ti, te, tg or nc
-//-- value is computed from the stored settings (the three tariff amounts
-//-- priced with the mean of the manual tariff 1 and tariff 2 prices per
-//-- direction, and the prorated network and transport month amount). A mode
-//-- picks what happens to the records
-//-- the ring already holds: merge (default) backfills, overwrite clears the
-//-- ring before importing and update only revises stored periods. The
-//-- console's ring2csv command writes one ring back to the volume root as
-//-- a re-importable csv through loggerStoreRingToCsv().
+//-- loggerStorePopulateRing(): a semicolon separated csv file from the volume
+//-- root, keyed by period and columned by the English consumption names, is
+//-- converted back to cumulative readings from the latest accepted telegram.
+//-- Legacy OBIS cumulative files remain readable. Missing or blank ti, te, tg
+//-- or nc values are computed from the stored settings (the three tariff
+//-- amounts priced with the mean of the manual tariff 1 and tariff 2 prices
+//-- per direction, and the prorated network and transport month amount). A
+//-- mode picks what happens to the records the ring already holds: merge
+//-- (default) backfills, overwrite clears the ring before importing and update
+//-- only revises stored periods. The console's ring2csv command writes one
+//-- ring back to the volume root as a re-importable consumption csv through
+//-- loggerStoreRingToCsv().
 //--
 //-- The SPA's Edit view reads one ring through loggerStoreEditorSnapshot()
 //-- (the ring's own bucket order newest first, a content pin and a calendar
@@ -2672,6 +2671,7 @@ static void recoverPendingRingEdits(void)
 #define STORE_IMPORT_LINE_BYTES 256
 #define STORE_IMPORT_MAX_COLUMNS 40
 #define STORE_IMPORT_PATH_BYTES 320
+#define STORE_IMPORT_TEXT_MAX_BYTES (20u * 1024u)
 
 //-- The payload field a value column feeds.
 typedef enum
@@ -2841,6 +2841,42 @@ static ImportField importFieldForColumn(char* columnName)
   return IMPORT_FIELD_NONE;
 }
 
+//-- The consumption-based csv uses English rubrics instead of OBIS codes.
+//-- The five quantity columns have the same payload positions as the legacy
+//-- counter columns; the amount columns keep their established rubrics.
+static const struct
+{
+  const char* name;
+  ImportField field;
+} importConsumptionMap[] = {
+    {"Import T1", IMPORT_FIELD_DELIVERED_1}, {"Import T2", IMPORT_FIELD_DELIVERED_2},
+    {"Export T1", IMPORT_FIELD_RETURNED_1},  {"Export T2", IMPORT_FIELD_RETURNED_2},
+    {"Gas consumption", IMPORT_FIELD_GAS},   {"ti", IMPORT_FIELD_AMOUNT_IMPORT},
+    {"te", IMPORT_FIELD_AMOUNT_EXPORT},      {"tg", IMPORT_FIELD_AMOUNT_GAS},
+    {"nc", IMPORT_FIELD_AMOUNT_NETWORK},
+};
+
+static ImportField importConsumptionFieldForColumn(char* columnName)
+{
+  char* methodSuffix = strchr(columnName, '*');
+
+  if (methodSuffix != NULL)
+  {
+    *methodSuffix = '\0';
+  }
+
+  for (size_t index = 0u; index < (sizeof importConsumptionMap / sizeof importConsumptionMap[0]);
+       index++)
+  {
+    if (strcasecmp(columnName, importConsumptionMap[index].name) == 0)
+    {
+      return importConsumptionMap[index].field;
+    }
+  }
+
+  return IMPORT_FIELD_NONE;
+}
+
 //-- True when the trimmed header text names one of the accepted period key
 //-- columns.
 static bool isImportKeyName(const char* text)
@@ -2891,10 +2927,15 @@ typedef struct
   const char* relativePath;
   loggerPopulateMode_t mode;
   bool byColumn;
+  bool consumptionFormat;
+  loggerMeterRecord anchor;
   loggerStoreImportResult* result;
   SemaphoreHandle_t done;
   esp_err_t outcome;
 } ImportJob;
+
+//-- Unique suffix for the server-created temporary CSV of the v3 import.
+static uint32_t csvTextSequence = 0u;
 
 //-- Readable name of a populate mode (log and console lines).
 static const char* populateModeName(loggerPopulateMode_t mode)
@@ -3240,8 +3281,7 @@ static esp_err_t ensureImportRingCleared(loggerMeterRing_t ring, loggerPopulateM
 //-- The import itself, executed on the dedicated import task with the
 //-- arguments validated by the public wrapper.
 static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath,
-                                loggerPopulateMode_t mode, bool byColumn,
-                                loggerStoreImportResult* result)
+                                loggerPopulateMode_t mode, loggerStoreImportResult* result)
 {
   char path[STORE_IMPORT_PATH_BYTES];
   snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
@@ -3324,27 +3364,6 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     if (!headerRead)
     {
       headerRead = true;
-
-      if (byColumn)
-      {
-        //-- The operator confirmed a header whose names are not the standard
-        //-- OBIS ones (the console's Continue (N/y) question): the value
-        //-- columns then land in the ring's own order — the two import
-        //-- counters, the two export counters, gas, and the ti, te, tg and
-        //-- nc amounts — exactly as the ring2csv export prints them, no
-        //-- matter what the header calls them. The data lines still carry
-        //-- the period key in their first column; a line with an unusable
-        //-- key is rejected as usual. Columns past the ninth value column
-        //-- are ignored.
-        for (uint8_t index = 1u; index < columnCount; index++)
-        {
-          fieldOfColumn[index] = (index <= ((uint8_t)IMPORT_FIELD_AMOUNT_NETWORK + 1u))
-                                     ? (ImportField)(index - 1u)
-                                     : IMPORT_FIELD_NONE;
-        }
-
-        continue;
-      }
 
       if (!isImportKeyName(fields[0]))
       {
@@ -3554,6 +3573,571 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
   return outcome;
 }
 
+//-- --------------------------------------------------------------------------
+//-- Consumption-based csv import
+//-- --------------------------------------------------------------------------
+
+#define STORE_IMPORT_MAX_ROWS 80u
+#define STORE_IMPORT_ANCHOR_WAIT_MS 60000u
+#define STORE_IMPORT_ANCHOR_POLL_MS 100u
+
+//-- One parsed row of the English, consumption-based csv. The five quantity
+//-- fields temporarily hold period deltas; the record holds the amounts and
+//-- is filled with cumulative readings after the latest-telegram anchor is
+//-- known. Rows are sorted oldest first before that chain is rebuilt.
+typedef struct
+{
+  bool valid;
+  uint64_t timeStamp;
+  uint32_t order;
+  loggerMeterRecord record;
+  float consumption[LOGGER_STORE_EDITOR_CHANNELS];
+  bool missingImport;
+  bool missingExport;
+  bool missingGas;
+  char keyText[STORE_IMPORT_LINE_BYTES];
+} ConsumptionImportRow;
+
+static int consumptionImportRowCompare(const void* left, const void* right)
+{
+  const ConsumptionImportRow* a = (const ConsumptionImportRow*)left;
+  const ConsumptionImportRow* b = (const ConsumptionImportRow*)right;
+
+  if (a->timeStamp < b->timeStamp)
+  {
+    return -1;
+  }
+
+  if (a->timeStamp > b->timeStamp)
+  {
+    return 1;
+  }
+
+  return (a->order > b->order) - (a->order < b->order);
+}
+
+static bool consumptionImportNumber(const char* text, float* outValue)
+{
+  char* end = NULL;
+  errno = 0;
+  const float value = strtof(text, &end);
+
+  if ((end == text) || (end == NULL) || (*end != '\0') || (errno == ERANGE) || !isfinite(value))
+  {
+    return false;
+  }
+
+  *outValue = value;
+  return true;
+}
+
+//-- The latest accepted telegram is the cumulative anchor for the newest
+//-- imported row. Until one exists, wait for the next one instead of writing
+//-- a zero-based history. The import runs on its own task, so this wait does
+//-- not block P1 reception; the bound prevents a stopped receiver from
+//-- leaving the console command pending forever.
+static esp_err_t consumptionImportWaitAnchor(loggerMeterRecord* anchor,
+                                             loggerStoreImportResult* result)
+{
+  uint32_t waited = 0u;
+
+  for (;;)
+  {
+    uint8_t tariffIndicator = 0u;
+    bool refused = false;
+
+    if (readLatestMeterCounters(anchor, &tariffIndicator, &refused))
+    {
+      return ESP_OK;
+    }
+
+    if (refused)
+    {
+      snprintf(result->firstError, sizeof result->firstError,
+               "the latest telegram carries a negative meter counter; no import anchor is usable");
+      return ESP_ERR_INVALID_ARG;
+    }
+
+    if (waited >= STORE_IMPORT_ANCHOR_WAIT_MS)
+    {
+      break;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(STORE_IMPORT_ANCHOR_POLL_MS));
+    waited += STORE_IMPORT_ANCHOR_POLL_MS;
+  }
+
+  snprintf(result->firstError, sizeof result->firstError,
+           "no accepted telegram is available; waiting for the next telegram timed out");
+  return ESP_ERR_TIMEOUT;
+}
+
+//-- Inspect only the first non-blank header to select the new conversion
+//-- path. OBIS files keep the legacy cumulative-import path, which also keeps
+//-- the shipped historical sample files readable.
+static bool csvHeaderUsesConsumption(const char* relativePath)
+{
+  char path[STORE_IMPORT_PATH_BYTES];
+  snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
+  FILE* file = fopen(path, "r");
+
+  if (file == NULL)
+  {
+    return false;
+  }
+
+  bool foundHeader = false;
+  bool hasConsumption = false;
+  bool hasLegacyCounters = false;
+  char line[STORE_IMPORT_LINE_BYTES];
+
+  while (fgets(line, sizeof line, file) != NULL)
+  {
+    char copy[STORE_IMPORT_LINE_BYTES];
+    snprintf(copy, sizeof copy, "%s", line);
+    char* text = trimText(copy);
+
+    if (text[0] == '\0')
+    {
+      continue;
+    }
+
+    char* fields[STORE_IMPORT_MAX_COLUMNS];
+    const uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS);
+
+    for (uint8_t index = 0u; index < columnCount; index++)
+    {
+      fields[index] = trimText(fields[index]);
+    }
+
+    if (!isImportKeyName(fields[0]))
+    {
+      break;
+    }
+
+    for (uint8_t index = 1u; index < columnCount; index++)
+    {
+      char legacyName[STORE_IMPORT_LINE_BYTES];
+      char consumptionName[STORE_IMPORT_LINE_BYTES];
+      snprintf(legacyName, sizeof legacyName, "%s", fields[index]);
+      snprintf(consumptionName, sizeof consumptionName, "%s", fields[index]);
+      const ImportField legacyField = importFieldForColumn(legacyName);
+      const ImportField consumptionField = importConsumptionFieldForColumn(consumptionName);
+
+      if ((consumptionField >= IMPORT_FIELD_DELIVERED_1) && (consumptionField <= IMPORT_FIELD_GAS))
+      {
+        hasConsumption = true;
+      }
+
+      if ((legacyField >= IMPORT_FIELD_DELIVERED_1) && (legacyField <= IMPORT_FIELD_GAS))
+      {
+        hasLegacyCounters = true;
+      }
+    }
+
+    foundHeader = true;
+    break;
+  }
+
+  fclose(file);
+  return foundHeader && hasConsumption && !hasLegacyCounters;
+}
+
+//-- Parse and validate the complete consumption csv before touching the ring.
+//-- The newest row receives the latest telegram's five cumulative readings;
+//-- every older row is then derived with reading(older) = reading(newer) -
+//-- consumption(newer), on the same rounded millivalue grid as the editor.
+static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* relativePath,
+                                           loggerPopulateMode_t mode, bool byColumn,
+                                           const loggerMeterRecord* anchor,
+                                           loggerStoreImportResult* result)
+{
+  char path[STORE_IMPORT_PATH_BYTES];
+  snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
+  FILE* file = fopen(path, "r");
+
+  if (file == NULL)
+  {
+    snprintf(result->firstError, sizeof result->firstError, "cannot open '%.60s' (errno %d)",
+             relativePath, errno);
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  ConsumptionImportRow* rows = storeAllocateZeroed(STORE_IMPORT_MAX_ROWS, sizeof *rows);
+
+  if (rows == NULL)
+  {
+    fclose(file);
+    snprintf(result->firstError, sizeof result->firstError, "out of memory for the import rows");
+    return ESP_ERR_NO_MEM;
+  }
+
+  ImportField fieldOfColumn[STORE_IMPORT_MAX_COLUMNS];
+  memset(fieldOfColumn, 0xFF, sizeof fieldOfColumn);
+
+  loggerSettingsConfig settings;
+  const bool haveSettings = (loggerSettingsLoad(&settings) == ESP_OK);
+
+  if (!haveSettings)
+  {
+    memset(&settings, 0, sizeof settings);
+  }
+
+  bool headerRead = false;
+  uint32_t rowCount = 0u;
+  esp_err_t outcome = ESP_OK;
+  char line[STORE_IMPORT_LINE_BYTES];
+
+  while (fgets(line, sizeof line, file) != NULL)
+  {
+    const size_t lineLength = strlen(line);
+    const bool truncated = (lineLength == (sizeof line - 1u)) && (line[lineLength - 1u] != '\n');
+
+    if (truncated)
+    {
+      int dropped = 0;
+
+      while (((dropped = fgetc(file)) != EOF) && (dropped != '\n'))
+      {
+      }
+    }
+
+    char copy[STORE_IMPORT_LINE_BYTES];
+    snprintf(copy, sizeof copy, "%s", line);
+    char* text = trimText(copy);
+
+    if (text[0] == '\0')
+    {
+      continue;
+    }
+
+    char* fields[STORE_IMPORT_MAX_COLUMNS];
+    const uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS);
+
+    for (uint8_t index = 0u; index < columnCount; index++)
+    {
+      fields[index] = trimText(fields[index]);
+    }
+
+    if (!headerRead)
+    {
+      headerRead = true;
+
+      if (!isImportKeyName(fields[0]))
+      {
+        outcome = ESP_ERR_INVALID_ARG;
+        snprintf(result->firstError, sizeof result->firstError,
+                 "header must start with YYMMDDHH, YYMMDD or YYMM (found '%.24s')", fields[0]);
+        break;
+      }
+
+      for (uint8_t index = 1u; index < columnCount; index++)
+      {
+        if (byColumn)
+        {
+          fieldOfColumn[index] = (index <= ((uint8_t)IMPORT_FIELD_AMOUNT_NETWORK + 1u))
+                                     ? (ImportField)(index - 1u)
+                                     : IMPORT_FIELD_NONE;
+        }
+        else
+        {
+          fieldOfColumn[index] = importConsumptionFieldForColumn(fields[index]);
+        }
+      }
+
+      continue;
+    }
+
+    result->rowsRead++;
+
+    if (truncated)
+    {
+      result->rowsRejected++;
+
+      if (result->firstError[0] == '\0')
+      {
+        snprintf(result->firstError, sizeof result->firstError, "line %lu rejected: line too long",
+                 (unsigned long)result->rowsRead);
+      }
+
+      continue;
+    }
+
+    uint64_t timeStamp = 0u;
+
+    if (!importKeyToTimeStamp(fields[0], &timeStamp))
+    {
+      result->rowsRejected++;
+
+      if (result->firstError[0] == '\0')
+      {
+        snprintf(result->firstError, sizeof result->firstError, "line %lu rejected: no usable key",
+                 (unsigned long)result->rowsRead);
+      }
+
+      continue;
+    }
+
+    if (rowCount >= STORE_IMPORT_MAX_ROWS)
+    {
+      outcome = ESP_ERR_INVALID_SIZE;
+      snprintf(result->firstError, sizeof result->firstError, "the import exceeds the %u-row bound",
+               (unsigned)STORE_IMPORT_MAX_ROWS);
+      break;
+    }
+
+    ConsumptionImportRow row;
+    memset(&row, 0, sizeof row);
+    row.valid = true;
+    row.missingImport = true;
+    row.missingExport = true;
+    row.missingGas = true;
+    row.timeStamp = timeStamp;
+    row.order = rowCount;
+    snprintf(row.keyText, sizeof row.keyText, "%s", fields[0]);
+
+    bool invalidNumber = false;
+    bool hasNetworkAmount = false;
+
+    for (uint8_t index = 1u; index < columnCount; index++)
+    {
+      const ImportField field = fieldOfColumn[index];
+
+      //-- Unknown columns are ignored, including their contents; only known
+      //-- value columns need numeric parsing.
+      if (field == IMPORT_FIELD_NONE)
+      {
+        continue;
+      }
+
+      const bool fieldGiven = (fields[index][0] != '\0');
+      float value = 0.0f;
+
+      if (fieldGiven && !consumptionImportNumber(fields[index], &value))
+      {
+        invalidNumber = true;
+        break;
+      }
+
+      switch (fieldOfColumn[index])
+      {
+      case IMPORT_FIELD_DELIVERED_1:
+      case IMPORT_FIELD_DELIVERED_2:
+      case IMPORT_FIELD_RETURNED_1:
+      case IMPORT_FIELD_RETURNED_2:
+      case IMPORT_FIELD_GAS:
+        row.consumption[fieldOfColumn[index]] = value;
+        break;
+      case IMPORT_FIELD_AMOUNT_IMPORT:
+        row.record.tariffAmountImportEuro = value;
+        row.missingImport = !fieldGiven;
+        break;
+      case IMPORT_FIELD_AMOUNT_EXPORT:
+        row.record.tariffAmountExportEuro = value;
+        row.missingExport = !fieldGiven;
+        break;
+      case IMPORT_FIELD_AMOUNT_GAS:
+        row.record.tariffAmountGasEuro = value;
+        row.missingGas = !fieldGiven;
+        break;
+      case IMPORT_FIELD_AMOUNT_NETWORK:
+        row.record.networkCostsEuro = value;
+        hasNetworkAmount = fieldGiven;
+        break;
+      default:
+        break;
+      }
+    }
+
+    if (invalidNumber)
+    {
+      result->rowsRejected++;
+
+      if (result->firstError[0] == '\0')
+      {
+        snprintf(result->firstError, sizeof result->firstError,
+                 "line %lu rejected: a value is not a finite decimal number",
+                 (unsigned long)result->rowsRead);
+      }
+
+      continue;
+    }
+
+    if (!hasNetworkAmount)
+    {
+      row.record.networkCostsEuro =
+          networkCostsForRing(ring, settings.networkCostsPerMonthEuro, timeStamp);
+    }
+
+    rows[rowCount++] = row;
+  }
+
+  fclose(file);
+
+  if (!headerRead && (outcome == ESP_OK))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError, "file has no header line");
+  }
+
+  if ((outcome == ESP_OK) && (rowCount == 0u))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+
+    if (result->firstError[0] == '\0')
+    {
+      snprintf(result->firstError, sizeof result->firstError, "file has no valid data rows");
+    }
+  }
+
+  if (outcome != ESP_OK)
+  {
+    free(rows);
+    return outcome;
+  }
+
+  qsort(rows, rowCount, sizeof *rows, consumptionImportRowCompare);
+
+  //-- Validate every entered delta before the first write. Negative values
+  //-- are reserved for a corrected/reset history and are refused here, just
+  //-- as they are in the editor; derived cumulative readings may be negative.
+  const float maximum = editorMaxConsumption(ring);
+
+  for (uint32_t index = 0u; index < rowCount; index++)
+  {
+    for (uint32_t channel = 0u; channel < LOGGER_STORE_EDITOR_CHANNELS; channel++)
+    {
+      const float value = rows[index].consumption[channel];
+
+      if (!isfinite(value) || (value < 0.0f) || (value > maximum) ||
+          (fabsf(value - editorRound3(value)) > 0.0002f))
+      {
+        outcome = ESP_ERR_INVALID_ARG;
+        snprintf(result->firstError, sizeof result->firstError,
+                 "row %lu %s: consumption must be between 0 and %.3f with at most three decimals",
+                 (unsigned long)(index + 1u), editorChannelName(channel), (double)maximum);
+        free(rows);
+        return outcome;
+      }
+    }
+
+    const float importTotal = editorRound3(rows[index].consumption[0] + rows[index].consumption[1]);
+    const float exportTotal = editorRound3(rows[index].consumption[2] + rows[index].consumption[3]);
+
+    if ((importTotal > maximum) || (exportTotal > maximum))
+    {
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "row %lu: the combined T1+T2 consumption exceeds %.3f", (unsigned long)(index + 1u),
+               (double)maximum);
+      free(rows);
+      return outcome;
+    }
+  }
+
+  if ((rowCount > 1u) && ((rows[0].consumption[0] != 0.0f) || (rows[0].consumption[1] != 0.0f) ||
+                          (rows[0].consumption[2] != 0.0f) || (rows[0].consumption[3] != 0.0f) ||
+                          (rows[0].consumption[4] != 0.0f)))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError,
+             "the oldest row has no older baseline, so its consumption must be zero");
+    free(rows);
+    return outcome;
+  }
+
+  //-- Preserve each row's own amounts and network share; copy only the five
+  //-- cumulative channels from the latest telegram into the newest row.
+  for (uint32_t channel = 0u; channel < LOGGER_STORE_EDITOR_CHANNELS; channel++)
+  {
+    *editorChannelField(&rows[rowCount - 1u].record, channel) =
+        *editorChannelFieldConst(anchor, channel);
+  }
+
+  for (uint32_t index = rowCount - 1u; index > 0u; index--)
+  {
+    ConsumptionImportRow* newer = &rows[index];
+    ConsumptionImportRow* older = &rows[index - 1u];
+
+    for (uint32_t channel = 0u; channel < LOGGER_STORE_EDITOR_CHANNELS; channel++)
+    {
+      const int64_t newerMilli =
+          llroundf(*editorChannelFieldConst(&newer->record, channel) * 1000.0f);
+      const int64_t useMilli = llroundf(newer->consumption[channel] * 1000.0f);
+
+      *editorChannelField(&older->record, channel) = (float)(newerMilli - useMilli) / 1000.0f;
+    }
+  }
+
+  //-- Blank tariff amounts are valued directly from the entered period
+  //-- consumption, not from a second pair of reconstructed counters.
+  const float importRate =
+      (settings.tariff1ImportPricePerKwh + settings.tariff2ImportPricePerKwh) / 2.0f;
+  const float exportRate =
+      (settings.tariff1ExportPricePerKwh + settings.tariff2ExportPricePerKwh) / 2.0f;
+
+  for (uint32_t index = 0u; index < rowCount; index++)
+  {
+    ConsumptionImportRow* row = &rows[index];
+
+    if (row->missingImport)
+    {
+      row->record.tariffAmountImportEuro =
+          editorRound2((row->consumption[0] + row->consumption[1]) * importRate);
+    }
+
+    if (row->missingExport)
+    {
+      row->record.tariffAmountExportEuro =
+          editorRound2((row->consumption[2] + row->consumption[3]) * exportRate);
+    }
+
+    if (row->missingGas)
+    {
+      row->record.tariffAmountGasEuro =
+          editorRound2(row->consumption[4] * settings.tariffGasPricePerM3);
+    }
+  }
+
+  bool ringCleared = false;
+
+  for (uint32_t index = 0u; index < rowCount; index++)
+  {
+    const esp_err_t cleared = ensureImportRingCleared(ring, mode, &ringCleared, result);
+
+    if (cleared != ESP_OK)
+    {
+      outcome = cleared;
+      break;
+    }
+
+    (void)storeImportedRow(ring, rows[index].timeStamp, &rows[index].record, rows[index].keyText,
+                           mode, result);
+  }
+
+  if ((outcome == ESP_OK) && (rowCount > 0u))
+  {
+    const esp_err_t synced = ringFileSync(rings[ring].handle);
+
+    if (synced != ESP_OK)
+    {
+      outcome = synced;
+      snprintf(result->firstError, sizeof result->firstError, "could not synchronize: %s",
+               importErrName(synced));
+    }
+  }
+
+  LOGGER_LOGI(
+      tag,
+      "populate %s ring from %s (%s): %lu line(s) read, %lu written, %lu rejected, %lu refused",
+      rings[ring].name, path, populateModeName(mode), (unsigned long)result->rowsRead,
+      (unsigned long)result->bucketsWritten, (unsigned long)result->rowsRejected,
+      (unsigned long)result->bucketsRefused);
+
+  free(rows);
+  return outcome;
+}
+
 //-- The import drives ring_file_store (LittleFS writes included), and the
 //-- component asks every driving task for at least 8 KB of stack on top of
 //-- its own locals: the console task (8 KB total) overflowed when it ran
@@ -3564,6 +4148,21 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
 static void importRingTask(void* argument)
 {
   ImportJob* job = (ImportJob*)argument;
+
+  //-- A consumption import needs its cumulative anchor before it takes the
+  //-- store writer locks. Waiting here keeps editor saves and other ring
+  //-- writers available while the next telegram arrives.
+  if (job->consumptionFormat)
+  {
+    job->outcome = consumptionImportWaitAnchor(&job->anchor, job->result);
+
+    if (job->outcome != ESP_OK)
+    {
+      xSemaphoreGive(job->done);
+      vTaskDelete(NULL);
+      return;
+    }
+  }
 
   //-- The import is a whole-ring writer too: it never runs alongside an
   //-- editor Save (writer lock) and never against a handle that one is
@@ -3578,17 +4177,25 @@ static void importRingTask(void* argument)
     return;
   }
 
-  job->outcome =
-      importRingFile(job->ring, job->relativePath, job->mode, job->byColumn, job->result);
+  if (job->consumptionFormat)
+  {
+    job->outcome = importConsumptionRingFile(job->ring, job->relativePath, job->mode, job->byColumn,
+                                             &job->anchor, job->result);
+  }
+  else
+  {
+    job->outcome = importRingFile(job->ring, job->relativePath, job->mode, job->result);
+  }
+
   storeReleaseLocks();
   xSemaphoreGive(job->done);
   vTaskDelete(NULL);
 }
 
-//-- Shared body of the two populate entry points: byColumn false maps the
-//-- value columns by their header names (the standard OBIS spelling), true
-//-- takes them in the ring's own column order (the console confirmed a
-//-- non-standard header).
+//-- Shared body of the two populate entry points: byColumn false selects the
+//-- English consumption header when present and otherwise uses the legacy
+//-- OBIS path; true takes consumption columns in the ring's own order (the
+//-- console confirmed a non-standard header).
 static esp_err_t populateRingCommon(loggerMeterRing_t ring, const char* relativePath,
                                     loggerPopulateMode_t mode, bool byColumn,
                                     loggerStoreImportResult* result)
@@ -3622,10 +4229,12 @@ static esp_err_t populateRingCommon(loggerMeterRing_t ring, const char* relative
   }
 
   ImportJob job;
+  memset(&job, 0, sizeof job);
   job.ring = ring;
   job.relativePath = relativePath;
   job.mode = mode;
   job.byColumn = byColumn;
+  job.consumptionFormat = byColumn || csvHeaderUsesConsumption(relativePath);
   job.result = result;
   job.done = done;
   job.outcome = ESP_FAIL;
@@ -3657,6 +4266,73 @@ esp_err_t loggerStorePopulateRingByColumn(loggerMeterRing_t ring, const char* re
                                           loggerStoreImportResult* result)
 {
   return populateRingCommon(ring, relativePath, mode, true, result);
+}
+
+esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, size_t length,
+                                      loggerPopulateMode_t mode, loggerStoreImportResult* result)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (text == NULL) ||
+      (result == NULL) || (mode < LOGGER_POPULATE_MERGE) || (mode >= LOGGER_POPULATE_COUNT))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  memset(result, 0, sizeof *result);
+
+  if ((length == 0u) || (length > STORE_IMPORT_TEXT_MAX_BYTES))
+  {
+    snprintf(result->firstError, sizeof result->firstError, "the CSV body is empty or too large");
+    return ESP_ERR_INVALID_SIZE;
+  }
+
+  if (memchr(text, '\0', length) != NULL)
+  {
+    snprintf(result->firstError, sizeof result->firstError, "the CSV body contains a NUL byte");
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (rings[ring].handle == NULL)
+  {
+    snprintf(result->firstError, sizeof result->firstError, "the meter store is not running");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  csvTextSequence++;
+
+  if (csvTextSequence == 0u)
+  {
+    csvTextSequence++;
+  }
+
+  char relativeName[80];
+  snprintf(relativeName, sizeof relativeName, ".api-v3-%" PRIu32 "-%s.csv", csvTextSequence,
+           loggerStoreRingName(ring));
+
+  char path[STORE_IMPORT_PATH_BYTES];
+  snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativeName);
+  FILE* file = fopen(path, "wb");
+
+  if (file == NULL)
+  {
+    snprintf(result->firstError, sizeof result->firstError,
+             "could not create the temporary CSV (errno %d)", errno);
+    return ESP_FAIL;
+  }
+
+  const size_t written = fwrite(text, 1u, length, file);
+  const int flushResult = fflush(file);
+  const int closeResult = fclose(file);
+
+  if ((written != length) || (flushResult != 0) || (closeResult != 0))
+  {
+    (void)unlink(path);
+    snprintf(result->firstError, sizeof result->firstError, "could not write the temporary CSV");
+    return ESP_FAIL;
+  }
+
+  const esp_err_t outcome = populateRingCommon(ring, relativeName, mode, false, result);
+  (void)unlink(path);
+  return outcome;
 }
 
 esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStandard)
@@ -3718,7 +4394,9 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
     {
       //-- Empty columns are ignored by the import (they feed no field), so
       //-- they never make a header non-standard either.
-      if ((fields[index][0] != '\0') && (importFieldForColumn(fields[index]) == IMPORT_FIELD_NONE))
+      if ((fields[index][0] != '\0') &&
+          (importFieldForColumn(fields[index]) == IMPORT_FIELD_NONE) &&
+          (importConsumptionFieldForColumn(fields[index]) == IMPORT_FIELD_NONE))
       {
         standard = false;
       }
@@ -3747,16 +4425,6 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
 //-- the walk can never commit more records than that.
 #define STORE_EXPORT_MAX_RECORDS 80u
 
-//-- Header of an exported file: the period key column, the five counter
-//-- columns in the spelling the populate import maps back (the 0-1:24.1.0
-//-- gas code is accepted for all published gas codes alike), the three
-//-- tariff amounts under the rubrics the ring print uses, named for the
-//-- direction of the energy they value (ti, te and tg), and the network
-//-- and transport amount under the rubric nc.
-#define STORE_EXPORT_HEADER                                                                        \
-  "YYMMDDHH;1-0:1.8.1;1-0:1.8.2;1-0:2.8.1;1-0:2.8.2;0-1:24.1.0;ti;te;tg;"                          \
-  "nc\r\n"
-
 //-- Default csv name of a ring2csv export: the wall-clock stamp YYMMDDhhmm
 //-- of the export moment plus the ring selector ("2611240730-hours.csv"),
 //-- so consecutive exports of one ring never overwrite each other on the
@@ -3775,81 +4443,68 @@ static void exportDefaultName(loggerMeterRing_t ring, char* outName, size_t outS
   snprintf(outName, outSize, "%s-%s.csv", stamp, loggerStoreRingName(ring));
 }
 
-//-- Walks the ring newest first into a buffer (deduplicating a cursor that
-//-- is invalidated by a concurrent snapshot), then writes the rows: key as
-//-- eight YYMMDDHH digits, the five counters at three decimals and the three
-//-- tariff amounts and the network costs at two. An empty ring still produces the
-//-- header line. The caller may hand an already open stream (the in-memory
-//-- csv text of the API); with file NULL the volume file is opened and
-//-- closed here like the console's ring2csv always did: relativeName names
+//-- The export walks the complete logical ring newest first, including the
+//-- staged row and corrupt keys, and writes period consumption rather than
+//-- cumulative readings. The caller may hand an already open stream (the
+//-- in-memory csv text of the API); with file NULL the volume file is opened
+//-- and closed here like the console's ring2csv always did: relativeName names
 //-- it at the volume root (already validated by the caller; NULL keeps the
-//-- default YYMMDDhhmm-<name>.csv) and newestFirst picks newest period
-//-- first, the
-//-- spelling ring2csv writes, while the API download keeps oldest first.
+//-- default YYMMDDhhmm-<name>.csv) and newestFirst picks newest period first,
+//-- the spelling ring2csv writes, while the API download keeps oldest first.
+//-- One period quantity on the stored millivalue grid. The newest row uses
+//-- the immediately older retained row as its baseline; the oldest row has
+//-- no baseline and exports zero, which the import treats as its baseline.
+static float exportConsumptionDelta(const loggerMeterRecord* newer, const loggerMeterRecord* older,
+                                    uint32_t channel)
+{
+  if (older == NULL)
+  {
+    return 0.0f;
+  }
+
+  const int64_t newerMilli = llroundf(*editorChannelFieldConst(newer, channel) * 1000.0f);
+  const int64_t olderMilli = llroundf(*editorChannelFieldConst(older, channel) * 1000.0f);
+
+  return (float)(newerMilli - olderMilli) / 1000.0f;
+}
+
+static const char* exportKeyName(loggerMeterRing_t ring)
+{
+  if (ring == LOGGER_RING_HOURS)
+  {
+    return "YYMMDDHH";
+  }
+
+  return (ring == LOGGER_RING_DAYS) ? "YYMMDD" : "YYMM";
+}
+
 static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* relativeName,
                                 bool newestFirst, uint32_t* outRecords)
 {
   MeterRing* active = &rings[ring];
-  ringFileHandle_t* handle = active->handle;
 
-  if (handle == NULL)
+  if (active->handle == NULL)
   {
     return ESP_ERR_INVALID_STATE;
   }
 
-  MeterRingEntry entries[STORE_EXPORT_MAX_RECORDS];
-  uint32_t collected = 0u;
-  uint64_t lastEmittedKey = 0u;
-  uint32_t steps = 0u;
-  MeterRingEntry entry;
-  ringFileIterator_t iterator;
-  memset(&entry, 0, sizeof entry);
-  memset(&iterator, 0, sizeof iterator);
+  //-- Keep the full ring walk out of the small internal task stack. The
+  //-- export task already runs close to the largest internal free block.
+  MeterRingEntry* entries = storeAllocateZeroed(STORE_EXPORT_MAX_RECORDS, sizeof *entries);
 
-  esp_err_t result = ringFileIteratorBegin(handle, &iterator, RING_FILE_ITER_NEWEST, NULL, &entry);
-
-  while (result == ESP_OK)
+  if (entries == NULL)
   {
-    if ((collected == 0u) || (entry.keys.usedKey < lastEmittedKey))
-    {
-      lastEmittedKey = entry.keys.usedKey;
-
-      if (collected < STORE_EXPORT_MAX_RECORDS)
-      {
-        entries[collected++] = entry;
-      }
-    }
-
-    steps++;
-
-    if (steps > (active->maxRecords * 3u))
-    {
-      LOGGER_LOGW(tag, "%s ring export walk abandoned after %" PRIu32 " steps", active->name,
-                  steps);
-      return ESP_FAIL;
-    }
-
-    //-- Full ring walks are flash-read heavy: hand the cpu to the idle task
-    //-- after each record so the task watchdog stays quiet (as in the list
-    //-- walk).
-    vTaskDelay(1);
-
-    result = ringFileIteratorPrevious(handle, &iterator, &entry);
-
-    if (result == RING_FILE_STORE_ERR_ITER_INVALIDATED)
-    {
-      //-- A concurrent snapshot moved the cursor: collect the whole ring
-      //-- again from the newest.
-      collected = 0u;
-      lastEmittedKey = 0u;
-      result = ringFileIteratorBegin(handle, &iterator, RING_FILE_ITER_NEWEST, NULL, &entry);
-    }
+    return ESP_ERR_NO_MEM;
   }
 
-  if ((result != RING_FILE_STORE_ERR_ITER_END) && (result != RING_FILE_STORE_ERR_RING_EMPTY))
+  uint32_t collected = 0u;
+  uint32_t capacity = 0u;
+  esp_err_t result =
+      editorWalkRing(ring, entries, NULL, STORE_EXPORT_MAX_RECORDS, &collected, &capacity);
+
+  if (result != ESP_OK)
   {
-    LOGGER_LOGW(tag, "%s ring export walk stopped after %" PRIu32 " records: %s", active->name,
-                collected, esp_err_to_name(result));
+    free(entries);
     return result;
   }
 
@@ -3878,29 +4533,32 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
     if (file == NULL)
     {
       LOGGER_LOGW(tag, "ring2csv could not open %s: errno %d", path, errno);
+      free(entries);
       return ESP_FAIL;
     }
   }
 
-  fprintf(file, STORE_EXPORT_HEADER);
+  fprintf(file, "%s;Import T1;Import T2;Export T1;Export T2;Gas consumption;ti;te;tg;nc\r\n",
+          exportKeyName(ring));
 
-  //-- The buffer holds the records newest first (the walk began at the
-  //-- newest): ring2csv writes them as they came, the API download walks the
-  //-- buffer backwards so its file stays oldest first.
+  //-- The buffer holds the records newest first. Compute each delta against
+  //-- the next logical row before reversing the output order for the API.
   for (uint32_t index = 0u; index < collected; index++)
   {
-    const MeterRingEntry* record = &entries[newestFirst ? index : (collected - 1u - index)];
+    const uint32_t logicalIndex = newestFirst ? index : (collected - 1u - index);
+    const MeterRingEntry* record = &entries[logicalIndex];
+    const MeterRingEntry* olderEntry =
+        ((logicalIndex + 1u) < collected) ? &entries[logicalIndex + 1u] : NULL;
+    const loggerMeterRecord* meter = &record->meter;
+    const loggerMeterRecord* older = (olderEntry != NULL) ? &olderEntry->meter : NULL;
+    const uint64_t key = record->keys.usedKey % active->centuryModulus;
+    const int keyWidth = (ring == LOGGER_RING_HOURS) ? 8 : ((ring == LOGGER_RING_DAYS) ? 6 : 4);
 
-    //-- Eight plain YYMMDDHH digits: strip the component's minute/second
-    //-- digits and the century from the full timestamp.
-    uint64_t key = (record->keys.timeStamp / 10000ULL) % 100000000ULL;
-
-    fprintf(file, "%08" PRIu64 ";%.3f;%.3f;%.3f;%.3f;%.3f;%.2f;%.2f;%.2f;%.2f\r\n", key,
-            record->meter.energyDeliveredTariff1Kwh, record->meter.energyDeliveredTariff2Kwh,
-            record->meter.energyReturnedTariff1Kwh, record->meter.energyReturnedTariff2Kwh,
-            record->meter.gasDeliveredM3, record->meter.tariffAmountImportEuro,
-            record->meter.tariffAmountExportEuro, record->meter.tariffAmountGasEuro,
-            record->meter.networkCostsEuro);
+    fprintf(file, "%0*" PRIu64 ";%.3f;%.3f;%.3f;%.3f;%.3f;%.2f;%.2f;%.2f;%.2f\r\n", keyWidth, key,
+            exportConsumptionDelta(meter, older, 0u), exportConsumptionDelta(meter, older, 1u),
+            exportConsumptionDelta(meter, older, 2u), exportConsumptionDelta(meter, older, 3u),
+            exportConsumptionDelta(meter, older, 4u), meter->tariffAmountImportEuro,
+            meter->tariffAmountExportEuro, meter->tariffAmountGasEuro, meter->networkCostsEuro);
   }
 
   if (ownFile)
@@ -3919,6 +4577,7 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
                 active->name, path);
   }
 
+  free(entries);
   return ESP_OK;
 }
 

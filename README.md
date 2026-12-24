@@ -1,10 +1,10 @@
 # lastDSMRlogger
 <!--
-fileVersion: [131] - 23-12-2026 - 18:46
+fileVersion: [133] - 24-12-2026 - 17:31
 
-Buildnumber: 101
+Buildnumber: 103
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
-Last update-date: 2026-12-23
+Last update-date: 2026-12-24
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -787,7 +787,7 @@ prints and what the SPA receives (they carry the same `type` tag); the
 index at `/api/v3` lists the surface live from the device. The SPA
 actions (save settings, report the viewed screen, save a meter-ring
 editor edit) and the tariff-schedule upload are POSTs in the same
-namespace; a populate import stays on the console. There is no unversioned
+namespace; CSV import is available as `POST /api/v3/csv`. There is no unversioned
 `/api/` surface: all endpoints are versioned so a future v4 can define its
 own syntax.
 
@@ -808,12 +808,14 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/telegram`                      |Decoded fields of the most recently accepted telegram         |
 |GET    |`/api/v3/raw`                           |Exact bytes of the most recently accepted telegram (`text/plain`) |
 |GET    |`/api/v3/power`                         |Realtime power frame of the newest accepted telegram (phases and total watts/amps/volts, meter time, scale ladder step, history of the newest 100 accepted total watts) |
-|GET    |`/api/v3/ringfile?ring=hours\|days\|months` |Records of one meter ring (hours by default), newest first |
+|GET    |`/api/v3/ringfile?ring=hours\|days\|months` |Records of one meter ring (hours by default), newest first, with cumulative readings, consumption deltas, amounts and editor row pins |
+|POST   |`/api/v3/ringfile`                      |Applies a pinned JSON consumption/amount edit body like `/api/v3/ringedit`; a binary body instead replaces the selected ring with a complete raw `.rfs` upload |
 |GET    |`/api/v3/events`                        |Complete persistent serious-event log, oldest first, with timestamp, subsystem and reason |
 |GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and network costs (`nc`) stored with the period, oldest first |
 |GET    |`/api/v3/actualgraph`                   |Rolling table of the newest ~100 accepted telegrams: delivered and returned watts per phase, held gas m³/h and sample time, oldest first |
 |GET    |`/api/v3/store`                         |Console `filesystem list` command as JSON: every LittleFS volume file with its size, plus capacity, used and free bytes |
-|GET    |`/api/v3/csv?ring=hours\|days\|months`  |Console `ring2csv` content as a `text/csv` download: the same header and rows a ring2csv writes (re-importable through populate; the download lists oldest first while the volume file lists newest first), without touching the volume |
+|GET    |`/api/v3/csv?ring=hours\|days\|months`  |Console `ring2csv` content as a `text/csv` download: English consumption columns and per-period deltas, re-importable through populate with the latest-telegram anchor (the download lists oldest first while the volume file lists newest first), without touching the volume |
+|POST   |`/api/v3/csv?ring=hours\|days\|months`  |Imports a CSV body through the same populate conversion as the console; required `ring`, optional `mode=merge\|overwrite\|update` (default `merge`) |
 |POST   |`/api/v3/view`                          |Reports the active browser screen name to the device display  |
 |GET    |`/api/v3/ringedit?ring=hours\|days\|months` |Editor snapshot of one meter ring: retained records newest first (the staged record included) with row pins, checksums and calendar key repair previews; answers `storeRunning`, `clockSynced` and the anchor verdict the editor needs |
 |POST   |`/api/v3/ringedit`                      |Applies one editor save (ring selector, snapshot pins, per-row consumption and tariff amount edits, optional `force` to accept non-descending readings) as a single ring transaction through a journal; a stale snapshot answers 409 |
@@ -1309,46 +1311,47 @@ rings with `ring2csv` before flashing a firmware that bumps the layout if the
 retained periods matter.
 
 The file starts with a header line. Its first column names the period key
-(`YYMMDDHH`, `YYMMDD` or `YYMM`); the value columns are named by OBIS code
-(with or without the `*255` method suffix) or, for the three tariff amounts
-and the network costs that have no code of their own, by the rubrics of the
-ring print (`ti`, `te`
-and `tg`, named for the direction of the energy they value, and `nc`):
+(`YYMMDDHH`, `YYMMDD` or `YYMM`). The current quantity columns contain period
+consumption and yield, not cumulative meter readings:
 
-|Column                             |Ring field                |Unit|
-|-----------------------------------|--------------------------|----|
-|`1-0:1.8.1`                        |energy delivered tariff 1 |kWh |
-|`1-0:1.8.2`                        |energy delivered tariff 2 |kWh |
-|`1-0:2.8.1`                        |energy returned tariff 1  |kWh |
-|`1-0:2.8.2`                        |energy returned tariff 2  |kWh |
-|`0-1:24.1.0` (or `0-1:24.2.1`/`.3`)|gas delivered             |m³  |
-|`ti`                               |import amount (used)      |€   |
-|`te`                               |export amount (returned)  |€   |
-|`tg`                               |gas amount                |€   |
-|`nc`                               |network costs             |€   |
+|Column          |Ring value                 |Unit|
+|----------------|---------------------------|----|
+|`Import T1`     |import consumption T1      |kWh |
+|`Import T2`     |import consumption T2      |kWh |
+|`Export T1`     |export yield T1            |kWh |
+|`Export T2`     |export yield T2            |kWh |
+|`Gas consumption`|gas consumption           |m³  |
+|`ti`            |import amount (used)       |€   |
+|`te`            |export amount (returned)   |€   |
+|`tg`            |gas amount                 |€   |
+|`nc`            |network costs              |€   |
+
+Legacy files whose quantity columns are named by OBIS code (with or without
+the `*255` method suffix) remain accepted as cumulative-reading imports for
+migration. New exports always use the English names above.
 
 A file whose header names columns differently than the standard ones does
 not fail outright: the console asks
 `Import file column names are not standard - Continue (N/y)? ` — a `y`
 (or `yes`) takes the value columns **positionally in the ring's own
-order** (import T1, import T2, export T1, export T2, gas, `ti`, `te`,
-`tg`, `nc`), anything else (the empty line included) cancels before a
-single line is read.
+consumption order** (Import T1, Import T2, Export T1, Export T2, Gas
+consumption, `ti`, `te`, `tg`, `nc`), anything else (the empty line included)
+cancels before a single line is read.
 
 Unknown columns — including the `#` and the empty trailing columns
 handwritten files may carry — are skipped. Every data line starts with the
 period key (8, 6 or 4 digits) and carries its values in header order; **a
-blank or missing counter value becomes 0**. A blank or missing `ti`, `te`,
-`tg` or `nc` is stored anyway: the tariff amounts become the period's usage
-(counter difference with the directly consecutive line in the file) times
-the mean of the manual **Tariff 1** and **Tariff 2** prices of that
-direction (gas times its single manual rate) — the file names no prices and
-an imported line no tariff indicator, so the fixed prices stand in, and a
-line whose consecutive period the file does not carry keeps 0.00 — and `nc`
-becomes the Settings
-**Network & transport costs (month)** amount prorated to the ring's period
-(days a thirtieth of the month, hours a thirtieth of a day). Several lines
-of one period update the
+blank or missing quantity becomes 0**. The newest row is anchored to the
+latest accepted telegram (the import waits up to 60 seconds for one when no
+telegram is retained), rows are sorted by period, and each older cumulative
+reading is rebuilt as `reading(older) = reading(newer) − consumption(newer)`
+on the rounded integer millivalue grid. The oldest row is the baseline and
+carries zero quantity. A blank or missing `ti`, `te`, `tg` or `nc` is stored
+anyway: the tariff amounts become the entered period usage times the mean of
+the manual **Tariff 1** and **Tariff 2** prices of that direction (gas times
+its single manual rate), and `nc` becomes the Settings **Network & transport
+costs (month)** amount prorated to the ring's period (days a thirtieth of the
+month, hours a thirtieth of a day). Several lines of one period update the
 same record: the last line wins.
 
 The optional mode argument picks what happens to the records the ring
@@ -1380,15 +1383,17 @@ root; it first asks for the file name — an empty answer keeps the default
 `YYMMDDhhmm-<ring>.csv` (the wall-clock stamp of the export moment plus the
 ring selector, so exports never overwrite each other), a plain name gets a
 `.csv` suffix, and a name that tries
-to leave the volume root is refused. The header
-`YYMMDDHH;1-0:1.8.1;1-0:1.8.2;1-0:2.8.1;1-0:2.8.2;0-1:24.1.0;ti;te;tg;nc`
-is followed by one line per retained record, newest period first, the key as
-eight `YYMMDDHH` digits, the five counters at three decimals and the three
-tariff amounts and the network costs at two. Every field the ring file holds
-is exported, so the
-file is re-importable through `populate` unchanged (the import reads the key
-from every line, so the row order is free), and the read-only
-`DSMRLOGGER` SMB share exposes it for inspection or editing on any machine.
+to leave the volume root is refused. The header starts with the selected
+ring's key rubric (`YYMMDDHH`, `YYMMDD` or `YYMM`) and continues
+`Import T1;Import T2;Export T1;Export T2;Gas consumption;ti;te;tg;nc`.
+It is followed by one line per retained record, newest period first. Each
+quantity is the period's consumption or yield against the immediately older
+retained row at three decimals; the oldest baseline row carries zero. The
+three tariff amounts and the network costs remain at two decimals. The file
+is re-importable through `populate` when the same latest-telegram anchor is
+used (the import reads the key from every line, so the row order is free),
+and the `DSMRLOGGER` SMB share exposes it for inspection or editing on any
+machine.
 
 ```
 logger> ring2csv hours
