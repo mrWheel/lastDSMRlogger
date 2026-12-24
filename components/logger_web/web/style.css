@@ -2057,13 +2057,12 @@ footer
    Edit view: the RFS history editor. Selecting Hours, Days or Months only
    names the ring; [Load] reads it, [Cancel] discards the pending edits and
    [Save] (below the table) posts the whole candidate as one transaction.
-   Each row carries the period key, the five read-only cumulative readings
-   with a use input beside each (the open-period and oldest baseline rows
-   have none) and the three editable period amounts plus the read-only
-   network figure. Inputs follow the compact iOS control fill; a modified
-   field tints subtly, a pending (recalculated) reading tints, an invalid
-   field or cell turns red — invalid styling is declared last so it wins
-   over the modified tint and the muted locked row.
+   Each row carries the period key, the T1/T2 choice, total import, total
+   export, total gas consumption and the three unit rates. The live/open
+   and oldest baseline rows are read-only. Inputs follow the compact iOS
+   control fill; a modified field tints subtly and an invalid field turns
+   red — invalid styling is declared last so it wins over the modified tint
+   and the muted locked row.
    ------------------------------------------------------------------------ */
 #ringEditTable th,
 #ringEditTable td
@@ -2091,7 +2090,7 @@ footer
   font-family: inherit;
   font-size: 0.78rem;
   color: var(--fg);
-  width: 8ch;
+  width: 11ch;
   padding: 3px 6px;
   text-align: right;
   border: 1px solid var(--separator);
@@ -2116,42 +2115,6 @@ footer
 #ringEditTable .ringEditNoInput
 {
   color: var(--secondary);
-}
-
-/* Gap selection column before the period key: a box on every empty period
-   [Fill gaps] spreads over (the standard accent fill; rows the pass never
-   touches stay empty). */
-#ringEditTable .ringEditGapCell
-{
-  width: 30px;
-  text-align: center;
-  padding-left: 6px;
-  padding-right: 2px;
-}
-
-.ringEditGapCheck
-{
-  width: 15px;
-  height: 15px;
-  margin: 0;
-  accent-color: var(--accent);
-  vertical-align: middle;
-  cursor: pointer;
-}
-
-/* The row carrying the correct (high) reading above a run of empty
-   periods: its use is what [Fill gaps] distributes over them. */
-#ringEditTable .ringEditHighBadge
-{
-  display: inline-block;
-  margin-left: 6px;
-  padding: 1px 7px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: #ffffff;
-  font-size: 0.68rem;
-  font-weight: 600;
-  vertical-align: middle;
 }
 
 /* Subtle tint while a field deviates from the loaded snapshot (use and
@@ -2198,11 +2161,10 @@ footer
 /* Every editor action button shares the SPA's standard button look: white
    label on the filled accent, the style of the [Save] below the table (and
    of [Save settings]). One rule for the whole family — the toolbar [Load],
-   [Cancel], [Fill gaps], [Add Tariffs] and its [Save] twin, plus the [Save]
+   [Cancel], [Add Tariffs] and its [Save] twin, plus the [Save]
    in the row below the table — so the buttons can never drift apart again. */
 #ringEditLoad,
 #ringEditCancel,
-#ringEditFillGaps,
 #ringEditAddTariffs,
 #ringEditSaveTop,
 #ringEditSave
@@ -2222,7 +2184,6 @@ footer
 
 #ringEditLoad:hover,
 #ringEditCancel:hover,
-#ringEditFillGaps:hover,
 #ringEditAddTariffs:hover,
 #ringEditSaveTop:hover,
 #ringEditSave:hover
@@ -2232,7 +2193,6 @@ footer
 
 #ringEditLoad:active,
 #ringEditCancel:active,
-#ringEditFillGaps:active,
 #ringEditAddTariffs:active,
 #ringEditSaveTop:active,
 #ringEditSave:active
@@ -2242,7 +2202,6 @@ footer
 
 #ringEditLoad:disabled,
 #ringEditCancel:disabled,
-#ringEditFillGaps:disabled,
 #ringEditAddTariffs:disabled,
 #ringEditSaveTop:disabled,
 #ringEditSave:disabled

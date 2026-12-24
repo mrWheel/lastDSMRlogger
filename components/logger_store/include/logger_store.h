@@ -290,11 +290,12 @@ esp_err_t loggerStoreListRecords(loggerMeterRing_t ring, loggerStoreRecordVisito
 //-- pin it. The keys and the checksum pin the row: a Save carries them back
 //-- and the store refuses the whole edit when any pinned row changed since
 //-- the snapshot. locked marks the row the logger still owns (the newest
-//-- record, the one of the open period): the logger rewrites it with every
-//-- snapshot, so the editor shows it but never edits it. The oldest row has
-//-- no older baseline, so its consumption inputs stay unavailable (the view
-//-- decides that from its position). keyOk reports a stored period key the
-//-- ring's schema accepts; when the key differs from the expected sequence
+//-- record, the one of the open period): its amounts stay read-only, while a
+//-- consumption edit may use it as the anchor for the older record. The
+//-- oldest row has no older baseline, so its consumption inputs stay
+//-- unavailable (the view decides that from its position). keyOk reports a
+//-- stored period key the ring's schema accepts; when the key differs from
+//-- the expected sequence
 //-- (or is not acceptable at all), keyRepair previews the replacement the
 //-- Save would write in keyProblem's words.
 typedef struct
@@ -334,9 +335,10 @@ typedef struct
 //-- reading the edit rewrites) must still match storage, else the whole
 //-- Save is refused as stale. A consumption edit names the entered use of
 //-- the channel for this row; the store derives reading(older) =
-//-- reading(this) − use from the draft readings. An amount edit sets the
-//-- stored period amount (import, export or gas EUR) as it stands — the
-//-- store never reprices it. At most one edit per channel per row;
+//-- reading(this) − use from the draft readings. The SPA calculates an amount
+//-- from the edited consumption and unit rate before sending it; an amount
+//-- edit then sets the stored period amount (import, export or gas EUR) as it
+//-- stands — the store never reprices it. At most one edit per channel per row;
 //-- duplicates are refused.
 typedef struct
 {

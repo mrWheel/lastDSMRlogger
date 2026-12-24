@@ -186,7 +186,7 @@ function bindElements()
                "eventsState", "refreshEvents", "eventsTable",
                "ringEditState", "ringEditHint", "ringEditTableWrap", "ringEditTable",
                "ringEditKeyHeader", "ringEditLoad", "ringEditCancel", "ringEditSave",
-               "ringEditSaveTop", "ringEditFillGaps", "ringEditAddTariffs",
+               "ringEditSaveTop", "ringEditAddTariffs",
                "hoursGraphState", "refreshHoursGraph", "hoursGraphCanvas",
                "hoursGraphCanvasWrap", "hoursGraphTableWrap", "hoursGraphTable",
                "daysGraphState", "refreshDaysGraph", "daysGraphCanvas",
@@ -271,8 +271,16 @@ function requestCurrentView()
 // the first data frame lands, or until the link drops (so the status strip
 // can report the connection problem instead). Hiding it more than once is
 // harmless (the user ruling of 10-12-2026).
-function hideWaitingOverlay()
+function hideWaitingOverlay(force)
 {
+  //-- A running ring-editor Save owns the popup until its response and the
+  //-- editor clear have completed. Background power and config frames must
+  //-- not dismiss it while the store is still writing the ring.
+  if (!force && ringEditor.saving)
+  {
+    return;
+  }
+
   if ((el.waitingModal !== null) && (el.waitingModal.hidden === false))
   {
     el.waitingModal.hidden = true;
@@ -335,7 +343,7 @@ function wsConnect()
   {
     //-- The link dropped: retire the waiting popup so the status strip can
     // report the connection problem instead (the user ruling of 10-12-2026).
-    hideWaitingOverlay();
+    hideWaitingOverlay(true);
 
     state.wsReady = false;
     state.ws = null;
@@ -3481,128 +3489,30 @@ function refreshEventsView()
 //-- RFS history editor (Edit view)
 //-- --------------------------------------------------------------------------
 
-// The Edit view reads and revises one meter ring through the bounded typed
-// SPA API (GET/POST /api/v3/ringedit). Opening the view always shows an
-// empty screen: selecting Hours, Days or Months only names the ring and
-// nothing is read until [Load] fetches the snapshot. [Cancel] discards the
-// pending edits of the shown ring (and an in-flight load) and returns to
-// that empty state; typed drafts survive switching the radio group and
-// leaving the view, and reappear when the ring is loaded again. [Save]
-// (below the table) posts the candidate as one transaction: the store
-// validates every value and pin, repairs the calendar keys it previewed and
-// swaps the ring atomically, so the browser never touches a file or a path.
-// A successful save clears the table back to the empty screen; a failed one
-// keeps the draft and names the reason.
-//
-// Each row shows the period key and the five cumulative readings read-only,
-// a consumption input next to each reading (kWh or m³) and the three
-// editable period amounts; the stored network costs figure stays a
-// separate read-only historical value. A consumption edit keeps the row's
-// current draft reading and sets the immediately older reading to the
-// difference — the same explicit-edits-newest-to-oldest rebuild the store
-// applies, so the result never depends on typing order. The newest (open
-// period) record is locked: the logger rewrites it every minute and the
-// store refuses its edit; the oldest row has no older baseline, so its use
-// cells stay unavailable. Cumulative readings must not rise going back in
-// time per recorded channel: equal readings (genuine zero use — a register
-// that did not advance, say Tariff 1 flat while Tariff 2 moves) are valid
-// and never red; only reversed readings (the older row above the newer
-// row) are invalid, shown red with a tooltip. A channel that never advances
-// (every period holds the same reading) records no use at all and reads as
-// unavailable.
-//
-// Descent issues do not refuse a Save outright: the first [Save] press
-// turns the button into [Are you sure?] and the second posts the ring
-// anyway with a confirm flag, which makes the store accept the candidate
-// as it stands (the values themselves are still bound-checked). Fields
-// that can never be saved (unusable entries, broken keys, out-of-range
-// amounts) keep blocking the button.
-//
-// [Fill gaps] answers the runs this rule punishes: when periods between two
-// correct readings stored the same value, or only crept by one stored 0.001
-// step — the pattern left behind when the device stood switched off and the
-// meter value only resurfaces, relatively high, at the first reading after
-// it was plugged in again — the difference between the newer and the older
-// correct reading is spread evenly over the empty periods as pending use
-// edits, the spike above the run included: the high reading itself is the
-// correct newer anchor, its consumption to the run becomes one of the
-// spread steps. These are the same explicit consumption edits an operator
-// would type, reviewable in the table and discarded by [Cancel]. Runs the
-// editor cannot anchor (no correct reading above or below) are reported
-// instead of invented; a run whose two correct readings sit closer than one
-// stored 0.001 step per gap cannot be spread at all — no three-decimal
-// descent fits — so its equal readings stay valid as the meter not
-// measurably advancing (the store re-checks the same rule). A strict-
-// descending creep that reaches the oldest row has no lower anchor and is
-// valid history: it is left as it stands.
-//
-// At [Load] every row that an [Fill gaps] pass would move (its readings do
-// not advance on from the row below) gets a checked box in front of its
-// period key. The operator can turn boxes off to keep single empty periods
-// empty: turning one off also turns off the older empty periods below it
-// (the spread simply stops there). [Fill gaps] then spreads over the
-// checked rows only, the correct reading above them staying the anchor as
-// always.
-//
-// A missed period — a record that carries neither Tariff 1 nor Tariff 2
-// for Import nor Export (all four electricity registers zero: no telegram
-// arrived during its period) — is badged "Missed", and [Load] enters its
-// repair proposal right away: a pending use edit on the row above spreads
-// the difference between the correct readings above and below (the same
-// millivalue spread as above), or, when no three-decimal spread fits,
-// carries the older reading forward with a zero use (the meter did not
-// measurably advance through the missed periods; a zero use is valid and
-// the never-advancing rule keeps such a channel unavailable). [Save] stays
-// disabled until the draft holds edits; the status line names that state.
-//
-// [Add Tariffs] answers the records the store never priced: when a record
-// holds no tariff amounts at all (all three EUR amounts zero), the button
-// fills its three amounts heuristically for whichever ring is loaded
-// (Hours, Days or Months) — the record's own usage (its readings minus the
-// immediately older row's) times the fixed tariff prices from Settings,
-// each register priced with its own rate — as ordinary pending amount
-// edits. Records that already carry amounts (history is never repriced),
-// the locked newest record and the oldest row (no older baseline) are left
-// alone and reported.
+//-- The editor shows period consumption and unit rates, not cumulative
+//-- readings. The snapshot's readings are the anchor at [Load]. A Save sends
+//-- the complete consumption chain so the store can derive every older
+//-- cumulative reading from that anchor. The oldest row has no older baseline;
+//-- the live/open row keeps its amounts read-only and can anchor older rows.
 
-// Wire names of the five channels' consumption edits and the three period
-// amounts (the typed API's keys), in payload order.
 const RING_EDIT_CONSUMPTION_FIELDS = ["edT1", "edT2", "erT1", "erT2", "gas"];
 const RING_EDIT_AMOUNT_FIELDS = ["ti", "te", "tg"];
-
-// Where the values come from and go: per-channel units for the tooltips.
-const RING_EDIT_CHANNEL_UNITS = ["kWh", "kWh", "kWh", "kWh", "m³"];
-const RING_EDIT_CHANNEL_NAMES = ["Import T1", "Import T2", "Export T1", "Export T2", "gas"];
-const RING_EDIT_AMOUNT_NAMES = ["Import €", "Export € (credit)", "Gas €"];
+const RING_EDIT_DIRECTIONS = ["import", "export", "gas"];
+const RING_EDIT_MAX_CONSUMPTION = {hours: 20, days: 200, months: 2000};
+const RING_EDIT_MAX_RATE = 99999.9999;
 
 const ringEditor =
 {
-  // Ring whose snapshot is currently shown (null: nothing loaded yet).
   loadedRing: null,
-  // The last server snapshot (the single source of truth for pins).
   snapshot: null,
-  // Per-ring pending edits, kept when switching rings or leaving the view:
-  // rows[key] = {consumption: {channel: cell}, amounts: {index: cell}}
-  // with cell = {text, value, invalid}; value is the entered number and
-  // invalid the field-level explanation (null when the entry is usable).
   drafts: {hours: null, days: null, months: null},
-  // Per-ring gap selection built at [Load] (null until then): checked[row]
-  // is true while the row's gap box is on, false once the operator turned
-  // it off, and undefined on rows without a box.
-  gapSelection: {hours: null, days: null, months: null},
-  // True while a Save is in flight (buttons and inputs are frozen).
+  //-- fixed2 enables the T1/T2 choice. fixed1 and dynamic use T1 only.
+  plans: {import: "fixed2", export: "fixed2"},
+  plansLoaded: false,
+  planRequest: null,
   saving: false,
-  // True while [Fill gaps] or [Save] runs: every editor control (radio
-  // group, all buttons and the gap checkboxes) is disabled until the
-  // operation is done, so nothing can be pressed underneath it.
   busy: false,
-  // True after a [Save] press found descent issues left: the button reads
-  // [Are you sure?] and the next press posts the ring anyway (any typed
-  // edit, fill or load disarms it again).
   confirmForce: false,
-  // Token of the latest [Load] fetch; a [Cancel] or a newer load bumps it,
-  // so a response that arrives after the table was cleared is dropped
-  // instead of resurrecting the table.
   loadSeq: 0,
 };
 
@@ -3634,11 +3544,11 @@ function ringEditDraft(ring)
   return ringEditor.drafts[ring];
 }
 
-function ringEditDraftRow(draft, key)
+function ringEditDraftRow(draft, key, create)
 {
-  if (draft.rows[key] === undefined)
+  if ((draft.rows[key] === undefined) && create)
   {
-    draft.rows[key] = {consumption: {}, amounts: {}};
+    draft.rows[key] = {tariff: null, tariffEdited: false, totals: {}, rates: {}};
   }
 
   return draft.rows[key];
@@ -3650,838 +3560,748 @@ function ringEditHasEdits(draft)
   {
     const row = draft.rows[key];
 
-    return (Object.keys(row.consumption).length > 0) ||
-           (Object.keys(row.amounts).length > 0);
+    return row.tariffEdited || (Object.keys(row.totals).length > 0) ||
+           (Object.keys(row.rates).length > 0);
   });
 }
 
-// Parses one entered value the way the store validates it: a finite
-// number, positive use (amounts may go negative: the export is a credit),
-// inside the supported range and not finer than the stored precision.
-function ringEditParse(text, isConsumption)
+//-- A consumption-affecting edit starts the chain that the Save rebuilds.
+//-- Rate-only edits change an amount and do not move any meter reading.
+function ringEditRowHasConsumptionEdit(rowDraft)
 {
-  const trimmed = text.trim();
+  return (rowDraft !== undefined) &&
+         (rowDraft.tariffEdited === true || (Object.keys(rowDraft.totals || {}).length > 0));
+}
 
-  if (trimmed === "")
+function ringEditFirstConsumptionEdit(snapshot, draft)
+{
+  for (let index = 0; index < snapshot.records.length; index++)
   {
-    return {value: null, invalid: "empty — clear the field to undo the edit"};
+    const rowDraft = ringEditDraftRow(draft, String(snapshot.records[index].key), false);
+
+    if (ringEditRowHasConsumptionEdit(rowDraft))
+    {
+      return index;
+    }
   }
 
-  const value = Number(trimmed.replace(",", "."));
+  return -1;
+}
+
+function ringEditRound(value, decimals)
+{
+  const factor = Math.pow(10, decimals);
+  const scaled = value * factor;
+
+  //-- Match the store's roundf()/lroundf() rule for negative readings too:
+  //-- halfway values round away from zero, not towards positive infinity.
+  const rounded = (scaled < 0) ? -Math.round(-scaled) : Math.round(scaled);
+
+  return rounded / factor;
+}
+
+function ringEditBaseline(snapshot, index)
+{
+  if (index + 1 >= snapshot.records.length)
+  {
+    return null;
+  }
+
+  const newer = snapshot.records[index].readings;
+  const older = snapshot.records[index + 1].readings;
+  const baseline = [];
+
+  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+  {
+    baseline.push(ringEditRound(newer[channel] - older[channel], 3));
+  }
+
+  return baseline;
+}
+
+function ringEditDual(plans, direction)
+{
+  return plans[direction] === "fixed2";
+}
+
+function ringEditRadioEnabled(plans)
+{
+  return ringEditDual(plans, "import") || ringEditDual(plans, "export");
+}
+
+function ringEditDefaultTariff(baseline, plans)
+{
+  if (!ringEditDual(plans, "import") || (baseline === null))
+  {
+    return 0;
+  }
+
+  //-- Prefer the register that actually moved. T1 wins when both moved.
+  if (Math.abs(baseline[0]) >= 0.0005)
+  {
+    return 0;
+  }
+
+  if (Math.abs(baseline[1]) >= 0.0005)
+  {
+    return 1;
+  }
+
+  return 0;
+}
+
+function ringEditIsLockedRow(snapshot, index)
+{
+  const record = snapshot.records[index];
+
+  return (index === 0) || ((record !== undefined) && (record.locked === true)) ||
+         (snapshot.clockSynced && (record !== undefined) &&
+          (record.key === snapshot.openPeriodKey));
+}
+
+function ringEditConsumptionBlocked(snapshot, index)
+{
+  return (index + 1 >= snapshot.records.length) || ringEditIsLockedRow(snapshot, index + 1);
+}
+
+function ringEditModel(snapshot, index, rowDraft, plans)
+{
+  const record = snapshot.records[index];
+  const baseline = ringEditBaseline(snapshot, index);
+  const dualImport = ringEditDual(plans, "import");
+  const dualExport = ringEditDual(plans, "export");
+  const radioEnabled = ringEditRadioEnabled(plans);
+  const tariff = (!radioEnabled) ? 0 :
+                 ((rowDraft && (rowDraft.tariff !== null)) ? rowDraft.tariff :
+                  ringEditDefaultTariff(baseline, plans));
+  const originalTotals = {import: 0, export: 0, gas: 0};
+  const originalRates = {import: 0, export: 0, gas: 0};
+
+  if (baseline !== null)
+  {
+    originalTotals.import = dualImport ? (baseline[0] + baseline[1]) : baseline[0];
+    originalTotals.export = dualExport ? (baseline[2] + baseline[3]) : baseline[2];
+    originalTotals.gas = baseline[4];
+
+    RING_EDIT_DIRECTIONS.forEach((direction, directionIndex) =>
+    {
+      originalRates[direction] = (originalTotals[direction] !== 0) ?
+                                 (record.amounts[directionIndex] / originalTotals[direction]) : 0;
+    });
+  }
+
+  const totals = {};
+  const rates = {};
+
+  RING_EDIT_DIRECTIONS.forEach((direction) =>
+  {
+    const totalCell = (rowDraft && rowDraft.totals[direction]) || null;
+    const rateCell = (rowDraft && rowDraft.rates[direction]) || null;
+
+    totals[direction] = (totalCell && (totalCell.value !== null)) ?
+                        totalCell.value : originalTotals[direction];
+    rates[direction] = (rateCell && (rateCell.value !== null)) ?
+                       rateCell.value : originalRates[direction];
+  });
+
+  //-- null means that this register is not part of the selected contract
+  //-- plan; the store then leaves that register's stored readings untouched.
+  const channels = [null, null, null, null, null];
+
+  if (baseline !== null)
+  {
+    if (dualImport)
+    {
+      if (tariff === 0)
+      {
+        channels[0] = ringEditRound(totals.import - baseline[1], 3);
+        channels[1] = baseline[1];
+      }
+      else
+      {
+        channels[0] = baseline[0];
+        channels[1] = ringEditRound(totals.import - baseline[0], 3);
+      }
+    }
+    else
+    {
+      channels[0] = totals.import;
+    }
+
+    if (dualExport)
+    {
+      if (tariff === 0)
+      {
+        channels[2] = ringEditRound(totals.export - baseline[3], 3);
+        channels[3] = baseline[3];
+      }
+      else
+      {
+        channels[2] = baseline[2];
+        channels[3] = ringEditRound(totals.export - baseline[2], 3);
+      }
+    }
+    else
+    {
+      channels[2] = totals.export;
+    }
+
+    channels[4] = totals.gas;
+  }
+
+  return {baseline: baseline, originalTotals: originalTotals, originalRates: originalRates,
+          totals: totals, rates: rates, channels: channels, tariff: tariff,
+          dualImport: dualImport, dualExport: dualExport,
+          locked: ringEditIsLockedRow(snapshot, index),
+          oldest: (index + 1 >= snapshot.records.length)};
+}
+
+function ringEditCurrentPrices()
+{
+  const settings = (state.config && state.config.settings) ? state.config.settings : null;
+
+  if (settings === null)
+  {
+    return null;
+  }
+
+  const names = ["tariff1ImportPricePerKwh", "tariff2ImportPricePerKwh",
+                 "tariff1ExportPricePerKwh", "tariff2ExportPricePerKwh",
+                 "tariffGasPricePerM3"];
+
+  return names.every((name) => Number.isFinite(settings[name])) ? settings : null;
+}
+
+//-- The table shows one effective rate per direction. For a dual-register
+//-- plan that rate is the consumption-weighted mean of the two register
+//-- prices; the same rule is used when a Save changes the register split.
+function ringEditWeightedRate(model, direction, prices)
+{
+  const fallback = model.rates[direction];
+
+  if (prices === null)
+  {
+    return fallback;
+  }
+
+  if (direction === "gas")
+  {
+    return prices.tariffGasPricePerM3;
+  }
+
+  const dual = (direction === "import") ? model.dualImport : model.dualExport;
+  const first = (direction === "import") ? 0 : 2;
+  const rate1 = (direction === "import") ? prices.tariff1ImportPricePerKwh :
+                                           prices.tariff1ExportPricePerKwh;
+  const rate2 = (direction === "import") ? prices.tariff2ImportPricePerKwh :
+                                           prices.tariff2ExportPricePerKwh;
+
+  if (!dual)
+  {
+    return rate1;
+  }
+
+  const total = model.totals[direction];
+
+  if (!(total > 0) || (model.channels[first] === null) ||
+      (model.channels[first + 1] === null))
+  {
+    return fallback;
+  }
+
+  return ((model.channels[first] * rate1) + (model.channels[first + 1] * rate2)) / total;
+}
+
+function ringEditParseConsumption(text, ring)
+{
+  const value = Number(text.trim().replace(",", "."));
+  const maximum = RING_EDIT_MAX_CONSUMPTION[ring];
 
   if (!Number.isFinite(value))
   {
     return {value: null, invalid: "not a number"};
   }
 
-  if (isConsumption)
+  if (value < 0)
   {
-    if (value < 0.0)
-    {
-      return {value: null, invalid: "use must not be negative (a zero use carries the older " +
-                                    "reading forward through a missed period)"};
-    }
-
-    if (value > 99999.999)
-    {
-      return {value: null, invalid: "use is out of range (max 99999.999)"};
-    }
-
-    if (Math.abs(value * 1000 - Math.round(value * 1000)) > 0.001)
-    {
-      return {value: null, invalid: "use accepts at most three decimals (kWh and m³ precision)"};
-    }
+    return {value: null, invalid: "value must not be negative"};
   }
-  else
-  {
-    if (Math.abs(value) > 99999.99)
-    {
-      return {value: null, invalid: "amount is out of range (-99999.99 .. 99999.99)"};
-    }
 
-    if (Math.abs(value * 100 - Math.round(value * 100)) > 0.001)
-    {
-      return {value: null, invalid: "amount accepts at most two decimals (EUR cents)"};
-    }
+  if (value > maximum)
+  {
+    return {value: null, invalid: "value is out of range (0 .. " + maximum.toFixed(3) + ")"};
+  }
+
+  if (Math.abs(value * 1000 - Math.round(value * 1000)) > 0.001)
+  {
+    return {value: null, invalid: "value accepts at most three decimals"};
   }
 
   return {value: value, invalid: null};
 }
 
-// Rebuilds the draft readings from the snapshot plus the explicit
-// consumption edits, newest to oldest per channel (the store's algorithm):
-// an edit to A's use keeps A's current draft reading and sets the reading
-// of the immediately older row to reading(A) − use. The result is
-// independent of the order the edits were typed in.
-function ringEditRebuild(snapshot, draft)
+function ringEditParseRate(text)
 {
-  const count = snapshot.records.length;
+  const value = Number(text.trim().replace(",", "."));
+
+  if (!Number.isFinite(value))
+  {
+    return {value: null, invalid: "not a number"};
+  }
+
+  if (value < 0)
+  {
+    return {value: null, invalid: "rate must not be negative"};
+  }
+
+  if (value > RING_EDIT_MAX_RATE)
+  {
+    return {value: null, invalid: "rate is out of range"};
+  }
+
+  if (Math.abs(value * 10000 - Math.round(value * 10000)) > 0.001)
+  {
+    return {value: null, invalid: "rate accepts at most four decimals"};
+  }
+
+  return {value: value, invalid: null};
+}
+
+function ringEditRebuild(snapshot, draft, plans)
+{
   const readings = snapshot.records.map((record) => record.readings.slice());
-  const edited = snapshot.records.map(() => ({}));
+  const firstConsumptionEdit = ringEditFirstConsumptionEdit(snapshot, draft);
+
+  if (firstConsumptionEdit < 0)
+  {
+    return {readings: readings};
+  }
 
   for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
   {
-    for (let index = 0; index < count; index++)
+    for (let index = firstConsumptionEdit; index + 1 < snapshot.records.length; index++)
     {
-      const row = draft.rows[String(snapshot.records[index].key)];
-      const cell = (row !== undefined) ? row.consumption[channel] : undefined;
+      const rowDraft = draft.rows[String(snapshot.records[index].key)];
+      const model = ringEditModel(snapshot, index, rowDraft, plans);
+      const use = model.channels[channel];
 
-      if ((cell === undefined) || (cell.value === null) || (index + 1 >= count))
+      if (use === null)
       {
         continue;
       }
 
-      readings[index + 1][channel] =
-        Math.round((readings[index][channel] - cell.value) * 1000) / 1000;
-      edited[index + 1][channel] = true;
+      readings[index + 1][channel] = ringEditRound(readings[index][channel] - use, 3);
     }
   }
 
-  return {readings: readings, edited: edited};
+  return {readings: readings};
 }
 
-// True when the row's use input cannot be edited: the newest row and the
-// row carrying the open period are rewritten by the logger with every
-// store snapshot, so the store refuses any edit that leans on them.
-function ringEditIsLockedRow(snapshot, index)
-{
-  return (index === 0) || (snapshot.clockSynced &&
-                           (snapshot.records[index].key === snapshot.openPeriodKey));
-}
-
-// True when the pair at index advanced by no more than one stored step: the
-// older reading stored the same value (the gap itself) or sits exactly one
-// 0.001 below it — the creep a device outage leaves behind, where the logger
-// could not reach the meter and the period only advanced by the smallest
-// --------------------------------------------------------------------------
-// Well-formed-ring repair model (issue #28)
-//
-// A well-formed ring (the months.rfs model) runs sequential keys, monotonic
-// cumulative readings per register, non-negative plausible use, and amounts
-// filled for every row with use. The classifier walks each channel's chain
-// from the newest row and marks every record:
-//   trusted     — on the monotonic chain (step to the nearest trusted newer
-//                 row within 0..cap, the cap per ring kind)
-//   missing     — inside a zero run between non-zero rows (no telegram
-//                 arrived: the record carries nothing)
-//   unavailable — inside a zero run at either end of the channel (the
-//                 register did not exist or was off there)
-//   suspect     — broke the chain (negative step or implausibly large)
-// Contiguous runs of suspect+missing records are the repair regions: each is
-// spread per channel between the nearest trusted readings above and below
-// (equal anchors come out flat — the valid state in which one register held
-// while another rose), and the repaired rows' amounts are recomputed from
-// the repaired use times the fixed tariff prices.
-const RING_PLAUSIBILITY_CAP = {
-  hours: {elec: 100, gas: 10},
-  days: {elec: 1000, gas: 100},
-  months: {elec: 3000, gas: 300},
-};
-
-//-- The smallest plausible step per ring kind: the median-cap walk never
-//-- drops below it, so a channel that legitimately sits at zero steps
-//-- (a flat register) keeps its real jumps.
-const RING_PLAUSIBILITY_FLOOR = {
-  hours: {elec: 5, gas: 5},
-  days: {elec: 60, gas: 60},
-  months: {elec: 300, gas: 300},
-};
-
-function ringEditClassify(snapshot)
+function ringEditValidate(snapshot, draft, plans)
 {
   const count = snapshot.records.length;
-  const caps = (RING_PLAUSIBILITY_CAP[snapshot.ring] !== undefined)
-    ? RING_PLAUSIBILITY_CAP[snapshot.ring]
-    : RING_PLAUSIBILITY_CAP.hours;
-  const floor = RING_PLAUSIBILITY_FLOOR[snapshot.ring] !== undefined
-    ? RING_PLAUSIBILITY_FLOOR[snapshot.ring]
-    : RING_PLAUSIBILITY_FLOOR.hours;
-  const kind = [];
-  const regions = [];
-
-  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-  {
-    const values = snapshot.records.map((record) => record.readings[channel]);
-    const cap = (channel < 4) ? caps.elec : caps.gas;
-    const base = (channel < 4) ? floor.elec : floor.gas;
-
-    // Zero runs: at either end of the channel they are unavailable, in
-    // between they are missing records.
-    const kinds = new Array(count).fill("suspect");
-    let runStart = -1;
-
-    for (let row = 0; row <= count; row++)
-    {
-      const zero = (row < count) && (values[row] === 0);
-
-      if (zero && (runStart < 0))
-      {
-        runStart = row;
-        continue;
-      }
-
-      if (!zero && (runStart >= 0))
-      {
-        const atEnd = (runStart === 0) || (row - 1 === count - 1);
-
-        for (let index = runStart; index < row; index++)
-        {
-          kinds[index] = atEnd ? "unavailable" : "missing";
-        }
-
-        runStart = -1;
-      }
-    }
-
-    // The plausibility limit for this channel: the floor, raised by twenty
-    // times the median of ALL consecutive steps. The median of every step
-    // (not only the trusted ones) cannot be polluted by a corrupted
-    // neighbourhood: a halved reading reads as one outlier jump against an
-    // otherwise flat channel, so the limit stays at the floor and the jump
-    // breaks the chain instead of becoming the anchor that condemns the
-    // whole older half of the channel.
-    const diffs = [];
-
-    for (let row = 0; row + 1 < count; row++)
-    {
-      diffs.push(Math.abs(values[row] - values[row + 1]));
-    }
-
-    diffs.sort((a, b) => a - b);
-
-    const median = diffs.length > 0 ? diffs[Math.floor(diffs.length / 2)] : 0;
-    const limit = Math.min(cap, Math.max(base, 20 * median));
-
-    // The monotonic chain from the newest row over the trusted rows.
-    let lastTrusted = -1;
-
-    for (let row = 0; row < count; row++)
-    {
-      if (kinds[row] !== "suspect")
-      {
-        continue;
-      }
-
-      if (lastTrusted < 0)
-      {
-        kinds[row] = "trusted";
-        lastTrusted = row;
-        continue;
-      }
-
-      const step = values[lastTrusted] - values[row];
-
-      if ((step >= 0) && (step <= limit))
-      {
-        kinds[row] = "trusted";
-        lastTrusted = row;
-      }
-    }
-
-    kind.push(kinds);
-
-    // Contiguous runs of suspect+missing records are the repair regions.
-    let regionStart = -1;
-
-    for (let row = 0; row < count; row++)
-    {
-      const repair = (kinds[row] === "suspect") || (kinds[row] === "missing");
-
-      if (repair && (regionStart < 0))
-      {
-        regionStart = row;
-      }
-      else if (!repair && (regionStart >= 0))
-      {
-        regions.push({channel: channel, start: regionStart, end: row - 1});
-        regionStart = -1;
-      }
-    }
-
-    if (regionStart >= 0)
-    {
-      regions.push({channel: channel, start: regionStart, end: count - 1});
-    }
-  }
-
-  return {kind: kind, regions: regions};
-}
-
-// Spreads one repair region per channel between the nearest trusted readings
-// above and below it. Equal anchors come out flat (zero use — the valid state
-// in which the register held while another rose); a positive difference
-// spreads evenly with the rounding remainder; a reversed or missing anchor is
-// reported, never invented. The operator's checkboxes trim the region; the
-// use edits enter on the row above each moved reading, the same shape the
-// table's use fields take. Pure — it reads the stored readings and writes
-// nothing.
-function ringEditPlanRepairs(snapshot, selection)
-{
-  const count = snapshot.records.length;
-  const digits = RINGS[snapshot.ring].digits;
-  const classified = ringEditClassify(snapshot);
-  const fills = [];
-  const skipped = [];
-  const checked = (selection !== undefined) ? selection.checked : undefined;
-
-  for (const region of classified.regions)
-  {
-    const channel = region.channel;
-    const kinds = classified.kind[channel];
-    const name = RING_EDIT_CHANNEL_NAMES[channel];
-
-    let start = region.start;
-    let end = region.end;
-
-    if (checked !== undefined)
-    {
-      while ((start <= end) && (checked[start] === false))
-      {
-        start++;
-      }
-
-      while ((end >= start) && (checked[end] === false))
-      {
-        end--;
-      }
-
-      if (start > end)
-      {
-        continue;
-      }
-    }
-
-    const range = formatRingKey(snapshot.records[start].key, digits) + ".." +
-                  formatRingKey(snapshot.records[end].key, digits);
-
-    let top = -1;
-
-    for (let row = start - 1; row >= 0; row--)
-    {
-      if (kinds[row] === "trusted")
-      {
-        top = row;
-        break;
-      }
-    }
-
-    let bottom = -1;
-
-    for (let row = end + 1; row < count; row++)
-    {
-      if (kinds[row] === "trusted")
-      {
-        bottom = row;
-        break;
-      }
-    }
-
-    if (top < 0)
-    {
-      skipped.push(name + " " + range + ": no trusted reading above the region");
-      continue;
-    }
-
-    if (bottom < 0)
-    {
-      skipped.push(name + " " + range + ": no trusted reading below the region");
-      continue;
-    }
-
-    const values = snapshot.records.map((record) => record.readings[channel]);
-    const topM = Math.round(values[top] * 1000);
-    const bottomM = Math.round(values[bottom] * 1000);
-    const diffM = topM - bottomM;
-
-    if (diffM < 0)
-    {
-      skipped.push(name + " " + range + ": the older reading sits above the newer one");
-      continue;
-    }
-
-    const steps = end - start + 1;
-    const cells = [];
-    let current = topM;
-    let broken = false;
-
-    for (let row = top; row <= end - 1; row++)
-    {
-      const target = topM - Math.round(diffM * (row - top + 1) / (steps + 1));
-      const useM = current - target;
-
-      if ((useM < 0) || (useM > 99999999))
-      {
-        skipped.push(name + " " + range + ": the spread could not be expressed as use");
-        broken = true;
-        break;
-      }
-
-      cells.push({row: row, use: useM / 1000});
-      current = target;
-    }
-
-    if (broken)
-    {
-      continue;
-    }
-
-    fills.push({channel: channel, first: start, start: start, end: end,
-                status: "filled", reason: "", cells: cells});
-  }
-
-  return {fills: fills, skipped: skipped, classified: classified};
-}
-
-// Analyses one channel's maximal runs of readings that never measurably
-// advanced (a gap where the same value — or one stored 0.001 step lower —
-// was stored between two correct readings, the pattern left behind when the
-// device was switched off and the meter value only resurfaces at the next
-// correct reading) and classifies each run the way [Fill gaps] treats it —
-// the single classification both the fill pass and the Save validation
-// share, so they can never disagree:
-//  filled     — evenly spreadable; cells holds the use edits to enter
-//  minDescent — equal run reaching the oldest row; smallest-step spread
-//  thin       — the bounding correct readings sit closer than one stored
-//               step per gap, so no three-decimal spread exists: the
-//               equal readings inside the zone (the moved rows through
-//               the lower boundary pair) are tolerated as no measurable
-//               use, exactly what such history cannot distinguish
-//  blocked    — leans on a row the editor cannot move (locked, oldest)
-//  noAnchor   — the gap sits under no newer correct reading
-//  none       — nothing to move (its pair rides on the locked rule, or a
-//               strictly descending creep reaches the oldest row)
-// selection — optional row mask of the [Fill gaps] plan pass: rows whose
-//             gap box is turned off (false) take no part in the spread.
-// Pure — it reads the draft values and writes nothing.
-
-// A record of a missed period: no telegram arrived during its period, so
-// the record carries neither Tariff 1 nor Tariff 2 for Import nor Export —
-// all four electricity registers are zero. Gas is irrelevant to the rule.
-function ringEditIsMissedRecord(record)
-{
-  return (record.readings[0] === 0) && (record.readings[1] === 0) &&
-         (record.readings[2] === 0) && (record.readings[3] === 0);
-}
-
-
-// Enters the repair proposal of every missed period as a pending (auto
-// tagged) use edit on the newer row, at [Load] time: the operator sees a
-// calculated value in the field and [Save] is enabled right away. A
-// channel that already carries an edit keeps it; [Cancel] discards the
-// proposals like any other pending edit.
-
-
-
-// Plans the [Fill gaps] pass over the current draft readings: every run of
-// equal readings ringEditAnalyzeRuns classifies as spreadable is entered
-// as use edits; thin, blocked and unanchored runs are reported with their
-// reason instead of invented. Checked groups no run covers are replaced by
-// the per-channel spread between the trustworthy rows outside them
-// (ringEditPlanCheckedRegions). The optional selection is the gap checkbox
-// mask (rows turned off are left empty). Pure — it writes nothing and
-// returns {fills: [run], skipped: [reason]} so the pass is reviewable in
-// tests.
-function ringEditPlanGapFills(snapshot, rebuilt, selection)
-{
-  //-- The repair model reads the stored readings; the rebuilt draft rides
-  //-- along for the callers that hand it in.
-  return ringEditPlanRepairs(snapshot, selection);
-}
-
-// Plans the [Add Tariffs] pass over the current candidate: every record
-// that stores no tariff amounts at all (all three EUR amounts zero) is
-// valued heuristically with the fixed tariff prices from Settings — the
-// record's own usage times the price of its own register, the same pair
-// difference the store values a blank amount with when it imports a csv:
-//   Import € = used T1 × Tariff 1 Delivered + used T2 × Tariff 2 Delivered
-//   Export € = returned T1 × Tariff 1 Received + returned T2 × Tariff 2 Received
-//   Gas €    = gas m³ × Tariff Gas
-// for whichever ring is loaded (Hours, Days or Months): the usage is the
-// record's readings minus the immediately older row's readings, clamped at
-// zero (counters never fall), taken from the rebuilt draft readings so a
-// pending consumption edit is priced too. Records that already carry
-// amounts (history is never repriced), records with pending amount edits
-// of their own, the locked newest (open-period) record and the oldest row
-// (no older baseline) are left alone and reported. Pure — it reads the
-// draft values and writes nothing, returning {fills: [{index, amounts,
-// changed}], skipped: [{index, reason}]} so the pass is reviewable in
-// tests.
-function ringEditPlanTariffFills(snapshot, draft, rebuilt, settings)
-{
-  const count = snapshot.records.length;
-  const digits = RINGS[snapshot.ring].digits;
-  const fills = [];
-  const skipped = [];
-
-  for (let index = 0; index < count; index++)
-  {
-    const record = snapshot.records[index];
-    const rowDraft = draft.rows[String(record.key)];
-
-    //-- A record carries tariffs when any of its three stored amounts is
-    //-- non-zero: only the records with none are filled.
-    if (record.amounts.some((amount) => Math.abs(amount) >= 0.005))
-    {
-      continue;
-    }
-
-    if (ringEditIsLockedRow(snapshot, index))
-    {
-      skipped.push({index: index,
-                    reason: formatRingKey(record.key, digits) +
-                            ": the locked newest (open-period) record is recalculated by " +
-                            "the logger"});
-      continue;
-    }
-
-    if (index === count - 1)
-    {
-      skipped.push({index: index,
-                    reason: formatRingKey(record.key, digits) +
-                            ": the oldest record has no older baseline to derive its usage " +
-                            "from"});
-      continue;
-    }
-
-    if ((rowDraft !== undefined) && (Object.keys(rowDraft.amounts).length > 0))
-    {
-      skipped.push({index: index,
-                    reason: formatRingKey(record.key, digits) +
-                            ": already carries pending amount edits"});
-      continue;
-    }
-
-    //-- The record's own usage per channel: the pair difference towards
-    //-- the immediately older row, clamped at zero.
-    const used = [];
-
-    for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-    {
-      const delta = rebuilt.readings[index][channel] - rebuilt.readings[index + 1][channel];
-
-      used.push(Math.max(0.0, delta));
-    }
-
-    //-- Each register prices with its own fixed rate (a dual-register
-    //-- meter's T2 energy never rides the T1 rate), rounded to EUR cents.
-    const amounts =
-    [
-      Math.round((used[0] * settings.tariff1ImportPricePerKwh +
-                  used[1] * settings.tariff2ImportPricePerKwh) * 100.0) / 100.0,
-      Math.round((used[2] * settings.tariff1ExportPricePerKwh +
-                  used[3] * settings.tariff2ExportPricePerKwh) * 100.0) / 100.0,
-      Math.round(used[4] * settings.tariffGasPricePerM3 * 100.0) / 100.0,
-    ];
-
-    //-- An amount that computes to what the record already stores is no
-    //-- edit at all; a record whose three amounts all stay is left alone.
-    const changed = [];
-
-    for (let amount = 0; amount < amounts.length; amount++)
-    {
-      if (Math.abs(amounts[amount] - record.amounts[amount]) >= 0.005)
-      {
-        changed.push(amount);
-      }
-    }
-
-    if (changed.length > 0)
-    {
-      fills.push({index: index, amounts: amounts, changed: changed});
-    }
-  }
-
-  return {fills: fills, skipped: skipped};
-}
-
-// Reads the gap selection of a fresh snapshot (built at [Load], the moment
-// the empty periods are constated): every row an [Fill gaps] pass would
-// move — a run's rows between two correct readings, on any channel that
-// advances — gets its box, initially on. The stored readings classify the
-// rows, so the boxes stay put while the operator types.
-function ringEditDetectGaps(snapshot)
-{
-  const classified = ringEditClassify(snapshot);
-  const checked = new Array(snapshot.records.length).fill(undefined);
-
-  //-- Every row a repair region covers arrives checked: the operator turns
-  //-- boxes off to keep a row out of the repair, there is no cascade.
-  for (const region of classified.regions)
-  {
-    for (let row = region.start; row <= region.end; row++)
-    {
-      checked[row] = true;
-    }
-  }
-
-  return {checked: checked};
-}
-
-// One gap checkbox changed. Turning a box off also turns off every older
-// gap row (the operator left that empty period out, so the spread simply
-// stops there — re-checking the older rows one by one re-arms them). The
-// pending automatic spreads no longer match the selection and are dropped
-// (typed use and amount edits stay kept): [Fill gaps] redoes them over the
-// checked rows only.
-function ringEditGapToggled(index, checked)
-{
-  if (ringEditor.saving || ringEditor.busy)
-  {
-    return;
-  }
-
-  const snapshot = ringEditor.snapshot;
-  const selection = ringEditor.gapSelection[snapshot.ring];
-
-  if (selection === null)
-  {
-    return;
-  }
-
-  selection.checked[index] = checked;
-
-  //-- The candidate changed under an armed confirmation: it has to be armed
-  //-- again. Entered repairs stay; [Fill gaps] redoes them over the checked
-  //-- rows.
-  ringEditor.confirmForce = false;
-  renderRingEditorTable();
-
-  setRingEditState("Gap selection changed — press [Fill gaps] to repair the checked " +
-                   "records.");
-  setRingEditHint("");
-}
-
-// Field-level validity of the whole candidate: entered values plus the
-// reversal rule over the rebuilt draft readings of every
-// recorded channel. Returns per-row maps of invalid explanations for the
-// consumption inputs, the amount inputs, the reading cells and the key.
-function ringEditValidate(snapshot, draft, rebuilt)
-{
-  const count = snapshot.records.length;
-  const invalidConsumption = snapshot.records.map(() => ({}));
-  const invalidAmount = snapshot.records.map(() => ({}));
-  const invalidReading = snapshot.records.map(() => ({}));
+  const invalidTotals = snapshot.records.map(() => ({}));
+  const invalidRates = snapshot.records.map(() => ({}));
   const invalidKey = new Array(count).fill(null);
-
-  // Split of the issues: fields that can never be saved at all (hard:
-  // unusable entries, amounts out of range, broken keys) versus the
-  // descent rule's own flags, which a confirmed [Save] may accept.
-  let hardIssues = 0;
-  let descentIssues = 0;
+  let hard = 0;
+  let descent = 0;
 
   for (let index = 0; index < count; index++)
   {
     const record = snapshot.records[index];
-    const row = draft.rows[String(record.key)];
+    const rowDraft = ringEditDraftRow(draft, String(record.key), false);
+    const model = ringEditModel(snapshot, index, rowDraft, plans);
 
-    // A key the store previewed a repair for is not an issue: the Save
-    // relabels it itself (the row shows the preview instead). Only a key
-    // problem the anchor cannot resolve (no repair offered) blocks.
     if ((record.keyProblem !== "") && !record.keyRepair)
     {
       invalidKey[index] = record.keyProblem;
-      hardIssues++;
+      hard++;
     }
 
-    if (row === undefined)
+    if (rowDraft !== undefined)
     {
-      continue;
-    }
-
-    for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-    {
-      const cell = row.consumption[channel];
-
-      if ((cell !== undefined) && (cell.invalid !== null))
+      RING_EDIT_DIRECTIONS.forEach((direction) =>
       {
-        invalidConsumption[index][channel] = cell.invalid;
-        hardIssues++;
+        const totalCell = rowDraft.totals[direction];
+        const rateCell = rowDraft.rates[direction];
+
+        if ((totalCell !== undefined) && (totalCell.invalid !== null))
+        {
+          invalidTotals[index][direction] = totalCell.invalid;
+          hard++;
+        }
+
+        if ((rateCell !== undefined) && (rateCell.invalid !== null))
+        {
+          invalidRates[index][direction] = rateCell.invalid;
+          hard++;
+        }
+      });
+
+      if ((model.locked || model.oldest) && ringEditHasEdits({rows: {[String(record.key)]: rowDraft}}))
+      {
+        invalidTotals[index].import = "the live/open row and the oldest baseline row are read-only";
+        hard++;
       }
     }
 
-    for (let amount = 0; amount < RING_EDIT_AMOUNT_FIELDS.length; amount++)
+    if (model.baseline !== null)
     {
-      const cell = row.amounts[amount];
+      const maximum = RING_EDIT_MAX_CONSUMPTION[snapshot.ring];
 
-      if ((cell !== undefined) && (cell.invalid !== null))
+      //-- The limits apply to the values shown in the table, including the
+      //-- combined T1+T2 totals, not only to each register's derived step.
+      RING_EDIT_DIRECTIONS.forEach((direction) =>
       {
-        invalidAmount[index][amount] = cell.invalid;
-        hardIssues++;
+        const total = ringEditRound(model.totals[direction], 3);
+
+        if (!Number.isFinite(total) || (total < 0) || (total > maximum))
+        {
+          if (invalidTotals[index][direction] === undefined)
+          {
+            invalidTotals[index][direction] = "value must be between 0 and " +
+                                              maximum.toFixed(3);
+            hard++;
+          }
+        }
+      });
+
+      for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+      {
+        const use = model.channels[channel];
+
+        if (use === null)
+        {
+          continue;
+        }
+
+        if (!Number.isFinite(use) || (use < 0) || (use > maximum) ||
+            (Math.abs(use * 1000 - Math.round(use * 1000)) > 0.001))
+        {
+          const direction = (channel < 2) ? "import" : ((channel < 4) ? "export" : "gas");
+
+          if (invalidTotals[index][direction] === undefined)
+          {
+            invalidTotals[index][direction] = "derived consumption must be between 0 and " +
+                                              maximum.toFixed(3);
+            hard++;
+          }
+        }
       }
     }
   }
 
-  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-  {
-    let advances = false;
+  //-- A consumption edit keeps its own row as the anchor and rewrites the
+  //-- immediately older row. The complete chain therefore cannot cross a
+  //-- live/open row: doing so would make the logger rewrite the candidate
+  //-- underneath the Save. Rate-only edits do not start this chain.
+  const firstConsumptionEdit = ringEditFirstConsumptionEdit(snapshot, draft);
 
-    for (let index = 1; index < count; index++)
+  if ((firstConsumptionEdit >= 0) && !ringEditIsLockedRow(snapshot, firstConsumptionEdit))
+  {
+    for (let index = firstConsumptionEdit; index + 1 < count; index++)
     {
-      if (rebuilt.readings[index][channel] !== rebuilt.readings[0][channel])
+      if (ringEditIsLockedRow(snapshot, index) || ringEditIsLockedRow(snapshot, index + 1))
       {
-        advances = true;
+        if (invalidTotals[firstConsumptionEdit].import === undefined)
+        {
+          invalidTotals[firstConsumptionEdit].import =
+              "consumption edits cannot cross the live/open row; reload after the period closes";
+          hard++;
+        }
+
         break;
       }
     }
+  }
 
-    if (!advances)
-    {
-      // A channel that never advances records no use at all (an unused
-      // tariff register, a meter without gas): unavailable, equal readings
-      // stay valid.
-      continue;
-    }
+  const rebuilt = ringEditRebuild(snapshot, draft, plans);
 
+  for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+  {
     for (let index = 0; index + 1 < count; index++)
     {
-      // The pair under the locked newest row cannot be repaired while the
-      // logger keeps rewriting that record, so it is checked again (and
-      // fillable) once the period closes instead of blocking the Save of
-      // every other row.
       if (ringEditIsLockedRow(snapshot, index))
       {
         continue;
       }
 
-      const newer = rebuilt.readings[index][channel];
-      const older = rebuilt.readings[index + 1][channel];
-
-      // Equal readings are valid zero use: a register that did not advance
-      // (the meter's Tariff 1 flat while Tariff 2 moves, say) is real
-      // history and never red. Only a reversed pair (the older row above
-      // the newer row) is a descent issue.
-      if (older > newer)
+      if (rebuilt.readings[index + 1][channel] > rebuilt.readings[index][channel])
       {
-        // A missed record (no telegram arrived: the record carries neither
-        // Tariff 1 nor Tariff 2 for Import nor Export) explains its own
-        // zero readings: the repair proposal enters on the row above it.
-        const reason = ringEditIsMissedRecord(snapshot.records[index])
-          ? "missed period " +
-            formatRingKey(snapshot.records[index].key, RINGS[snapshot.ring].digits) +
-            ": no telegram arrived — the record carries neither Tariff 1 nor Tariff 2 for " +
-            "Import nor Export; the repair proposal enters on the use field of the row above " +
-            "(or run [Fill gaps])"
-          : "the " + RING_EDIT_CHANNEL_NAMES[channel] + " reading of " +
-            formatRingKey(snapshot.records[index + 1].key, RINGS[snapshot.ring].digits) +
-            " is not lower than the newer reading (a meter reset or discontinuity)";
-
-        invalidReading[index][channel] = reason;
-        invalidReading[index + 1][channel] = reason;
-        descentIssues++;
-
-        //-- The use input of the newer row produced this pair: mark it too
-        //-- unless its own entry already explained the field.
-        if (invalidConsumption[index][channel] === undefined)
-        {
-          invalidConsumption[index][channel] = reason;
-        }
+        descent++;
       }
     }
   }
 
-  return {consumption: invalidConsumption, amounts: invalidAmount, readings: invalidReading,
-          key: invalidKey, hard: hardIssues, descent: descentIssues};
+  return {totals: invalidTotals, rates: invalidRates, key: invalidKey,
+          hard: hard, descent: descent};
 }
 
-// ---------------------------------------------------------------- Load / Cancel / Save
+function ringEditBuildRequest(snapshot, draft, plans, prices)
+{
+  const records = [];
+  const firstConsumptionEdit = ringEditFirstConsumptionEdit(snapshot, draft);
+  const hasPrices = (prices !== undefined) && (prices !== null);
 
-// Return the view to its empty, not-loaded screen: no table, Save off, the
-// given state line. Typed drafts are left untouched (only [Cancel] discards
-// the shown ring's edits, a successful [Save] its own). A pending [Load]
-// response is invalidated so it cannot repaint the cleared table.
+  snapshot.records.forEach((record, index) =>
+  {
+    const rowDraft = ringEditDraftRow(draft, String(record.key), false);
+    const model = ringEditModel(snapshot, index, rowDraft, plans);
+    const consumption = {};
+    const amounts = {};
+    const consumptionEdit = ringEditRowHasConsumptionEdit(rowDraft);
+
+    //-- Rows before the first consumption edit keep their stored readings.
+    //-- From that row onward, send the complete chain so every older reading
+    //-- is derived from the displayed consumption, not left inconsistent.
+    if ((model.baseline !== null) && (firstConsumptionEdit >= 0) &&
+        (index >= firstConsumptionEdit))
+    {
+      for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
+      {
+        if (model.channels[channel] !== null)
+        {
+          consumption[RING_EDIT_CONSUMPTION_FIELDS[channel]] =
+              ringEditRound(model.channels[channel], 3);
+        }
+      }
+    }
+
+    if ((rowDraft !== undefined) && !model.locked && !model.oldest)
+    {
+      RING_EDIT_DIRECTIONS.forEach((direction, directionIndex) =>
+      {
+        const totalEdited = (rowDraft.totals[direction] !== undefined);
+        const rateCell = rowDraft.rates[direction];
+        const tariffAffected = (rowDraft.tariffEdited === true) && (direction !== "gas");
+        const rateTouched = (rateCell !== undefined) &&
+                            (!consumptionEdit || totalEdited || tariffAffected ||
+                             (rateCell.automatic !== true));
+
+        if (totalEdited || tariffAffected || rateTouched)
+        {
+          //-- An automatically filled rate follows a later consumption or
+          //-- register change and is weighted again. A manually entered rate
+          //-- remains the operator's explicit override.
+          const reweight = hasPrices && consumptionEdit && (totalEdited || tariffAffected) &&
+                           ((rateCell === undefined) || (rateCell.automatic === true));
+          const rate = reweight ? ringEditWeightedRate(model, direction, prices) :
+                                  model.rates[direction];
+
+          amounts[RING_EDIT_AMOUNT_FIELDS[directionIndex]] =
+              ringEditRound(model.totals[direction] * rate, 2);
+        }
+      });
+    }
+
+    if ((Object.keys(consumption).length > 0) || (Object.keys(amounts).length > 0))
+    {
+      records.push({index: record.index, checksum: record.checksum,
+                    consumption: consumption, amounts: amounts});
+    }
+  });
+
+  return {ring: snapshot.ring, count: snapshot.count,
+          newestKey: (snapshot.records.length > 0) ? snapshot.records[0].key : 0,
+          records: records};
+}
+
+function ringEditParseContractPlans(data)
+{
+  const sections = {};
+  let current = null;
+
+  (data.ini || "").split("\n").forEach((rawLine) =>
+  {
+    const line = rawLine.trim();
+
+    if ((line === "") || line.startsWith(";"))
+    {
+      return;
+    }
+
+    if (line.startsWith("[") && line.endsWith("]"))
+    {
+      current = line.slice(1, -1);
+      sections[current] = {};
+      return;
+    }
+
+    const equals = line.indexOf("=");
+
+    if ((equals > 0) && (current !== null))
+    {
+      sections[current][line.slice(0, equals).trim()] = line.slice(equals + 1).trim();
+    }
+  });
+
+  const revisions = data.revisions || [];
+  const active = revisions.find((revision) => revision.active) || revisions[0] || null;
+
+  if (active === null)
+  {
+    return null;
+  }
+
+  const modeFor = (planId) =>
+  {
+    const plan = sections["Plan." + planId];
+
+    if (!plan)
+    {
+      return "fixed1";
+    }
+
+    if (plan.pricingMode === "dynamic")
+    {
+      return "dynamic";
+    }
+
+    if (plan.pricingMode === "register")
+    {
+      const registers = (plan.registerIds || "").split(",").filter((entry) => entry.trim() !== "");
+
+      return (registers.length > 1) ? "fixed2" : "fixed1";
+    }
+
+    return "fixed1";
+  };
+
+  return {import: modeFor(active.importPlan), export: modeFor(active.exportPlan)};
+}
+
+function ringEditEnsurePlans()
+{
+  if (ringEditor.plansLoaded)
+  {
+    return Promise.resolve();
+  }
+
+  if (ringEditor.planRequest !== null)
+  {
+    return ringEditor.planRequest;
+  }
+
+  ringEditor.planRequest = fetch("/api/v3/contract", {cache: "no-store"})
+    .then((response) => response.json().then((data) =>
+    {
+      if (!response.ok)
+      {
+        throw new Error(data.error || ("HTTP " + response.status));
+      }
+
+      return data;
+    }))
+    .then((data) =>
+    {
+      const plans = ringEditParseContractPlans(data);
+
+      if (plans !== null)
+      {
+        ringEditor.plans = plans;
+      }
+
+      ringEditor.plansLoaded = true;
+    })
+    .catch(() =>
+    {
+      //-- Without a readable contract, retain the dual-register default and
+      //-- let the operator correct the plan in Settings.
+      ringEditor.plansLoaded = true;
+    })
+    .finally(() =>
+    {
+      ringEditor.planRequest = null;
+    });
+
+  return ringEditor.planRequest;
+}
+
+function ringEditPause()
+{
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function ringEditShowProgress(action, key)
+{
+  showScreenLoading("Please wait while the editor processes the records.", action + " " + key);
+}
+
 function ringEditShowEmpty(message)
 {
   ringEditor.loadSeq++;
   ringEditor.snapshot = null;
   ringEditor.loadedRing = null;
-  ringEditor.gapSelection = {hours: null, days: null, months: null};
   el.ringEditTableWrap.hidden = true;
   el.ringEditTable.tBodies[0].textContent = "";
+  ringEditor.saving = false;
+  ringEditor.confirmForce = false;
   ringEditSetBusy(false);
   el.ringEditLoad.disabled = false;
   el.ringEditCancel.disabled = false;
-  el.ringEditFillGaps.disabled = true;
   el.ringEditAddTariffs.disabled = true;
-  ringEditor.confirmForce = false;
-  ringEditUpdateSaveButtons(0);
   el.ringEditSave.disabled = true;
   el.ringEditSaveTop.disabled = true;
   setRingEditHint("");
   setRingEditState(message);
+  hideWaitingOverlay();
 }
 
-function ringEditLoad()
+async function ringEditLoad()
 {
   const ring = ringEditRing();
   const seq = ++ringEditor.loadSeq;
 
-  // A fresh snapshot is a fresh candidate: an armed [Are you sure?] from a
-  // previous table never carries over to it.
   ringEditor.confirmForce = false;
-
-  setRingEditState("Loading the " + ring + " ring from /api/v3/ringedit...");
+  setRingEditState("Loading the " + ring + " ring...");
   setRingEditHint("");
   el.ringEditLoad.disabled = true;
+  ringEditShowProgress("Reading", "…");
 
-  fetch("/api/v3/ringedit?ring=" + ring, {cache: "no-store"})
-    .then((response) =>
+  try
+  {
+    await ringEditEnsurePlans();
+    const response = await fetch("/api/v3/ringedit?ring=" + ring, {cache: "no-store"});
+    const data = await response.json();
+
+    if (!response.ok)
     {
-      return response.json().then((data) =>
-      {
-        if (!response.ok)
-        {
-          throw new Error(data.error || ("HTTP " + response.status));
-        }
+      throw new Error(data.error || ("HTTP " + response.status));
+    }
 
-        return data;
-      });
-    })
-    .then((data) =>
+    if (seq !== ringEditor.loadSeq)
     {
-      // A [Cancel] or a newer [Load] cleared the view while this request was
-      // in flight: drop the stale snapshot instead of repainting the table.
-      if (seq !== ringEditor.loadSeq)
-      {
-        return;
-      }
+      return;
+    }
 
-      ringEditor.snapshot = data;
-      ringEditor.loadedRing = data.ring;
+    ringEditor.snapshot = data;
+    ringEditor.loadedRing = data.ring;
 
-      // The gap boxes are read off the stored readings of this very
-      // snapshot: [Load] is the moment the repair regions are classified.
-      ringEditor.gapSelection[data.ring] = ringEditDetectGaps(data);
-
-      renderRingEditorTable();
-
-      const regions = ringEditClassify(data).regions;
-
-      if (regions.length > 0)
-      {
-        const channels = new Set(regions.map((region) => region.channel));
-
-        setRingEditHint("Repair regions detected on " + channels.size + " channel(s) — " +
-                        "press [Fill gaps] to propose the repairs.");
-      }
-      else
-      {
-        setRingEditHint("");
-      }
-    })
-    .catch((error) =>
+    for (const record of data.records)
     {
       if (seq !== ringEditor.loadSeq)
       {
         return;
       }
 
-      ringEditShowEmpty("Could not load the " + ring + " ring: " + error.message + ".");
-    });
+      ringEditShowProgress("Reading", formatRingKey(record.key, RINGS[data.ring].digits));
+      await ringEditPause();
+    }
+
+    hideWaitingOverlay();
+    renderRingEditorTable();
+  }
+  catch (error)
+  {
+    if (seq !== ringEditor.loadSeq)
+    {
+      return;
+    }
+
+    ringEditShowEmpty("Could not load the " + ring + " ring: " + error.message + ".");
+  }
 }
 
-// [Cancel]: discards the pending edits of the shown ring (and any load or
-// repaint still in flight) and returns the view to its empty state
-// (drafts of the other rings stay kept).
 function ringEditCancel()
 {
   const ring = ringEditor.loadedRing;
@@ -4494,20 +4314,18 @@ function ringEditCancel()
   ringEditShowEmpty("Edits discarded. Pick Hours, Days or Months and press Load to read a ring.");
 }
 
-// The hint line below the toolbar: while the loaded ring cannot anchor its
-// calendar keys, explain why repairs are blocked.
 function ringEditApplyAnchorHint()
 {
   const snapshot = ringEditor.snapshot;
 
   if ((snapshot !== null) && !snapshot.anchorOk && (snapshot.anchorProblem !== ""))
   {
-    setRingEditHint("Calendar keys: " + snapshot.anchorProblem + " — key repairs are blocked " +
-                    "until it can be resolved.");
-    return;
+    setRingEditHint("Calendar keys: " + snapshot.anchorProblem + " — key repairs are blocked.");
   }
-
-  setRingEditHint("");
+  else
+  {
+    setRingEditHint("");
+  }
 }
 
 function ringEditChoiceChanged()
@@ -4516,8 +4334,10 @@ function ringEditChoiceChanged()
 
   if (ringEditor.loadedRing === null)
   {
-    setRingEditState("Pick a ring and press Load to read it (nothing is read until then).");
-    setRingEditHint("");
+    //-- This also invalidates an in-flight Load. Otherwise its response can
+    //-- paint the previously selected ring after the operator changed the
+    //-- radio group while the request was still running.
+    ringEditShowEmpty("Pick a ring and press Load to read it (nothing is read until then).");
     return;
   }
 
@@ -4527,101 +4347,45 @@ function ringEditChoiceChanged()
     return;
   }
 
-  // Switching to another ring empties the screen: the table of the shown
-  // ring is dropped and the view waits for a fresh [Load] of the newly
-  // named ring (its typed draft stays kept in memory and reappears when
-  // that ring is loaded again; a [Load] still in flight is dropped).
   ringEditShowEmpty("Screen cleared: press Load to read the " + ring +
                     " ring (its pending edits stay kept).");
 }
 
-function ringEditBuildRequest(snapshot, draft)
-{
-  const records = [];
-
-  snapshot.records.forEach((record) =>
-  {
-    const row = draft.rows[String(record.key)];
-
-    if ((row === undefined) ||
-        ((Object.keys(row.consumption).length === 0) && (Object.keys(row.amounts).length === 0)))
-    {
-      return;
-    }
-
-    const entry = {index: record.index, checksum: record.checksum};
-    const consumption = {};
-    const amounts = {};
-
-    Object.keys(row.consumption).forEach((channel) =>
-    {
-      const cell = row.consumption[channel];
-
-      if (cell.value !== null)
-      {
-        consumption[RING_EDIT_CONSUMPTION_FIELDS[channel]] = cell.value;
-      }
-    });
-
-    Object.keys(row.amounts).forEach((amount) =>
-    {
-      const cell = row.amounts[amount];
-
-      if (cell.value !== null)
-      {
-        amounts[RING_EDIT_AMOUNT_FIELDS[amount]] = cell.value;
-      }
-    });
-
-    if ((Object.keys(consumption).length === 0) && (Object.keys(amounts).length === 0))
-    {
-      return;
-    }
-
-    entry.consumption = consumption;
-    entry.amounts = amounts;
-    records.push(entry);
-  });
-
-  return {ring: snapshot.ring, count: snapshot.count,
-          newestKey: (snapshot.records.length > 0) ? snapshot.records[0].key : 0,
-          records: records};
-}
-
-function ringEditSave()
+async function ringEditSave()
 {
   const snapshot = ringEditor.snapshot;
 
-  if ((snapshot === null) || ringEditor.saving)
+  if ((snapshot === null) || ringEditor.saving || ringEditor.busy)
   {
     return;
   }
 
   const ring = snapshot.ring;
   const draft = ringEditor.drafts[ring] || {rows: {}};
-  const rebuilt = ringEditRebuild(snapshot, draft);
-  const invalid = ringEditValidate(snapshot, draft, rebuilt);
+  const invalid = ringEditValidate(snapshot, draft, ringEditor.plans);
 
   if (invalid.hard > 0)
   {
+    renderRingEditorTable();
     setRingEditState("Save blocked: fix the red fields first.");
     return;
   }
 
-  // Descent issues do not refuse the Save outright: the first press arms
-  // the confirmation (the button becomes [Are you sure?]) and the second
-  // posts the ring anyway, flag included, so the store accepts the
-  // non-descending candidate as it stands.
   if ((invalid.descent > 0) && !ringEditor.confirmForce)
   {
     ringEditor.confirmForce = true;
-    ringEditUpdateSaveButtons(invalid.hard);
-    setRingEditState(invalid.descent + " descent issue(s) remain (readings not strictly " +
-                     "descending). Press [Are you sure?] to save the " + ring + " ring anyway.");
+    renderRingEditorTable();
+    setRingEditState(invalid.descent + " descent issue(s) remain. Press [Are you sure?] to save anyway.");
     return;
   }
 
-  const request = ringEditBuildRequest(snapshot, draft);
+  const request = ringEditBuildRequest(snapshot, draft, ringEditor.plans, ringEditCurrentPrices());
+
+  if (request.records.length === 0)
+  {
+    setRingEditState("There are no editable records to save.");
+    return;
+  }
 
   if (ringEditor.confirmForce)
   {
@@ -4629,77 +4393,45 @@ function ringEditSave()
   }
 
   ringEditor.confirmForce = false;
-  const body = JSON.stringify(request);
-
   ringEditor.saving = true;
   ringEditSetBusy(true);
-  ringEditUpdateSaveButtons(0);
-  setRingEditState("Saving the " + ring + " ring...");
 
-  // The write can take a very long time (the store rebuilds, journals and
-  // swaps the ring): raise the popup the moment the request goes out, so a
-  // frozen editor never looks like a stuck page (issue #50).
-  showScreenLoading("The store rebuilds the " + ring + " ring, journals it and " +
-                    "swaps it into place — this can take a while.",
-                    "Saving in progress...");
-
-  fetch("/api/v3/ringedit", {method: "POST", cache: "no-store",
-                             headers: {"Content-Type": "application/json"}, body: body})
-    .then((response) =>
+  try
+  {
+    for (const record of snapshot.records)
     {
-      return response.json().then((data) =>
-      {
-        if (!response.ok)
-        {
-          throw new Error(data.error || ("HTTP " + response.status));
-        }
+      ringEditShowProgress("Updating", formatRingKey(record.key, RINGS[ring].digits));
+      await ringEditPause();
+    }
 
-        return data;
-      });
-    })
-    .then(() =>
-    {
-      // The store answered: the ring is durably in place — retire the
-      // saving popup first, then clear the draft and return the view to
-      // its empty screen, ready for the next Load.
-      hideWaitingOverlay();
-      ringEditor.drafts[ring] = null;
-      ringEditor.saving = false;
-      ringEditShowEmpty("The " + ring + " ring was saved (" + request.records.length +
-                        " edited row(s) applied). Press Load to read it back.");
-    })
-    .catch((error) =>
-    {
-      // Validation, conflict or storage failure: the draft stays exactly
-      // as typed so the operator can correct it. A refused confirmed Save
-      // has to be confirmed again. Repaint first (restores the buttons and
-      // Save's enabled state), then report the reason — reporting first
-      // would let the repaint overwrite it.
-      ringEditor.saving = false;
-      ringEditor.confirmForce = false;
-      ringEditSetBusy(false);
-      // A refused save lifts the popup as well: the reason stays reported
-      // in the status line below (issue #50).
-      hideWaitingOverlay();
-      renderRingEditorTable();
-
-      // A descent refusal for a candidate the browser itself validated as
-      // sound means the two sides classified the readings differently:
-      // arm the confirmation right away, so the very next press posts the
-      // ring anyway instead of refusing on every try.
-      const refusedDescent = (request.force !== true) &&
-                             (String(error.message).indexOf("must stay lower") >= 0);
-
-      if (refusedDescent)
-      {
-        ringEditor.confirmForce = true;
-        ringEditUpdateSaveButtons(0);
-      }
-
-      setRingEditState("Save failed: " + error.message +
-                       (refusedDescent ? " Press [Are you sure?] to save the " + ring +
-                                        " ring anyway." : " (your edits are kept)."));
+    const response = await fetch("/api/v3/ringedit", {
+      method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(request),
     });
+    const data = await response.json();
+
+    if (!response.ok)
+    {
+      throw new Error(data.error || ("HTTP " + response.status));
+    }
+
+    //-- Keep the popup up while the editor table is cleared. ringEditShowEmpty()
+    //-- lifts it only after that clear has finished, so the two transitions
+    //-- happen together instead of exposing a long empty-looking delay.
+    ringEditor.drafts[ring] = null;
+    ringEditor.saving = false;
+    ringEditShowEmpty("The " + ring + " ring was saved (" + request.records.length +
+                      " edited row(s) applied). Press Load to read it back.");
+  }
+  catch (error)
+  {
+    ringEditor.saving = false;
+    ringEditor.confirmForce = false;
+    ringEditSetBusy(false);
+    hideWaitingOverlay();
+    renderRingEditorTable();
+    setRingEditState("Save failed: " + error.message + " (your edits are kept).");
+  }
 }
 
 function ringEditDirty()
@@ -4710,280 +4442,63 @@ function ringEditDirty()
          ringEditHasEdits(ringEditor.drafts[ring]);
 }
 
-// [Fill gaps]: spreads the difference between the two correct readings
-// around every run of equal readings over the empty periods in between,
-// as ordinary pending use edits (reviewable in the table, undoable per
-// field or by [Cancel]). Runs the editor cannot anchor on both sides are
-// reported instead of guessed at.
-function ringEditFillGaps()
-{
-  const snapshot = ringEditor.snapshot;
-
-  if ((snapshot === null) || ringEditor.saving || ringEditor.busy ||
-      (snapshot.records.length < 2))
-  {
-    return;
-  }
-
-  // Every control is frozen until the pass is done and the table repainted.
-  // A failure inside the pass must never leave the editor frozen: the
-  // finally releases the freeze again and the catch reports the failure
-  // (issue #26).
-  ringEditSetBusy(true);
-
-  try
-  {
-    ringEditRunFillGaps(snapshot);
-  }
-  catch (error)
-  {
-    setRingEditState("Fill gaps could not run: " + error.message + ".");
-  }
-  finally
-  {
-    ringEditSetBusy(false);
-  }
-}
-
-// The [Fill gaps] pass itself; the freeze around it has a single owner
-// (ringEditFillGaps). Pure planning plus the draft writes — the repaint and
-// the status follow once the freeze is released.
-function ringEditRunFillGaps(snapshot)
-{
-  const ring = snapshot.ring;
-  const existing = ringEditor.drafts[ring] || {rows: {}};
-  const selection = ringEditor.gapSelection[ring];
-  const plan = ringEditPlanGapFills(snapshot, ringEditRebuild(snapshot, existing),
-                                    (selection !== null) ? selection : undefined);
-
-  if (plan.fills.length === 0)
-  {
-    setRingEditState("No repairable region found in the " + ring + " ring.");
-    setRingEditHint(plan.skipped.length > 0 ? ("Not repaired: " +
-                                               plan.skipped.join("; ")) : "");
-    return;
-  }
-
-  const draft = ringEditDraft(ring);
-  let cellsWritten = 0;
-
-  plan.fills.forEach((fill) =>
-  {
-    for (let row = fill.first - 1; row <= fill.end; row++)
-    {
-      const rowDraft = draft.rows[String(snapshot.records[row].key)];
-
-      if (rowDraft !== undefined)
-      {
-        delete rowDraft.consumption[fill.channel];
-      }
-    }
-
-    fill.cells.forEach((cell) =>
-    {
-      const rowDraft = ringEditDraftRow(draft, String(snapshot.records[cell.row].key));
-
-      rowDraft.consumption[fill.channel] = {text: cell.use.toFixed(3), value: cell.use,
-                                            invalid: null};
-      cellsWritten++;
-    });
-  });
-
-  // The repaired rows' amounts follow from the repaired use: rebuild with
-  // the use edits in, price every repaired record with the fixed tariff
-  // prices, and enter the three amounts as pending edits.
-  const settings = (state.config !== null) ? state.config.settings : null;
-  const pricesReady = (settings !== null) &&
-                      Number.isFinite(settings.tariff1ImportPricePerKwh) &&
-                      Number.isFinite(settings.tariff2ImportPricePerKwh) &&
-                      Number.isFinite(settings.tariff1ExportPricePerKwh) &&
-                      Number.isFinite(settings.tariff2ExportPricePerKwh) &&
-                      Number.isFinite(settings.tariffGasPricePerM3);
-
-  const repaired = new Set();
-
-  plan.fills.forEach((fill) =>
-  {
-    for (let row = fill.start; row <= fill.end; row++)
-    {
-      repaired.add(row);
-    }
-  });
-
-  let amountsWritten = 0;
-  const withUse = ringEditRebuild(snapshot, draft);
-
-  if (pricesReady)
-  {
-    for (const row of repaired)
-    {
-      if (row >= snapshot.records.length - 1)
-      {
-        continue;   // the oldest row has no older baseline to use against
-      }
-
-      const used = withUse.readings[row].map((value, channel) =>
-        Math.max(0, value - withUse.readings[row + 1][channel]));
-
-      const amounts = [
-        Math.round((used[0] * settings.tariff1ImportPricePerKwh +
-                    used[1] * settings.tariff2ImportPricePerKwh) * 100.0) / 100.0,
-        Math.round((used[2] * settings.tariff1ExportPricePerKwh +
-                    used[3] * settings.tariff2ExportPricePerKwh) * 100.0) / 100.0,
-        Math.round(used[4] * settings.tariffGasPricePerM3 * 100.0) / 100.0,
-      ];
-
-      const rowDraft = ringEditDraftRow(draft, String(snapshot.records[row].key));
-
-      for (let amount = 0; amount < amounts.length; amount++)
-      {
-        rowDraft.amounts[amount] = {text: amounts[amount].toFixed(2),
-                                    value: amounts[amount],
-                                    invalid: null};
-      }
-
-      amountsWritten++;
-    }
-  }
-
-  const rebuilt = ringEditRebuild(snapshot, draft);
-  const invalid = ringEditValidate(snapshot, draft, rebuilt);
-
-  // The candidate changed under an armed confirmation: the operator has to
-  // arm [Are you sure?] again.
-  ringEditor.confirmForce = false;
-
-  const channels = new Set(plan.fills.map((fill) => fill.channel)).size;
-
-  // Repaint first (restores the buttons and Save's enabled state), then
-  // report what the pass did and what still blocks or needs a confirmation;
-  // the freeze is released by the wrapper around this function.
-  renderRingEditorTable();
-
-  setRingEditState("Repaired " + repaired.size + " record(s) over " + channels +
-                   " channel(s) — " + cellsWritten + " use value(s) and " + amountsWritten +
-                   " amount row(s) entered, pending until saved." +
-                   ((invalid.hard > 0) ? (" " + invalid.hard + " issue(s) block " + "Save.")
-                             : ((invalid.descent > 0) ? (" " + invalid.descent +
-                                                         " descent issue(s) remain: Save will " +
-                                                         "ask you to confirm them.")
-                                                      : " Save is ready.")));
-
-  const hints = [];
-
-  if (!snapshot.anchorOk && (snapshot.anchorProblem !== ""))
-  {
-    hints.push("Calendar keys: " + snapshot.anchorProblem + " — key repairs are blocked " +
-               "until it can be resolved.");
-  }
-
-  if (!pricesReady)
-  {
-    hints.push("Amounts not recomputed: the fixed tariff prices have not arrived yet.");
-  }
-
-  if (plan.skipped.length > 0)
-  {
-    hints.push("Not repaired: " + plan.skipped.join("; "));
-  }
-
-  setRingEditHint(hints.join(" "));
-}
-
-// [Add Tariffs]: fills the three period amounts of every record that
-// stores none (all three EUR amounts zero) with the heuristic
-// ringEditPlanTariffFills computes — the record's own usage times the
-// fixed tariff prices from Settings — as ordinary pending amount edits
-// (reviewable with the modified tint, correctable per field, discarded by
-// [Cancel] like any edit). Works on whichever ring is loaded (Hours, Days
-// or Months); records that already carry amounts, records with pending
-// amount edits of their own, the locked newest record and the oldest row
-// are left alone and reported in the hint line.
 function ringEditAddTariffs()
 {
   const snapshot = ringEditor.snapshot;
 
-  if ((snapshot === null) || ringEditor.saving || ringEditor.busy ||
-      (snapshot.records.length < 2))
+  if ((snapshot === null) || ringEditor.saving || ringEditor.busy)
   {
     return;
   }
 
   const settings = (state.config !== null) ? state.config.settings : null;
 
-  if ((settings === null) ||
-      !Number.isFinite(settings.tariff1ImportPricePerKwh) ||
+  if ((settings === null) || !Number.isFinite(settings.tariff1ImportPricePerKwh) ||
       !Number.isFinite(settings.tariff2ImportPricePerKwh) ||
       !Number.isFinite(settings.tariff1ExportPricePerKwh) ||
       !Number.isFinite(settings.tariff2ExportPricePerKwh) ||
       !Number.isFinite(settings.tariffGasPricePerM3))
   {
-    //-- The fixed prices ride the config frame (the view open already asked
-    //-- for it): ask again and name what is missing instead of guessing.
     wsSend("cmd=config");
-    setRingEditState("The fixed tariff prices are not available yet: no configuration frame " +
-                     "was received. Press [Add Tariffs] again once the Settings data has " +
-                     "arrived.");
+    setRingEditState("The fixed tariff prices are not available yet; request the configuration again.");
     return;
   }
 
-  //-- Every control is frozen until the pass is done and the table repainted.
-  ringEditSetBusy(true);
-
   const ring = snapshot.ring;
   const draft = ringEditDraft(ring);
-  const plan = ringEditPlanTariffFills(snapshot, draft, ringEditRebuild(snapshot, draft),
-                                       settings);
+  let filled = 0;
 
-  let cellsWritten = 0;
-
-  plan.fills.forEach((fill) =>
+  snapshot.records.forEach((record, index) =>
   {
-    const rowDraft = ringEditDraftRow(draft, String(snapshot.records[fill.index].key));
+    const existing = ringEditDraftRow(draft, String(record.key), false);
+    const model = ringEditModel(snapshot, index, existing, ringEditor.plans);
 
-    fill.changed.forEach((amount) =>
+    if (model.locked || model.oldest || (model.baseline === null) ||
+        record.amounts.some((amount) => Math.abs(amount) >= 0.005) ||
+        ((existing !== undefined) &&
+         (existing.tariffEdited || (Object.keys(existing.totals).length > 0) ||
+          (Object.keys(existing.rates).length > 0))))
     {
-      rowDraft.amounts[amount] = {text: fill.amounts[amount].toFixed(2),
-                                  value: fill.amounts[amount],
-                                  invalid: null};
-      cellsWritten++;
+      return;
+    }
+
+    const rowDraft = ringEditDraftRow(draft, String(record.key), true);
+    const rates = RING_EDIT_DIRECTIONS.map((direction) =>
+                   ringEditWeightedRate(model, direction, settings));
+
+    RING_EDIT_DIRECTIONS.forEach((direction, directionIndex) =>
+    {
+      rowDraft.rates[direction] = {text: rates[directionIndex].toFixed(4),
+                                   value: rates[directionIndex], invalid: null, automatic: true};
     });
+    filled++;
   });
 
-  //-- The candidate changed under an armed confirmation: it has to be armed
-  //-- again.
   ringEditor.confirmForce = false;
-
-  // Release the freeze and repaint first (restores the buttons and Save's
-  // enabled state), then report what the pass did and what it left alone.
-  ringEditSetBusy(false);
   renderRingEditorTable();
-
-  if (plan.fills.length === 0)
-  {
-    setRingEditState("No tariff amounts were added in the " + ring + " ring: " +
-                     (plan.skipped.length === 0 ?
-                      "no record without amounts has usage to price." :
-                      "every record without amounts was left alone."));
-  }
-  else
-  {
-    setRingEditState("Added tariff amounts to " + plan.fills.length + " record(s) of the " +
-                     ring + " ring: " + cellsWritten + " amount(s) entered from the fixed " +
-                     "Tariff prices (usage × price), pending until [Save].");
-  }
-
-  const hints = [];
-
-  if (plan.skipped.length > 0)
-  {
-    hints.push("Left alone: " + plan.skipped.map((item) => item.reason).join("; ") + ".");
-  }
-
-  setRingEditHint(hints.join(" "));
+  setRingEditState(filled > 0 ? ("Added unit rates to " + filled + " record(s), pending until [Save].") :
+                                "No records without tariff amounts were found.");
 }
-
-// ----------------------------------------------------------------------- rendering
 
 function ringEditCell(text, className, tooltip)
 {
@@ -4991,7 +4506,7 @@ function ringEditCell(text, className, tooltip)
   cell.textContent = text;
   cell.className = className;
 
-  if (tooltip !== "")
+  if (tooltip)
   {
     cell.title = tooltip;
   }
@@ -4999,12 +4514,6 @@ function ringEditCell(text, className, tooltip)
   return cell;
 }
 
-// (Re)paints the whole table of the loaded snapshot, layering the kept
-// draft of its ring over the stored values.
-// The Save control exists twice — above the table (toolbar) and below it —
-// and always as an identical pair: same label (Save / Are you sure?) and
-// the same enabled state, driven from one place so the two can never
-// disagree about what the next press will do.
 function ringEditUpdateSaveButtons(hardIssues)
 {
   const label = ringEditor.confirmForce ? "Are you sure?" : "Save";
@@ -5016,16 +4525,11 @@ function ringEditUpdateSaveButtons(hardIssues)
   el.ringEditSaveTop.disabled = el.ringEditSave.disabled;
 }
 
-// Freezes (or releases) every ring editor control while [Fill gaps],
-// [Add Tariffs] or [Save] is running: the ring radios, all six buttons
-// and the gap checkboxes are disabled until the operation is done, so no
-// press can slip in underneath it.
 function ringEditSetBusy(busy)
 {
   ringEditor.busy = busy;
   el.ringEditLoad.disabled = busy;
   el.ringEditCancel.disabled = busy;
-  el.ringEditFillGaps.disabled = busy;
   el.ringEditAddTariffs.disabled = busy;
   el.ringEditSave.disabled = busy;
   el.ringEditSaveTop.disabled = busy;
@@ -5035,319 +4539,190 @@ function ringEditSetBusy(busy)
     radio.disabled = busy;
   });
 
-  el.ringEditTable.querySelectorAll("input.ringEditGapCheck").forEach((box) =>
+  el.ringEditTable.querySelectorAll("input.ringEditInput, input.ringEditTariff").forEach((input) =>
   {
-    box.disabled = busy || ringEditor.saving;
+    input.disabled = busy || ringEditor.saving;
   });
+}
+
+function ringEditInputCell(snapshot, index, direction, kind, model, rowDraft, invalid)
+{
+  const consumptionBlocked = (kind === "totals") && ringEditConsumptionBlocked(snapshot, index);
+  const readOnly = model.locked || model.oldest || consumptionBlocked;
+  const cellDraft = rowDraft ? rowDraft[kind][direction] : undefined;
+  const value = (kind === "totals") ? model.totals[direction] : model.rates[direction];
+  const decimals = (kind === "totals") ? 3 : 4;
+  if (readOnly || (model.baseline === null))
+  {
+    const text = (model.baseline === null) ? "—" : value.toFixed(decimals);
+    const note = model.locked ? "the live/open row is rewritten by the logger" :
+                 (model.oldest ? "the oldest record has no older baseline" :
+                  "the next older row is live/open and cannot be rewritten");
+    return ringEditCell(text, "valueNumeric ringEditNoInput", note);
+  }
+
+  const wrapper = document.createElement("td");
+  wrapper.className = "valueNumeric ringEditInputCell";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.inputMode = "decimal";
+  input.className = "ringEditInput";
+  input.dataset.row = String(index);
+  input.dataset.kind = kind;
+  input.dataset.field = direction;
+  input.placeholder = value.toFixed(decimals);
+
+  if (cellDraft !== undefined)
+  {
+    input.value = cellDraft.text;
+    input.classList.add("modified");
+  }
+  else
+  {
+    input.value = value.toFixed(decimals);
+  }
+
+  const problem = invalid[kind][index][direction];
+
+  if (problem !== undefined)
+  {
+    input.classList.add("cellInvalid");
+    input.title = problem;
+  }
+  else if (cellDraft !== undefined)
+  {
+    input.title = "pending edit";
+  }
+
+  input.addEventListener("input", () => ringEditEdited(kind, index, direction, input));
+  wrapper.appendChild(input);
+  return wrapper;
 }
 
 function renderRingEditorTable()
 {
   const snapshot = ringEditor.snapshot;
+
+  if (snapshot === null)
+  {
+    return;
+  }
+
   const tbody = el.ringEditTable.tBodies[0];
+  const ring = snapshot.ring;
+  const draft = ringEditor.drafts[ring] || {rows: {}};
+  const invalid = ringEditValidate(snapshot, draft, ringEditor.plans);
 
   el.ringEditLoad.disabled = ringEditor.saving || ringEditor.busy;
   el.ringEditCancel.disabled = ringEditor.saving || ringEditor.busy;
-  el.ringEditFillGaps.disabled = ringEditor.saving || ringEditor.busy ||
-                                 (snapshot.records.length < 2);
   el.ringEditAddTariffs.disabled = ringEditor.saving || ringEditor.busy ||
-                                   (snapshot.records.length < 2);
-
+                                   (snapshot.records.length === 0);
   tbody.textContent = "";
   el.ringEditTableWrap.hidden = false;
-  el.ringEditKeyHeader.textContent = RINGS[snapshot.ring].title;
+  el.ringEditKeyHeader.textContent = RINGS[ring].title;
 
-  const ring = snapshot.ring;
-  const draft = ringEditor.drafts[ring] || {rows: {}};
-  const rebuilt = ringEditRebuild(snapshot, draft);
-  const invalid = ringEditValidate(snapshot, draft, rebuilt);
-  const digits = RINGS[ring].digits;
-  const count = snapshot.records.length;
-  const selection = (ringEditor.gapSelection[ring] !== null) ? ringEditor.gapSelection[ring]
-                                                             : {checked: []};
-
-  if (count === 0)
+  if (snapshot.records.length === 0)
   {
-    setRingEditState("The " + ring + " ring holds no records yet (is the clock synchronised?).");
-    ringEditor.confirmForce = false;
+    setRingEditState("The " + ring + " ring holds no records yet.");
     ringEditUpdateSaveButtons(0);
-    el.ringEditSave.disabled = true;
-    el.ringEditSaveTop.disabled = true;
     ringEditApplyAnchorHint();
     return;
   }
 
-  // A channel that never advances (every period holds the same reading)
-  // records no use at all: it reads as unavailable, and the descent rule
-  // (and the store's check) skips such channels.
-  const channelUnavailable = RING_EDIT_CONSUMPTION_FIELDS.map((field, channel) =>
-    !rebuilt.readings.some((row) => row[channel] !== rebuilt.readings[0][channel]));
-
-  let problems = 0;
+  const radioEnabled = ringEditRadioEnabled(ringEditor.plans);
 
   snapshot.records.forEach((record, index) =>
   {
-    const locked = (index === 0) || (snapshot.clockSynced && (record.key === snapshot.openPeriodKey));
-    const oldest = (index === count - 1);
-    const rowDraft = draft.rows[String(record.key)];
-
+    const rowDraft = ringEditDraftRow(draft, String(record.key), false);
+    const model = ringEditModel(snapshot, index, rowDraft, ringEditor.plans);
     const tr = document.createElement("tr");
 
-    if (locked)
+    if (model.locked)
     {
       tr.className = "ringEditLockedRow";
     }
 
-    //-- The period key, read-only; repaired keys show the original in red
-    //-- with the proposed replacement as a preview.
-    let keyText = formatRingKey(record.key, digits);
+    let keyText = formatRingKey(record.key, RINGS[ring].digits);
     let keyClass = "valueText";
     let keyTooltip = "";
 
     if (record.keyRepair)
     {
-      keyText = formatRingKey(record.key, digits) + " → " + formatRingKey(record.expectedKey, digits);
+      keyText += " → " + formatRingKey(record.expectedKey, RINGS[ring].digits);
       keyClass = "cellInvalid";
-      keyTooltip = record.keyProblem + " (applied when the Save lands)";
-      problems++;
+      keyTooltip = record.keyProblem + " (applied on Save)";
     }
     else if (invalid.key[index] !== null)
     {
       keyClass = "cellInvalid";
       keyTooltip = invalid.key[index];
-      problems++;
     }
 
-    if (locked)
+    if (model.locked)
     {
-      const lockedNote = "the newest (open-period) record is rewritten by the logger and " +
-                         "cannot be edited";
-      keyTooltip = (keyTooltip === "") ? lockedNote : (keyTooltip + " — " + lockedNote);
+      keyTooltip = (keyTooltip === "") ? "the live/open row is rewritten by the logger" :
+                   keyTooltip + " — the live/open row is rewritten by the logger";
     }
 
-    // Missed period: no telegram arrived — the record carries neither
-    // Tariff 1 nor Tariff 2 for Import nor Export. The repair proposal
-    // enters on the use field of the row above it.
-    const missedRow = ringEditIsMissedRecord(record);
+    tr.appendChild(ringEditCell(keyText, keyClass, keyTooltip));
 
-    if (missedRow)
+    const tariffCell = document.createElement("td");
+    tariffCell.className = "valueText";
+
+    [0, 1].forEach((tariff) =>
     {
-      const missedNote = "missed period: no telegram arrived — the record carries neither " +
-                         "Tariff 1 nor Tariff 2 for Import nor Export; the repair proposal " +
-                         "enters on the use field of the row above";
-      keyTooltip = (keyTooltip === "") ? missedNote : (keyTooltip + " — " + missedNote);
-    }
+      const label = document.createElement("label");
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "ringEditTariff" + index;
+      radio.className = "ringEditTariff";
+      radio.value = String(tariff);
+      radio.checked = (model.tariff === tariff);
+      radio.disabled = model.locked || model.oldest || ringEditor.saving || ringEditor.busy ||
+                       ringEditConsumptionBlocked(snapshot, index) || !radioEnabled;
+      radio.title = ringEditConsumptionBlocked(snapshot, index) ?
+                    "the next older row is live/open and cannot be rewritten" :
+                    (radioEnabled ? "select the register used for consumption edits" :
+                     "the active contract uses T1 only");
+      radio.addEventListener("change", () => ringEditTariffChanged(index, tariff));
+      label.appendChild(radio);
+      label.appendChild(document.createTextNode(tariff === 0 ? "T1" : "T2"));
+      tariffCell.appendChild(label);
+    });
 
-    //-- Gap selection column before the period key: a box on every row the
-    //-- spread can move (the locked newest record and the oldest baseline
-    //-   row have none); the automatic proposal arrives checked, every
-    //-- other row starts unchecked for the operator to put in herself.
-    const gapCell = document.createElement("td");
-    gapCell.className = "ringEditGapCell";
+    tr.appendChild(tariffCell);
 
-    if ((index > 0) && (index < count - 1))
+    RING_EDIT_DIRECTIONS.forEach((direction) =>
     {
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.className = "ringEditGapCheck";
-      box.checked = (selection.checked[index] === true);
-      box.disabled = ringEditor.saving || ringEditor.busy;
-      box.title = "include this period in [Fill gaps]: the checked rows are spread between " +
-                  "the nearest correct readings above and below them (an equal register stays " +
-                  "equal, zero use); turning a box off also turns off the older rows below it";
-      box.addEventListener("change", () =>
-      {
-        ringEditGapToggled(index, box.checked);
-      });
-      gapCell.appendChild(box);
-    }
+      tr.appendChild(ringEditInputCell(snapshot, index, direction, "totals", model, rowDraft,
+                                       invalid));
+    });
 
-    tr.appendChild(gapCell);
-
-    const keyCell = ringEditCell(keyText, keyClass, keyTooltip);
-
-    if (missedRow)
+    RING_EDIT_DIRECTIONS.forEach((direction) =>
     {
-      const badge = document.createElement("span");
-      badge.className = "ringEditHighBadge";
-      badge.textContent = "Missed";
-      badge.title = "missed period: no telegram arrived — the repair proposal entered on the " +
-                    "use field of the row above spreads the difference between the correct " +
-                    "readings above and below";
-      keyCell.appendChild(badge);
-    }
-
-    tr.appendChild(keyCell);
-
-    for (let channel = 0; channel < RING_EDIT_CONSUMPTION_FIELDS.length; channel++)
-    {
-      const stored = record.readings[channel];
-      const draftReading = rebuilt.readings[index][channel];
-      const channelUnusable = channelUnavailable[channel];
-      const cellDraft = (rowDraft !== undefined) ? rowDraft.consumption[channel] : undefined;
-
-      let readingText = draftReading.toFixed(3);
-      let readingClass = "valueNumeric";
-      let readingTooltip = "";
-
-      if (channelUnusable)
-      {
-        readingText = "—";
-        readingTooltip = "this channel never advances (every period holds the same " +
-                         "reading): no use was ever recorded — unavailable";
-      }
-      else if (Math.abs(draftReading - stored) > 0.0005)
-      {
-        readingClass = "valueNumeric cellPending";
-        readingTooltip = "reading recalculated from a use edit (pending until saved)";
-      }
-
-      if (invalid.readings[index][channel] !== undefined)
-      {
-        readingClass = "valueNumeric cellInvalid";
-        readingTooltip = invalid.readings[index][channel];
-        problems++;
-      }
-
-      tr.appendChild(ringEditCell(readingText, readingClass, readingTooltip));
-
-      if (locked || oldest || channelUnusable)
-      {
-        tr.appendChild(ringEditCell("—", "valueNumeric ringEditNoInput",
-                                    locked ? "the newest (open-period) record cannot be edited"
-                                           : (oldest ? "the oldest record has no older baseline"
-                                                      : "unavailable channel")));
-        continue;
-      }
-
-      const input = document.createElement("input");
-      input.type = "text";
-      input.inputMode = "decimal";
-      input.className = "ringEditInput";
-      input.dataset.row = String(index);
-      input.dataset.channel = String(channel);
-
-      // The placeholder shows the use this row currently implies against
-      // its older neighbour (the value an edit would replace).
-      const impliedUse = draftReading - rebuilt.readings[index + 1][channel];
-      input.placeholder = impliedUse.toFixed(3);
-
-      if (cellDraft !== undefined)
-      {
-        input.value = cellDraft.text;
-        input.classList.add("modified");
-      }
-
-      if (invalid.consumption[index][channel] !== undefined)
-      {
-        input.classList.add("cellInvalid");
-        input.title = invalid.consumption[index][channel];
-        problems++;
-      }
-      else if (cellDraft !== undefined)
-      {
-        input.title = "explicit use edit (pending until saved)";
-      }
-
-      input.addEventListener("input", () =>
-      {
-        ringEditEdited("consumption", index, channel, input);
-      });
-
-      const wrapper = document.createElement("td");
-      wrapper.className = "valueNumeric ringEditInputCell";
-      wrapper.appendChild(input);
-      tr.appendChild(wrapper);
-    }
-
-    for (let amount = 0; amount < RING_EDIT_AMOUNT_FIELDS.length; amount++)
-    {
-      const stored = record.amounts[amount];
-      const cellDraft = (rowDraft !== undefined) ? rowDraft.amounts[amount] : undefined;
-      const effective = (cellDraft !== undefined && cellDraft.value !== null) ? cellDraft.value
-                                                                               : stored;
-
-      if (locked)
-      {
-        tr.appendChild(ringEditCell(effective.toFixed(2), "valueNumeric",
-                                    "the newest (open-period) record is recalculated by the " +
-                                    "logger: read-only until the period closes"));
-        continue;
-      }
-
-      const input = document.createElement("input");
-      input.type = "text";
-      input.inputMode = "decimal";
-      input.className = "ringEditInput ringEditAmountInput";
-      input.dataset.row = String(index);
-      input.dataset.amount = String(amount);
-      input.placeholder = stored.toFixed(2);
-
-      if (cellDraft !== undefined)
-      {
-        input.value = cellDraft.text;
-        input.classList.add("modified");
-      }
-
-      if (invalid.amounts[index][amount] !== undefined)
-      {
-        input.classList.add("cellInvalid");
-        input.title = invalid.amounts[index][amount];
-        problems++;
-      }
-      else if (cellDraft !== undefined)
-      {
-        input.title = "edited period amount (pending until saved; " +
-                      RING_EDIT_AMOUNT_NAMES[amount] + ")";
-      }
-
-      input.addEventListener("input", () =>
-      {
-        ringEditEdited("amount", index, amount, input);
-      });
-
-      const wrapper = document.createElement("td");
-      wrapper.className = "valueNumeric ringEditInputCell";
-      wrapper.appendChild(input);
-      tr.appendChild(wrapper);
-    }
-
-    tr.appendChild(ringEditCell(record.network.toFixed(2), "valueNumeric",
-                                "network and transport costs stored with this record " +
-                                "(historical figure, read-only)"));
+      tr.appendChild(ringEditInputCell(snapshot, index, direction, "rates", model, rowDraft,
+                                       invalid));
+    });
 
     tbody.appendChild(tr);
   });
 
-  // Only hard issues refuse the Save; descent issues are reported as what
-  // the (second) Save press will confirm, key repair previews as what lands.
-  let issueNote = "";
+  let note = "";
 
   if (invalid.hard > 0)
   {
-    issueNote = " · " + invalid.hard + " issue(s) block Save";
+    note = " · " + invalid.hard + " issue(s) block Save";
   }
   else if (invalid.descent > 0)
   {
-    issueNote = " · " + invalid.descent + " descent issue(s) — Save will ask to confirm";
-  }
-  else if (problems > 0)
-  {
-    issueNote = " · " + problems + " key repair(s) applied on Save";
+    note = " · " + invalid.descent + " descent issue(s) — Save will ask to confirm";
   }
 
-  const stateLine = count + " " + RINGS[ring].unit + ((count === 1) ? " record" : " records") +
-                    " loaded, newest first" + (snapshot.clockSynced ? "" : " (device clock not " +
-                    "synchronised)") + (ringEditDirty() ? " — pending edits"
-                     : " — no pending edits: [Save] stays disabled until a field is edited " +
-                       "or [Fill gaps] proposes a repair") + issueNote;
-
-  setRingEditState(stateLine);
-
+  setRingEditState(snapshot.records.length + " " + RINGS[ring].unit +
+                   (snapshot.records.length === 1 ? " record" : " records") + " loaded" +
+                   (ringEditDirty() ? " — pending edits" : " — no pending edits") + note);
   ringEditApplyAnchorHint();
 
-  // An armed [Are you sure?] only survives while the very candidate it was
-  // armed on still shows descent issues.
   if (ringEditor.confirmForce && ((invalid.hard > 0) || (invalid.descent === 0)))
   {
     ringEditor.confirmForce = false;
@@ -5356,88 +4731,93 @@ function renderRingEditorTable()
   ringEditUpdateSaveButtons(invalid.hard);
 }
 
-// One entered value changed: update the draft and repaint (the repaint
-// rebuilds the table, which is why focus is restored to the same input).
-function ringEditEdited(kind, index, field, input)
+function ringEditEdited(kind, index, direction, input)
 {
-  if (ringEditor.saving)
+  if (ringEditor.saving || ringEditor.busy)
   {
     return;
   }
-
-  // Typing revises the candidate: an armed [Are you sure?] no longer
-  // describes what the operator saw and has to be armed again.
-  ringEditor.confirmForce = false;
 
   const snapshot = ringEditor.snapshot;
   const ring = snapshot.ring;
   const draft = ringEditDraft(ring);
   const record = snapshot.records[index];
-  const rowDraft = ringEditDraftRow(draft, String(record.key));
-
-  const target = (kind === "consumption") ? rowDraft.consumption : rowDraft.amounts;
+  const rowDraft = ringEditDraftRow(draft, String(record.key), true);
+  const target = (kind === "totals") ? rowDraft.totals : rowDraft.rates;
   const text = input.value;
+
+  ringEditor.confirmForce = false;
 
   if (text.trim() === "")
   {
-    delete target[field];
+    delete target[direction];
   }
   else
   {
-    const parsed = ringEditParse(text, kind === "consumption");
+    const parsed = (kind === "totals") ? ringEditParseConsumption(text, ring) :
+                                         ringEditParseRate(text);
+    const model = ringEditModel(snapshot, index, rowDraft, ringEditor.plans);
+    const original = (kind === "totals") ? model.originalTotals[direction] :
+                                           model.originalRates[direction];
+    const tolerance = (kind === "totals") ? 0.0005 : 0.00005;
 
-    // Reverting to the value this cell already implies is no edit at all:
-    // drop the draft cell so the modified highlight disappears (a cell only
-    // marks pending while it really deviates from what it would produce).
-    let reverts = false;
-
-    if (parsed.invalid === null && kind === "amount")
+    if ((parsed.invalid === null) && (Math.abs(parsed.value - original) < tolerance))
     {
-      reverts = Math.abs(parsed.value - record.amounts[field]) < 0.0001;
-    }
-    else if (parsed.invalid === null && index + 1 < snapshot.records.length)
-    {
-      const before = ringEditRebuild(snapshot, draft);
-      const impliedUse = before.readings[index][field] - before.readings[index + 1][field];
-      reverts = Math.abs(parsed.value - impliedUse) < 0.0002;
-    }
-
-    if (reverts)
-    {
-      delete target[field];
+      delete target[direction];
     }
     else
     {
-      target[field] = {text: text, value: parsed.value, invalid: parsed.invalid};
+      const cell = {text: text, value: parsed.value, invalid: parsed.invalid};
+
+      if (kind === "rates")
+      {
+        cell.automatic = false;
+      }
+
+      target[direction] = cell;
     }
   }
-
-  const focusRow = input.dataset.row;
-  const focusField = (kind === "consumption") ? input.dataset.channel : input.dataset.amount;
 
   renderRingEditorTable();
 
   const restored = el.ringEditTable.querySelector(
-    'input.ringEditInput[data-row="' + focusRow + '"][data-' +
-    (kind === "consumption" ? "channel" : "amount") + '="' + focusField + '"]');
+      'input.ringEditInput[data-row="' + index + '"][data-kind="' + kind +
+      '"][data-field="' + direction + '"]');
 
   if (restored !== null)
   {
     restored.focus();
-    const end = restored.value.length;
-    restored.setSelectionRange(end, end);
+    restored.setSelectionRange(restored.value.length, restored.value.length);
   }
 }
 
-// Called when the Edit view opens (and on every return to it): the editor
-// always starts empty — no ring is read until [Load] is pressed. Typed
-// drafts of the rings stay kept internally and are re-applied when that
-// ring is loaded again; a response of a load still in flight is dropped.
-// The view also asks for the config frame: [Add Tariffs] values the empty
-// records with the fixed tariff prices, which ride that frame (the same
-// ask the Tariffs view makes for its reference lines).
+function ringEditTariffChanged(index, tariff)
+{
+  if (ringEditor.saving || ringEditor.busy)
+  {
+    return;
+  }
+
+  const snapshot = ringEditor.snapshot;
+  const ring = snapshot.ring;
+  const draft = ringEditDraft(ring);
+  const record = snapshot.records[index];
+  const rowDraft = ringEditDraftRow(draft, String(record.key), true);
+  const baseline = ringEditBaseline(snapshot, index);
+
+  rowDraft.tariff = tariff;
+  rowDraft.tariffEdited = (tariff !== ringEditDefaultTariff(baseline, ringEditor.plans));
+  ringEditor.confirmForce = false;
+  renderRingEditorTable();
+}
+
 function ringEditViewOpened()
 {
+  //-- Contract plans can change in Settings while this view is closed. Refresh
+  //-- them on every entry so the T1/T2 radio editability follows the active
+  //-- contract rather than a stale cached answer.
+  ringEditor.plansLoaded = false;
+  ringEditEnsurePlans();
   wsSend("cmd=config");
   ringEditShowEmpty("Pick Hours, Days or Months and press Load to read the ring (nothing is " +
                     "read until then).");
@@ -9533,14 +8913,8 @@ function boot()
     ringEditSave();
   });
 
-  el.ringEditFillGaps.addEventListener("click", () =>
-  {
-    ringEditFillGaps();
-  });
-
-  // [Add Tariffs] fills the three period amounts of every record that
-  // stores none from the fixed tariff prices in Settings (see
-  // ringEditPlanTariffFills): the amounts enter as pending edits.
+  // [Add Tariffs] fills the editable unit rates of records that store no
+  // tariff amounts, using the fixed prices from Settings.
   el.ringEditAddTariffs.addEventListener("click", () =>
   {
     ringEditAddTariffs();

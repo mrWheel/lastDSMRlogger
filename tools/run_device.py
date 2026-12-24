@@ -20,8 +20,8 @@
 #--   shot <host> <out.png>          headless-Chrome screenshot of the SPA
 #--   flow <host> <before.png> <after.png>
 #--                                  open the SPA, walk to Edit, load the ring,
-#--                                  press [Fill gaps], read the state line and
-#--                                  take a screenshot before and after
+#--                                  edit one consumption value without saving,
+#--                                  read the state line and take screenshots
 #-- ==========================================================================
 
 import base64
@@ -532,7 +532,8 @@ def command_flow(host, before_path, after_path):
                         ".find((button) => button.textContent.trim() === 'Edit').click()")
         client.wait_for("!document.querySelector('#viewRingEdit').hidden")
 
-        #-- Load the hours ring, then press [Fill gaps] once it arms.
+        #-- Load the hours ring and edit one closed-period consumption value.
+        #-- Cancel afterwards so the device history is not changed by the test.
         client.evaluate("document.querySelector('#ringEditLoad').click()")
         loaded = client.wait_for(
             "(() => { const text = document.querySelector('#ringEditState').textContent;"
@@ -542,17 +543,21 @@ def command_flow(host, before_path, after_path):
         client.screenshot(before_path)
         print(f"wrote {before_path}")
 
-        client.wait_for("!document.querySelector('#ringEditFillGaps').disabled", timeout=30)
-        client.evaluate("document.querySelector('#ringEditFillGaps').click()")
+        edited = client.evaluate(
+            "(() => { const input = document.querySelector("
+            "'input.ringEditInput[data-kind=\"totals\"][data-field=\"import\"]:not(:disabled)');"
+            "if (!input) return false; const value = Number(input.value.replace(',', '.'));"
+            "input.value = (value + 1).toFixed(3);"
+            "input.dispatchEvent(new Event('input', {bubbles: true})); return true; })()")
+        if not edited:
+            raise SystemExit("no editable import consumption field was found")
         after = client.wait_for(
             "(() => { const text = document.querySelector('#ringEditState').textContent;"
-            "return /Repaired|No repairable|could not run/.test(text) ? text : undefined; })()",
-            timeout=30)
-        client.wait_for("(document.querySelector('#waitingModal') || {}).hidden === true",
-                        timeout=30)
-        print("state after fill :", after)
+            "return /pending edits/.test(text) ? text : undefined; })()", timeout=30)
+        print("state after edit :", after)
         client.screenshot(after_path)
         print(f"wrote {after_path}")
+        client.evaluate("document.querySelector('#ringEditCancel').click()")
 
         client.sock.close()
     finally:
