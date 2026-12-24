@@ -289,11 +289,10 @@ typedef struct
 static MeterRing rings[LOGGER_RING_COUNT] = {
     {"hours", STORE_MOUNT_POINT "/hours.rfs", RING_FILE_SCHEMA_YYMMDDHH, 73u, 100000000ULL, NULL},
     {"days", STORE_MOUNT_POINT "/days.rfs", RING_FILE_SCHEMA_YYMMDD, 47u, 1000000ULL, NULL},
-    //-- Twenty-five months: the Months Graph shows the newest twelve, each
-    //-- paired with the same month of the year before, and the oldest of
-    //-- those year-ago months still needs its own predecessor in the ring
-    //-- for the graph to compute its per-period amounts.
-    {"months", STORE_MOUNT_POINT "/months.rfs", RING_FILE_SCHEMA_YYMM, 25u, 10000ULL, NULL},
+    //-- Thirty-seven months: the newest twelve periods, their 12- and
+    //-- 24-month comparison partners, and one older baseline for the
+    //-- per-period consumption differences.
+    {"months", STORE_MOUNT_POINT "/months.rfs", RING_FILE_SCHEMA_YYMM, 37u, 10000ULL, NULL},
 };
 
 //-- True once the store task has the volume mounted with all three rings

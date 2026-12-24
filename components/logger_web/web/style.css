@@ -1,5 +1,5 @@
 /* lastDSMRlogger SPA — iOS/macOS look and feel
-   Date: 2026-12-09 · Build: 31 */
+   Date: 2026-12-24 · Build: 32 */
 
 :root
 {
@@ -1185,9 +1185,8 @@ footer
   z-index: 5;
 }
 
-/* The period graphs show a chip per series: the coloured left border ties
-   each chip to its series (red used, green returned, blue gas; the months
-   view adds the orange and light green of the year-ago pair). */
+/* Hours and Days keep their original chip colours. The Months graph uses
+   separate single-hue period ramps, mirrored by these chip borders. */
 .hoursGraphTooltip.tipUsed
 {
   border-left: 3px solid #ff3b30;
@@ -1211,6 +1210,51 @@ footer
 .hoursGraphTooltip.tipGas
 {
   border-left: 3px solid #007aff;
+}
+
+.hoursGraphTooltip.tipMonthsUsed
+{
+  border-left: 3px solid #c92a2a;
+}
+
+.hoursGraphTooltip.tipMonthsReturned
+{
+  border-left: 3px solid #237a3b;
+}
+
+.hoursGraphTooltip.tipMonthsUsedPrevious
+{
+  border-left: 3px solid #f03e3e;
+}
+
+.hoursGraphTooltip.tipMonthsReturnedPrevious
+{
+  border-left: 3px solid #2f9e44;
+}
+
+.hoursGraphTooltip.tipMonthsUsedTwoYearsAgo
+{
+  border-left: 3px solid #ff6b6b;
+}
+
+.hoursGraphTooltip.tipMonthsReturnedTwoYearsAgo
+{
+  border-left: 3px solid #52b788;
+}
+
+.hoursGraphTooltip.tipMonthsGas
+{
+  border-left: 3px solid #1864ab;
+}
+
+.hoursGraphTooltip.tipMonthsGasPrevious
+{
+  border-left: 3px solid #007aff;
+}
+
+.hoursGraphTooltip.tipMonthsGasTwoYearsAgo
+{
+  border-left: 3px solid #4dabf7;
 }
 
 /* The Tariffs graph's hover tooltip: one dark-ground card per hovered

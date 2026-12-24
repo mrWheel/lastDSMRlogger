@@ -1,5 +1,5 @@
 // lastDSMRlogger SPA
-// Date: 2026-11-25 · Build: 39
+// Date: 2026-12-24 · Build: 40
 //
 // Views share one page and are listed in the VIEWS registry: the tab bar
 // (an iOS-style segmented control) is built from it, so a new feature only
@@ -4835,20 +4835,19 @@ function ringEditViewOpened()
 // returned kWh (green) hang below the zero line, with a centred legend; the
 // lower panel carries a blue line of the gas m³ per period with its own
 // legend. The months view draws the newest twelve periods only (the
-// mockup's December .. November run) and pairs every period with the same
-// month of the year before (YY-MM against (YY-1)-MM): the left bar is the
-// month one year back, the right bar the period itself. The used pair
-// (orange previous, red this period) stands side by side above the zero
-// line, the returned pair (light green previous, dark green this period)
-// below it, and the gas panel draws both lines (light blue one year back,
-// blue this period). A month whose year-ago counterpart the ring no longer
-// retains draws its pair alone. Each panel has grid lines, y labels and rotated period
-// labels; the label band reserves exactly the room the slanted text
-// needs, so nothing is cut off and no dead space is left between the
-// panels. Hovering pops up exactly one chip on the energy panel, named
-// for and riding along the bar the cursor sits on: above the zero line a
-// used (red) bar, below it a returned (green) one. The gas m³ gets one
-// chip over the gas panel.
+// mockup's December .. November run) and compares every period with the
+// same month 12 and 24 months before. Each month has three bars: prev. 24
+// months on the left, prev. 12 months in the middle and this period on the
+// right. Used bars stand above the zero line and returned bars below it;
+// the gas panel draws the same three periods as lines. A comparison month
+// the ring no longer retains leaves its column or line empty. Each panel
+// has grid lines, y labels and rotated period labels; the label band reserves
+// exactly the room the slanted text needs, so nothing is cut off and no dead
+// space is left between the panels. Hovering pops up exactly one chip on the
+// energy panel, named for and riding along the bar the cursor sits on: above
+// the zero line a used bar, below it a returned one, with the period label
+// (prev. 24 months, prev. 12 months or this period). The gas panel names the
+// hovered period in its chip as well.
 // The state line names the on-device API that serves the underlying ring
 // records. Everything is drawn straight from the frame's numbers, nothing
 // is interpreted. The toolbar radio group picks the presentation (see
@@ -4892,6 +4891,34 @@ const GRAPH_COLORS =
   gas: "#007aff",
   gasPrevious: "#a5d8ff",
 };
+
+//-- The Months graph has its own single-hue ramps, so the Hours and Days
+// graphs keep their existing colours. Each ramp runs from the oldest period
+// (light) to this period (dark).
+const MONTHS_GRAPH_COLORS =
+{
+  used: {twoYearsAgo: "#ff6b6b", previous: "#f03e3e", current: "#c92a2a"},
+  returned: {twoYearsAgo: "#52b788", previous: "#2f9e44", current: "#237a3b"},
+  gas: {twoYearsAgo: "#4dabf7", previous: "#007aff", current: "#1864ab"},
+};
+
+//-- The Months graph compares the same calendar month in three periods.
+//-- The order is left to right: oldest period, previous year, this period.
+const MONTHS_GRAPH_PERIODS =
+[
+  {key: "twoYearsAgo", steps: 24, label: "prev. 24 months",
+   usedColor: MONTHS_GRAPH_COLORS.used.twoYearsAgo,
+   returnedColor: MONTHS_GRAPH_COLORS.returned.twoYearsAgo,
+   gasColor: MONTHS_GRAPH_COLORS.gas.twoYearsAgo},
+  {key: "previous", steps: 12, label: "prev. 12 months",
+   usedColor: MONTHS_GRAPH_COLORS.used.previous,
+   returnedColor: MONTHS_GRAPH_COLORS.returned.previous,
+   gasColor: MONTHS_GRAPH_COLORS.gas.previous},
+  {key: "current", steps: 0, label: "this period",
+   usedColor: MONTHS_GRAPH_COLORS.used.current,
+   returnedColor: MONTHS_GRAPH_COLORS.returned.current,
+   gasColor: MONTHS_GRAPH_COLORS.gas.current},
+];
 
 const GRAPH_LAYOUT =
 {
@@ -5031,13 +5058,13 @@ function showPeriodGraphView(viewId)
     return;
   }
 
-  //-- The months view plots the newest twelve only, each paired with the
-  // same month one year back; the state line names the drawn groups.
+  //-- The months view plots the newest twelve only, each with the same
+  // month 12 and 24 months back; the state line names the drawn groups.
   const plotted = periodGraphWindow(viewId, graph.records).length;
 
   setPeriodGraphState(viewId, plotted + " " + config.unitWord + "(s) plotted" +
                               ((viewId === "monthsGraph")
-                               ? ", each paired with the same month one year back"
+                               ? ", showing prev. 24 months, prev. 12 months and this period"
                                : "") +
                               " · " + config.api +
                               (graph.available ? "" : " (the device walk did not finish)"));
@@ -5529,11 +5556,12 @@ function drawGraphLine(ctx, values, firstSlot, slot, plotLeft, yOf, color)
   });
 }
 
-// The record that pairs with a drawn period on the months view: the ring
+// The record used by the Months Table and Costs presentations: the ring
 // entry of the same month one year back (the YYMM key minus a hundred, so
 // 2611 pairs with 2511), or null when the ring no longer retains that
 // month. The lookup runs over all retained records, not just the drawn
-// window: the year-ago months live outside the newest twelve.
+// window: the year-ago months live outside the newest twelve. The graph has
+// its own 12- and 24-month lookup below so these presentations stay unchanged.
 function periodYearAgoRecordByKey(records, key)
 {
   const yearAgoKey = Number(key) - 100;
@@ -5559,6 +5587,62 @@ function monthsKeyBack(key, steps)
   }
 
   return (Math.floor(total / 12) * 100) + ((total % 12) + 1);
+}
+
+//-- Graph-only lookup for a calendar month a number of months back. The
+// Months Table and Costs presentations keep using periodYearAgoRecordByKey
+// above, so their two-year comparison is deliberately unchanged.
+function periodGraphBackRecordByKey(records, key, steps)
+{
+  const backKey = monthsKeyBack(key, steps);
+
+  if (backKey === 0)
+  {
+    return null;
+  }
+
+  return records.find((candidate) => Number(candidate.key) === backKey) || null;
+}
+
+//-- The three graph columns in left-to-right order. A missing comparison
+// record is represented by null and leaves its column empty.
+function monthsGraphSeries(records, record)
+{
+  return MONTHS_GRAPH_PERIODS.map((period) =>
+  {
+    return {
+      period: period,
+      record: (period.steps === 0) ? record :
+              periodGraphBackRecordByKey(records, record.key, period.steps),
+    };
+  });
+}
+
+function monthsGraphLegendEntries(direction)
+{
+  const word = (direction === "used") ? "Import" : ((direction === "returned") ? "Export" : "Gas");
+
+  return MONTHS_GRAPH_PERIODS.map((period) =>
+  {
+    return {color: period[direction + "Color"], label: word + " (" + period.label + ")"};
+  });
+}
+
+function monthsGraphTipSuffix(key)
+{
+  return (key === "previous") ? "Previous" : ((key === "twoYearsAgo") ? "TwoYearsAgo" : "");
+}
+
+//-- Shared geometry for the three bars and their hover columns. Keeping the
+// calculation in one place prevents the tooltip from riding the wrong bar.
+function monthsGraphBarGeometry(slot, centre)
+{
+  //-- Three bars stay at most 24 px wide with a 2 px surface gap between
+  // them; the group remains centred in its month slot.
+  const groupWidth = Math.min(Math.max(7, slot * 0.85), 76);
+  const barWidth = Math.max(1, Math.min(24, (groupWidth - 4) / 3));
+
+  return {leftX: centre - groupWidth / 2, barWidth: barWidth, gap: 2};
 }
 
 // Months view window: the graph draws the newest twelve periods, the run
@@ -6043,47 +6127,48 @@ function drawPeriodBars(ctx, records, slot, plotLeft, yOfEnergy)
   });
 }
 
-// Months view: every drawn period stands as one group of two bars: the
-// left bar the same month of the year before (orange used, light green
-// returned), the right bar the period itself (red used, dark green
-// returned). The year-ago partner is looked up among all retained records,
-// not just the drawn window. A period whose year-ago month the ring no
-// longer retains draws its pair alone, like the mockup's first months.
-function drawPeriodBarsPaired(ctx, drawn, records, slot, plotLeft, yOfEnergy)
+// Months view: every drawn period stands as one group of three bars. The
+// left bar is 24 months back (light red used, light green returned), the
+// middle bar is 12 months back (red used, green returned), and the right bar
+// is this period (dark red used, dark green returned). All partners are
+// looked up among all retained records, not just the drawn window. A missing
+// comparison month leaves its column empty.
+function drawPeriodBarsMonths(ctx, drawn, records, slot, plotLeft, yOfEnergy)
 {
-  const pairWidth = Math.max(4, slot * 0.7);
-  const barWidth = Math.max(1, (pairWidth - 1) / 2);
   const zeroY = yOfEnergy(0);
 
   drawn.forEach((record, index) =>
   {
     const centre = plotLeft + (index + 0.5) * slot;
-    const leftX = centre - pairWidth / 2;
-    const rightX = leftX + barWidth + 1;
-    const previous = periodYearAgoRecordByKey(records, record.key);
+    const geometry = monthsGraphBarGeometry(slot, centre);
+    const series = monthsGraphSeries(records, record);
 
-    const bars =
-    [
-      {x: leftX, value: previous ? (previous.used || 0) : 0, color: GRAPH_COLORS.usedPrevious, above: true},
-      {x: rightX, value: record.used || 0, color: GRAPH_COLORS.used, above: true},
-      {x: leftX, value: previous ? (previous.returned || 0) : 0, color: GRAPH_COLORS.returnedPrevious, above: false},
-      {x: rightX, value: record.returned || 0, color: GRAPH_COLORS.returned, above: false},
-    ];
-
-    bars.forEach((bar) =>
+    series.forEach((entry, periodIndex) =>
     {
-      if (bar.value <= 0)
-      {
-        return;
-      }
+      const x = geometry.leftX + periodIndex * (geometry.barWidth + geometry.gap);
+      const bars =
+      [
+        {value: entry.record ? (entry.record.used || 0) : 0,
+         color: entry.period.usedColor, above: true},
+        {value: entry.record ? (entry.record.returned || 0) : 0,
+         color: entry.period.returnedColor, above: false},
+      ];
 
-      const end = bar.above ? yOfEnergy(bar.value) : yOfEnergy(-bar.value);
-      const top = Math.min(zeroY, end);
-      const bottom = Math.max(zeroY, end);
-      ctx.fillStyle = bar.color;
-      ctx.globalAlpha = 0.85;
-      ctx.fillRect(bar.x, top, barWidth, bottom - top);
-      ctx.globalAlpha = 1;
+      bars.forEach((bar) =>
+      {
+        if (bar.value <= 0)
+        {
+          return;
+        }
+
+        const end = bar.above ? yOfEnergy(bar.value) : yOfEnergy(-bar.value);
+        const top = Math.min(zeroY, end);
+        const bottom = Math.max(zeroY, end);
+        ctx.fillStyle = bar.color;
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(x, top, geometry.barWidth, bottom - top);
+        ctx.globalAlpha = 1;
+      });
     });
   });
 }
@@ -6152,19 +6237,20 @@ function drawPeriodGraph(viewId)
     maxReturned = Math.max(maxReturned, record.returned || 0);
     maxGas = Math.max(maxGas, record.gas || 0);
 
-    //-- The months view adds the left bars and the light blue line of the
-    // same month one year back (outside the drawn window): their amounts
-    // have to be on the scales too or they would tower over the panels.
+    //-- The months view adds the 12- and 24-month comparison bars and gas
+    // lines (outside the drawn window): their amounts have to be on the
+    // scales too or they would tower over the panels.
     if (paired)
     {
-      const previous = periodYearAgoRecordByKey(records, record.key);
-
-      if (previous !== null)
+      monthsGraphSeries(records, record).forEach((entry) =>
       {
-        maxUsed = Math.max(maxUsed, previous.used || 0);
-        maxReturned = Math.max(maxReturned, previous.returned || 0);
-        maxGas = Math.max(maxGas, previous.gas || 0);
-      }
+        if (entry.record !== null)
+        {
+          maxUsed = Math.max(maxUsed, entry.record.used || 0);
+          maxReturned = Math.max(maxReturned, entry.record.returned || 0);
+          maxGas = Math.max(maxGas, entry.record.gas || 0);
+        }
+      });
     }
   });
 
@@ -6187,10 +6273,8 @@ function drawPeriodGraph(viewId)
   // view) on the zero line.
   const yOfEnergy = drawGraphPanelFrame(ctx, panel1, kwhStep, kwhTop, kwhBottom, "kWh",
                                         paired
-                                        ? [{color: GRAPH_COLORS.used, label: "Import (this period)"},
-                                           {color: GRAPH_COLORS.usedPrevious, label: "Import (previous)"},
-                                           {color: GRAPH_COLORS.returned, label: "Export (this period)"},
-                                           {color: GRAPH_COLORS.returnedPrevious, label: "Export (previous)"}]
+                                        ? monthsGraphLegendEntries("used").concat(
+                                              monthsGraphLegendEntries("returned"))
                                         : [{color: GRAPH_COLORS.used, label: "Import"},
                                            {color: GRAPH_COLORS.returned, label: "Export"}],
                                         plotLeft, plotWidth);
@@ -6202,7 +6286,7 @@ function drawPeriodGraph(viewId)
 
   if (paired)
   {
-    drawPeriodBarsPaired(ctx, drawn, records, slot, plotLeft, yOfEnergy);
+    drawPeriodBarsMonths(ctx, drawn, records, slot, plotLeft, yOfEnergy);
   }
   else
   {
@@ -6212,12 +6296,11 @@ function drawPeriodGraph(viewId)
   drawGraphTimeLabels(ctx, drawn, panel1, energyLabelEvery, slot, plotLeft,
                       (record) => periodGraphLabel(config.ring, record.key));
 
-  //-- Lower panel: the gas m³ per period as a blue line (the months view
-  // adds the light blue line of the same months one year back).
+  //-- Lower panel: the gas m³ per period as lines. The months view draws
+  // the 24-month, 12-month and current periods in that order.
   const yOfGas = drawGraphPanelFrame(ctx, panel2, gasStep, gasMax, 0, "m³",
                                      paired
-                                     ? [{color: GRAPH_COLORS.gas, label: "Gas (this period)"},
-                                        {color: GRAPH_COLORS.gasPrevious, label: "Gas (previous)"}]
+                                     ? monthsGraphLegendEntries("gas")
                                      : [{color: GRAPH_COLORS.gas, label: "Gas"}],
                                      plotLeft, plotWidth);
 
@@ -6225,17 +6308,22 @@ function drawPeriodGraph(viewId)
 
   if (drawn.length > 0)
   {
-    drawGraphLine(ctx, drawn.map((record) => record.gas || 0), 0, slot, plotLeft, yOfGas,
-                  GRAPH_COLORS.gas);
-
     if (paired)
     {
-      drawGraphLine(ctx, drawn.map((record) =>
+      MONTHS_GRAPH_PERIODS.forEach((period, periodIndex) =>
       {
-        const previous = periodYearAgoRecordByKey(records, record.key);
+        drawGraphLine(ctx, drawn.map((record) =>
+        {
+          const entry = monthsGraphSeries(records, record)[periodIndex];
 
-        return previous ? (previous.gas || 0) : null;
-      }), 0, slot, plotLeft, yOfGas, GRAPH_COLORS.gasPrevious);
+          return entry.record ? (entry.record.gas || 0) : null;
+        }), 0, slot, plotLeft, yOfGas, period.gasColor);
+      });
+    }
+    else
+    {
+      drawGraphLine(ctx, drawn.map((record) => record.gas || 0), 0, slot, plotLeft, yOfGas,
+                    GRAPH_COLORS.gas);
     }
   }
 
@@ -6246,7 +6334,7 @@ function drawPeriodGraph(viewId)
   {
     records: drawn,
     //-- All retained records behind the drawn window: the months view looks
-    // up each group's year-ago partner here.
+    // up each group's 12- and 24-month partners here.
     allRecords: records,
     slot: slot,
     plotLeft: plotLeft,
@@ -6267,10 +6355,10 @@ function drawPeriodGraph(viewId)
 // over the energy panel it gets exactly one chip, for the bar it sits on
 // (above the zero line that bar is a used (red) bar, below it a returned
 // (green) one), riding along that bar. The months view additionally
-// splits the slot in two columns (left the same month one year back,
-// right this period); the hours and days views read the hovered period's
-// own bars. Over the gas panel a single chip shows the gas m³. The chips
-// centre on their own bar and stay inside the plot.
+// splits the slot in three columns (prev. 24 months, prev. 12 months and
+// this period); the hours and days views read the hovered period's own
+// bars. Over the gas panel a chip names the hovered gas period and its m³.
+// The chips centre on their own bar and stay inside the plot.
 function updatePeriodGraphTooltip(viewId)
 {
   const graph = periodGraphs[viewId];
@@ -6287,23 +6375,33 @@ function updatePeriodGraphTooltip(viewId)
   {
     graph.tips = {};
 
-    // The months view rides four energy bars (this period and the same
-    // month of last year, used and returned), the other views two. The
-    // hours and days views add one combined chip (issue #77): Import and
-    // Export of the hovered period in a single chip under the right
-    // aligned period label.
-    const series = [["used", "tipUsed"], ["returned", "tipReturned"]];
+    // The months view rides six energy bars (three periods, used and
+    // returned), the other views two. The hours and days views add one
+    // combined chip (issue #77): Import and Export of the hovered period in
+    // a single chip under the right aligned period label.
+    const series = paired
+                   ? [["used", "tipMonthsUsed"], ["returned", "tipMonthsReturned"]]
+                   : [["used", "tipUsed"], ["returned", "tipReturned"]];
 
     if (paired)
     {
-      series.push(["usedPrevious", "tipUsedPrevious"], ["returnedPrevious", "tipReturnedPrevious"]);
+      series.push(["usedPrevious", "tipMonthsUsedPrevious"],
+                  ["returnedPrevious", "tipMonthsReturnedPrevious"],
+                  ["usedTwoYearsAgo", "tipMonthsUsedTwoYearsAgo"],
+                  ["returnedTwoYearsAgo", "tipMonthsReturnedTwoYearsAgo"]);
     }
     else
     {
       series.push(["combined", "tipBoth"]);
     }
 
-    series.push(["gas", "tipGas"]);
+    series.push(paired ? ["gas", "tipMonthsGas"] : ["gas", "tipGas"]);
+
+    if (paired)
+    {
+      series.push(["gasPrevious", "tipMonthsGasPrevious"],
+                  ["gasTwoYearsAgo", "tipMonthsGasTwoYearsAgo"]);
+    }
 
     series.forEach((entry) =>
     {
@@ -6343,6 +6441,28 @@ function updatePeriodGraphTooltip(viewId)
                          Math.max(0, Math.floor((graph.hoverX - layout.plotLeft) / layout.slot)));
   const record = layout.records[index];
   const centre = layout.plotLeft + (index + 0.5) * layout.slot;
+  const monthsSeries = paired ? monthsGraphSeries(layout.allRecords, record) : null;
+  const monthsGeometry = paired ? monthsGraphBarGeometry(layout.slot, centre) : null;
+  let monthsPeriodIndex = 0;
+
+  if (paired)
+  {
+    // Split the group at the midpoints between bar centres, just as the old
+    // two-column version split at the group centre.
+    const firstCentre = monthsGeometry.leftX + monthsGeometry.barWidth / 2;
+    const secondCentre = firstCentre + monthsGeometry.barWidth + monthsGeometry.gap;
+    const thirdCentre = secondCentre + monthsGeometry.barWidth + monthsGeometry.gap;
+
+    if (graph.hoverX >= (firstCentre + secondCentre) / 2)
+    {
+      monthsPeriodIndex = 1;
+    }
+
+    if (graph.hoverX >= (secondCentre + thirdCentre) / 2)
+    {
+      monthsPeriodIndex = 2;
+    }
+  }
 
   function place(tip, top, x)
   {
@@ -6354,8 +6474,37 @@ function updatePeriodGraphTooltip(viewId)
     tip.style.top = (canvas.offsetTop + top) + "px";
   }
 
+  function monthsColumnX()
+  {
+    return monthsGeometry.leftX + monthsPeriodIndex * (monthsGeometry.barWidth + monthsGeometry.gap) +
+           monthsGeometry.barWidth / 2;
+  }
+
   if (graph.hoverY >= layout.panelSplitY)
   {
+    if (paired)
+    {
+      const entry = monthsSeries[monthsPeriodIndex];
+
+      // An empty comparison column has no gas line to hover.
+      if (entry.record === null)
+      {
+        return;
+      }
+
+      const period = entry.period;
+      const tipName = "gas" + monthsGraphTipSuffix(period.key);
+      const gasEff = ((typeof entry.record.gaseff === "number") &&
+                      Number.isFinite(entry.record.gaseff))
+                     ? (" · " + entry.record.gaseff.toFixed(4) + " €/m³")
+                     : "";
+
+      tips[tipName].textContent = "Gas (" + period.label + ") " +
+                                   (entry.record.gas || 0).toFixed(3) + " m³" + gasEff;
+      place(tips[tipName], layout.panelGas.y + 2, monthsColumnX());
+      return;
+    }
+
     // The chip carries the period's effective gas price when the record
     // has one (the graph API derives it: the gas amount ÷ m³, null at
     // zero use).
@@ -6398,32 +6547,22 @@ function updatePeriodGraphTooltip(viewId)
     return;
   }
 
-  // Months view: one chip for the hovered bar only. The slot geometry
-  // mirrors drawPeriodBarsPaired (left column the same month of last year,
-  // right column this period); above the zero line the cursor reads a
-  // used bar, below it a returned one.
-  const pairWidth = Math.max(4, layout.slot * 0.7);
-  const barWidth = Math.max(1, (pairWidth - 1) / 2);
-  const leftX = centre - pairWidth / 2;
-  const rightX = leftX + barWidth + 1;
+  // Months view: one chip for the hovered bar only. The geometry mirrors
+  // drawPeriodBarsMonths; above the zero line the cursor reads a used bar,
+  // below it a returned one, and the chip names its comparison period.
+  const entry = monthsSeries[monthsPeriodIndex];
 
-  const fromPrevious = (graph.hoverX < centre);
-  const previous = periodYearAgoRecordByKey(layout.allRecords, record.key);
-
-  // The left column only holds bars when the ring retains the month of
-  // last year; hovering that empty column shows nothing.
-  if (fromPrevious && (previous === null))
+  if (entry.record === null)
   {
     return;
   }
 
-  const source = fromPrevious ? previous : record;
+  const period = entry.period;
+  const suffix = monthsGraphTipSuffix(period.key);
   const isUsed = (graph.hoverY < layout.yOfEnergy(0));
-  const value = (isUsed ? source.used : source.returned) || 0;
-  const tipName = isUsed ? (fromPrevious ? "usedPrevious" : "used")
-                         : (fromPrevious ? "returnedPrevious" : "returned");
-  const label = (isUsed ? "Import" : "Export") +
-                (fromPrevious ? " (previous)" : " (this period)");
+  const value = (isUsed ? entry.record.used : entry.record.returned) || 0;
+  const tipName = (isUsed ? "used" : "returned") + suffix;
+  const label = (isUsed ? "Import" : "Export") + " (" + period.label + ")";
 
   tips[tipName].textContent = label + " " + value.toFixed(3) + " kWh";
 
@@ -6433,7 +6572,7 @@ function updatePeriodGraphTooltip(viewId)
                 : Math.max(energy.y + 2,
                            Math.min(layout.yOfEnergy(-value) + 3, energy.y + energy.height - 22));
 
-  place(tips[tipName], chipTop, (fromPrevious ? rightX : leftX) + barWidth / 2);
+  place(tips[tipName], chipTop, monthsColumnX());
 }
 
 //-- --------------------------------------------------------------------------

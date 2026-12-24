@@ -149,7 +149,7 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- error base) are storage trouble: the editor answers those as 500.
 #define WEB_RINGEDIT_IO_BASE 0x5600
 //-- The period graph JSON lists one line per retained period (seventy-three
-//-- hours, forty-seven days, twenty-five months at most): the key, the three
+//-- hours, forty-seven days, thirty-seven months at most): the key, the three
 //-- deltas, the money totals and — since the auxiliary billing layer — the
 //-- all-in total, the effective and all-in rates, the coverage and the
 //-- currency metadata each. One record costs up to about 220 bytes, so the

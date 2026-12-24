@@ -1,7 +1,7 @@
 <!--
-fileVersion: [5] - 12-12-2026 - 09:07
-Buildnumber: 2
-Last update-date: 2026-12-12
+fileVersion: [6] - 24-12-2026 - 18:17
+Buildnumber: 3
+Last update-date: 2026-12-24
 -->
 # lastDSMRlogger
 
@@ -60,7 +60,7 @@ Technically the device is an ESP32-S3 (8 MB flash, 8 MB octal PSRAM) on
 the EC11 piggyback board (ST7789 TFT, rotary encoder, buttons). The meter
 hangs on the fixed UART0 pins (RX GPIO44, TX GPIO43); the polarity of both
 lines can be set to "Non-Inverting" or "Inverting". The
-meter store keeps three ring files (73 hours, 47 days, 25 months).
+meter store keeps three ring files (73 hours, 47 days, 37 months).
 
 The firmware runs on any ESP32-S3 N8R8 board. For the best experience, use the
 [Piggyback Board](https://willem.aandewiel.nl/index.php/2026/05/19/tft-lcd-display-ec11-piggy-back-board/) with a TFT LCD and a rotary encoder.
@@ -69,7 +69,7 @@ The firmware runs on any ESP32-S3 N8R8 board. For the best experience, use the
 
 - P1 reception via [parserDSMR](https://github.com/mrWheel/parserDSMR) with per-frame CRC and profile validation, honest counters and UART0 TX forwarding
 - Single-page web app with which everything can be queried and configured, including a transactional history editor
-- Meter rings on LittleFS (73 hours / 47 days / 25 months) with csv import/export and SMB share
+- Meter rings on LittleFS (73 hours / 47 days / 37 months) with csv import/export and SMB share
 - Dynamic tariffs via MQTT (retained QoS 1) or HTTP POST, with time-weighted hour/day/month averages
 - Live power on the TFT panel, operated with the rotary encoder, and in the browser
 - Telnet console with ini export/import, migration of [DSMRlogger32](https://willem.aandewiel.nl/index.php/2024/09/24/slimme-meter-uitlezer-nieuwe-functionaliteit/) files and various query commands
