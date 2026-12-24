@@ -153,6 +153,14 @@ const el = {};
 // button (only the buttons of the shown bar are in the map).
 const tabButtons = {};
 
+//-- Native selects remain the form-value source of truth. The custom trigger
+//-- and listbox are enhancements; the native control stays in the form but is
+//-- removed from the tab order and accessibility tree.
+const customSelectComponents = new WeakMap();
+let openCustomSelect = null;
+let customSelectSequence = 0;
+let customSelectEventsBound = false;
+
 function bindElements()
 {
   const ids = ["tabBar", "tabBarCaption", "statusStrip", "settingsMessage", "settingsForm",
@@ -224,6 +232,490 @@ function bindElements()
   {
     el[id] = document.getElementById(id);
   });
+}
+
+//-- --------------------------------------------------------------------------
+//-- Themed dropdown menus
+//-- --------------------------------------------------------------------------
+
+//-- Keeps the native select as the form value and change-event source, while
+//-- providing a browser-independent listbox with the SPA's light/dark colors.
+function initializeCustomSelects()
+{
+  document.querySelectorAll("select").forEach((select) =>
+  {
+    if (select.multiple || customSelectComponents.has(select))
+    {
+      return;
+    }
+
+    customSelectSequence++;
+    const id = select.id || ("customSelect" + customSelectSequence);
+
+    if (!select.id)
+    {
+      select.id = id;
+    }
+
+    const component =
+    {
+      select: select,
+      trigger: document.createElement("button"),
+      menu: document.createElement("div"),
+      value: document.createElement("span"),
+      optionElements: [],
+      activeIndex: -1
+    };
+
+    component.trigger.id = id + "CustomTrigger";
+    component.trigger.type = "button";
+    component.trigger.className = "customSelectTrigger";
+    component.trigger.setAttribute("role", "combobox");
+    component.trigger.setAttribute("aria-haspopup", "listbox");
+    component.trigger.setAttribute("aria-expanded", "false");
+    component.trigger.setAttribute("aria-controls", id + "CustomMenu");
+    component.trigger.setAttribute("aria-autocomplete", "none");
+    component.value.className = "customSelectValue";
+    component.trigger.appendChild(component.value);
+
+    component.menu.id = id + "CustomMenu";
+    component.menu.className = "customSelectMenu";
+    component.menu.setAttribute("role", "listbox");
+    component.menu.setAttribute("aria-labelledby", component.trigger.id);
+    component.menu.hidden = true;
+
+    //-- A visible label names the combobox, not the hidden native select.
+    const labels = Array.from(select.labels || []);
+    const labelIds = [];
+
+    labels.forEach((label, index) =>
+    {
+      if (!label.id)
+      {
+        label.id = id + "CustomLabel" + index;
+      }
+
+      labelIds.push(label.id);
+      label.addEventListener("click", (event) =>
+      {
+        event.preventDefault();
+        component.trigger.focus();
+      });
+    });
+
+    if (labelIds.length > 0)
+    {
+      component.trigger.setAttribute("aria-labelledby", labelIds.join(" "));
+    }
+    else if (select.getAttribute("aria-label"))
+    {
+      component.trigger.setAttribute("aria-label", select.getAttribute("aria-label"));
+    }
+    else
+    {
+      component.trigger.setAttribute("aria-label", "Select an option");
+    }
+
+    ["aria-describedby", "aria-required", "aria-invalid"].forEach((attribute) =>
+    {
+      if (select.hasAttribute(attribute))
+      {
+        component.trigger.setAttribute(attribute, select.getAttribute(attribute));
+      }
+    });
+
+    select.classList.add("customSelectNative");
+    select.tabIndex = -1;
+    select.setAttribute("aria-hidden", "true");
+    select.parentNode.insertBefore(component.trigger, select);
+    document.body.appendChild(component.menu);
+    customSelectComponents.set(select, component);
+    refreshCustomSelect(select);
+
+    component.trigger.addEventListener("click", () =>
+    {
+      if (select.disabled)
+      {
+        return;
+      }
+
+      if (openCustomSelect === component)
+      {
+        closeCustomSelectMenu(false);
+      }
+      else
+      {
+        openCustomSelectMenu(component);
+      }
+    });
+
+    component.trigger.addEventListener("keydown", (event) =>
+    {
+      customSelectKeyDown(component, event);
+    });
+
+    //-- Keep keyboard focus on the combobox while the pointer uses the menu.
+    component.menu.addEventListener("mousedown", (event) =>
+    {
+      if (event.target.closest && event.target.closest(".customSelectOption"))
+      {
+        event.preventDefault();
+      }
+    });
+
+    component.menu.addEventListener("click", (event) =>
+    {
+      const option = event.target.closest ? event.target.closest(".customSelectOption") : null;
+
+      if (option && component.menu.contains(option))
+      {
+        chooseCustomSelectOption(component, Number(option.dataset.index));
+      }
+    });
+
+    select.addEventListener("change", () =>
+    {
+      if (openCustomSelect === component)
+      {
+        closeCustomSelectMenu(false);
+      }
+
+      refreshCustomSelect(select);
+    });
+  });
+
+  if (!customSelectEventsBound)
+  {
+    customSelectEventsBound = true;
+
+    document.addEventListener("click", (event) =>
+    {
+      if (openCustomSelect === null)
+      {
+        return;
+      }
+
+      const target = event.target;
+
+      if (target.closest && (target.closest(".customSelectTrigger") ||
+                             target.closest(".customSelectMenu")))
+      {
+        return;
+      }
+
+      closeCustomSelectMenu(false);
+    });
+
+    //-- A fixed menu must not stay behind after the page or viewport moves.
+    //-- Scrolling inside the menu itself is allowed.
+    document.addEventListener("scroll", (event) =>
+    {
+      if (openCustomSelect === null)
+      {
+        return;
+      }
+
+      if ((event.target instanceof Node) && openCustomSelect.menu.contains(event.target))
+      {
+        return;
+      }
+
+      closeCustomSelectMenu(false);
+    }, true);
+
+    window.addEventListener("resize", closeCustomSelectMenus);
+  }
+}
+
+function refreshCustomSelect(select)
+{
+  const component = customSelectComponents.get(select);
+
+  if (!component)
+  {
+    return;
+  }
+
+  const selectedIndex = select.selectedIndex;
+  const selectedOption = (selectedIndex >= 0) ? select.options[selectedIndex] : null;
+  component.value.textContent = selectedOption ? selectedOption.textContent : "";
+  component.trigger.disabled = select.disabled;
+
+  if (select.disabled && (openCustomSelect === component))
+  {
+    closeCustomSelectMenu(false);
+  }
+
+  if (openCustomSelect === component)
+  {
+    renderCustomSelectOptions(component);
+    setCustomSelectActive(component, selectedIndex);
+    positionCustomSelectMenu(component);
+  }
+}
+
+function refreshCustomSelects()
+{
+  document.querySelectorAll("select.customSelectNative").forEach((select) =>
+  {
+    refreshCustomSelect(select);
+  });
+}
+
+function renderCustomSelectOptions(component)
+{
+  const selectedIndex = component.select.selectedIndex;
+  component.menu.textContent = "";
+  component.optionElements = [];
+
+  Array.from(component.select.options).forEach((option, index) =>
+  {
+    const item = document.createElement("div");
+    item.id = component.menu.id + "Option" + index;
+    item.className = "customSelectOption";
+    item.dataset.index = String(index);
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", String(index === selectedIndex));
+    item.setAttribute("aria-disabled", String(option.disabled || option.hidden));
+    item.textContent = option.textContent;
+
+    if (index === selectedIndex)
+    {
+      item.classList.add("selected");
+    }
+
+    if (option.disabled || option.hidden)
+    {
+      item.classList.add("disabled");
+    }
+
+    component.menu.appendChild(item);
+    component.optionElements.push(item);
+  });
+}
+
+function setCustomSelectActive(component, index)
+{
+  const options = component.optionElements;
+
+  if (options.length === 0)
+  {
+    component.activeIndex = -1;
+    component.trigger.removeAttribute("aria-activedescendant");
+    return;
+  }
+
+  let next = index;
+
+  if ((next < 0) || (next >= options.length) ||
+      (options[next].getAttribute("aria-disabled") === "true"))
+  {
+    next = options.findIndex((item) => item.getAttribute("aria-disabled") !== "true");
+
+    if (next < 0)
+    {
+      next = 0;
+    }
+  }
+
+  component.activeIndex = next;
+  options.forEach((item, itemIndex) =>
+  {
+    item.classList.toggle("active", itemIndex === next);
+  });
+
+  const active = options[next];
+  component.trigger.setAttribute("aria-activedescendant", active.id);
+
+  //-- Scroll only the popup, never the page behind it.
+  const top = active.offsetTop;
+  const bottom = top + active.offsetHeight;
+
+  if (top < component.menu.scrollTop)
+  {
+    component.menu.scrollTop = top;
+  }
+  else if (bottom > component.menu.scrollTop + component.menu.clientHeight)
+  {
+    component.menu.scrollTop = bottom - component.menu.clientHeight;
+  }
+}
+
+function moveCustomSelectActive(component, direction)
+{
+  const options = component.optionElements;
+
+  if (options.length === 0)
+  {
+    return;
+  }
+
+  let next = component.activeIndex;
+
+  for (let count = 0; count < options.length; count++)
+  {
+    next = (next + direction + options.length) % options.length;
+
+    if (options[next].getAttribute("aria-disabled") !== "true")
+    {
+      setCustomSelectActive(component, next);
+      return;
+    }
+  }
+}
+
+function positionCustomSelectMenu(component)
+{
+  const margin = 8;
+  const gap = 4;
+  const rect = component.trigger.getBoundingClientRect();
+  const availableWidth = Math.max(1, window.innerWidth - margin * 2);
+  const width = Math.min(Math.max(rect.width, 160), availableWidth);
+  const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+
+  component.menu.style.width = width + "px";
+  component.menu.style.left = left + "px";
+  component.menu.style.visibility = "hidden";
+  component.menu.hidden = false;
+
+  const maxHeight = Math.max(1, Math.min(320, window.innerHeight - margin * 2));
+  component.menu.style.maxHeight = maxHeight + "px";
+  const height = Math.min(component.menu.scrollHeight, maxHeight);
+  const below = window.innerHeight - rect.bottom - gap - margin;
+  const above = rect.top - gap - margin;
+  let top = (height <= below || below >= above) ? rect.bottom + gap : rect.top - gap - height;
+  top = Math.max(margin, Math.min(top, window.innerHeight - height - margin));
+
+  component.menu.style.top = top + "px";
+  component.menu.style.visibility = "visible";
+}
+
+function openCustomSelectMenu(component)
+{
+  if (component.select.disabled || component.select.options.length === 0)
+  {
+    return;
+  }
+
+  closeCustomSelectMenu(false);
+  renderCustomSelectOptions(component);
+  openCustomSelect = component;
+  component.menu.hidden = false;
+  component.trigger.setAttribute("aria-expanded", "true");
+  component.trigger.focus();
+  setCustomSelectActive(component, component.select.selectedIndex);
+  positionCustomSelectMenu(component);
+}
+
+function closeCustomSelectMenu(restoreFocus)
+{
+  if (openCustomSelect === null)
+  {
+    return;
+  }
+
+  const component = openCustomSelect;
+  openCustomSelect = null;
+  component.menu.hidden = true;
+  component.menu.style.visibility = "";
+  component.trigger.setAttribute("aria-expanded", "false");
+  component.trigger.removeAttribute("aria-activedescendant");
+  component.optionElements.forEach((item) => item.classList.remove("active"));
+
+  if (restoreFocus)
+  {
+    component.trigger.focus();
+  }
+}
+
+function closeCustomSelectMenus()
+{
+  closeCustomSelectMenu(false);
+}
+
+function chooseCustomSelectOption(component, index)
+{
+  const option = component.select.options[index];
+
+  if (!option || option.disabled)
+  {
+    return;
+  }
+
+  closeCustomSelectMenu(false);
+  component.select.selectedIndex = index;
+  component.select.dispatchEvent(new Event("change", {bubbles: true}));
+  component.trigger.focus();
+}
+
+function customSelectKeyDown(component, event)
+{
+  if (component.select.disabled)
+  {
+    return;
+  }
+
+  const key = event.key;
+
+  if (key === "Tab")
+  {
+    if (openCustomSelect === component)
+    {
+      closeCustomSelectMenu(false);
+    }
+
+    return;
+  }
+
+  if (key === "Escape")
+  {
+    if (openCustomSelect === component)
+    {
+      event.preventDefault();
+      closeCustomSelectMenu(true);
+    }
+
+    return;
+  }
+
+  if (key === "ArrowDown" || key === "ArrowUp")
+  {
+    event.preventDefault();
+
+    if (openCustomSelect !== component)
+    {
+      openCustomSelectMenu(component);
+    }
+    else
+    {
+      moveCustomSelectActive(component, key === "ArrowDown" ? 1 : -1);
+    }
+
+    return;
+  }
+
+  if ((key === "Home" || key === "End") && (openCustomSelect === component))
+  {
+    event.preventDefault();
+    const options = component.optionElements;
+    const index = key === "Home" ? 0 : options.length - 1;
+    setCustomSelectActive(component, index);
+    return;
+  }
+
+  if (key === "Enter" || key === " " || key === "Spacebar")
+  {
+    event.preventDefault();
+
+    if (openCustomSelect !== component)
+    {
+      openCustomSelectMenu(component);
+    }
+    else
+    {
+      chooseCustomSelectOption(component, component.activeIndex);
+    }
+  }
 }
 
 function formatUptime(ms)
@@ -858,6 +1350,8 @@ function fillSelect(select, values, labels)
     option.textContent = (labels !== undefined) ? labels[index] : String(value);
     select.appendChild(option);
   });
+
+  refreshCustomSelect(select);
 }
 
 function mbusOptions(deviceTypes)
@@ -890,6 +1384,8 @@ function fillProfiles(country, preferredId)
   {
     el.selProfile.value = preferredId;
   }
+
+  refreshCustomSelect(el.selProfile);
 }
 
 //-- The two data-source selections as published by the device, with the
@@ -962,10 +1458,12 @@ function updateDynamicTariffsLabels()
 //-- saveSettings), so the picker only changes what is visible.
 function showSettingsGroup(group)
 {
+  closeCustomSelectMenus();
   document.querySelectorAll(".settingsGroup").forEach((section) =>
   {
     section.hidden = (section.dataset.group !== group);
   });
+  refreshCustomSelects();
 }
 
 //-- --------------------------------------------------------------------------
@@ -1010,6 +1508,7 @@ function contractUpdateBasicVisibility()
   el.contractExportRate2Row.hidden = (el.contractExportMode.value !== "fixed2");
   el.contractGasRateRow.hidden = (el.contractGasMode.value !== "fixed1");
   contractUpdateModeHints();
+  refreshCustomSelects();
 }
 
 //-- What each plan drop-down choice means for the calculations: one
@@ -2452,6 +2951,8 @@ function renderSettings(message)
   {
     el.selMbus1.value = gasValue;
   }
+
+  refreshCustomSelects();
 }
 
 function saveSettings(event)
@@ -8829,6 +9330,7 @@ function switchBar()
 
 function showScreen(name)
 {
+  closeCustomSelectMenus();
   const view = viewById(name);
 
   if (view === undefined)
@@ -8898,6 +9400,7 @@ function syncAppHeaderHeight()
 function boot()
 {
   bindElements();
+  initializeCustomSelects();
   buildTabBar();
   syncAppHeaderHeight();
 
