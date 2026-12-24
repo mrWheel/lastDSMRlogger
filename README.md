@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [134] - 24-12-2026 - 18:17
+fileVersion: [135] - 24-12-2026 - 22:38
 
-Buildnumber: 104
+Buildnumber: 105
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-24
 -->
@@ -61,9 +61,11 @@ What the logger offers, in short — every topic is covered in its own section:
 - **Meter store and history editor** — three ring files (hours, days,
   months) with `ring2csv` export and `populate` import, plus an in-browser
   editor (the **Edit** view header marks it experimental) that repairs keys
-  and consumption in one durable transaction; while the ring is written its
-  **Save** raises a *Saving in progress...* popup that lifts when the save
-  answer lands (section 6);
+  and consumption in one durable transaction; monthly rings are resized and
+  backfilled to 37 periods without discarding retained history, and added
+  periods remain editable through the normal row rules; while the ring is
+  written its **Save** raises a *Saving in progress...* popup that lifts when
+  the save answer lands (section 6);
 - **On-device TFT panel** — fourteen user screens (watt bars, per-minute
   import/export history, per-phase import/export with live price boxes,
   system info and the scrolling log of **serious events only** — state
@@ -815,7 +817,7 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/csv?ring=hours\|days\|months`  |Console `ring2csv` content as a `text/csv` download: English consumption columns and per-period deltas, re-importable through populate with the latest-telegram anchor (the download lists oldest first while the volume file lists newest first), without touching the volume |
 |POST   |`/api/v3/csv?ring=hours\|days\|months`  |Imports a CSV body through the same populate conversion as the console; required `ring`, optional `mode=merge\|overwrite\|update` (default `merge`) |
 |POST   |`/api/v3/view`                          |Reports the active browser screen name to the device display  |
-|GET    |`/api/v3/ringedit?ring=hours\|days\|months` |Editor snapshot of one meter ring: retained records newest first (the staged record included) with row pins, checksums and calendar key repair previews; answers `storeRunning`, `clockSynced` and the anchor verdict the editor needs |
+|GET    |`/api/v3/ringedit?ring=hours\|days\|months` |Editor snapshot of one meter ring: records newest first (the staged record and automatically backfilled monthly periods included) with row pins, checksums and calendar key repair previews; answers `storeRunning`, `clockSynced` and the anchor verdict the editor needs |
 |POST   |`/api/v3/ringedit`                      |Applies one editor save (ring selector, snapshot pins, per-row consumption and tariff amount edits, optional `force` to accept non-descending readings) as a single ring transaction through a journal; a stale snapshot answers 409 |
 |GET    |`/api/v3/tariffs`                       |The active electricity tariff interval, or an explicit unavailable report |
 |GET    |`/api/v3/tariffs?from=<utc>&to=<utc>&resolution=raw\|hour\|day\|month` |Stored intervals (`raw`) or time-weighted price averages for the UTC range; gas prices only come back with `raw` — averaged buckets do not carry them |
@@ -1301,12 +1303,14 @@ amounts moved from one per tariff — `t1`, `t2` — to one per direction of the
 energy — `ti`, `te`, `tg` — so the old amounts would read back under the
 wrong heading, and every record later grew the prorated `nc` network costs
 field). A volume whose marker names another layout rebuilds its
-three rings empty once, on the model of a ring whose configured capacity
-changed, and the log asks for a repopulate; a retained file whose header
-disagrees with the current record size rebuilds the same way. The tariff
-schedule and the import csv files on the volume are untouched. Export the
-rings with `ring2csv` before flashing a firmware that bumps the layout if the
-retained periods matter.
+three rings empty once, and the log asks for a repopulate; a retained file
+whose header disagrees with the current record size rebuilds the same way.
+A configured capacity change instead resizes `months.rfs` through the
+verified ring-library transaction and backfills missing monthly records to
+37, preserving retained readings; hours and days keep the empty-rebuild path.
+The tariff schedule and the import csv files on the volume are untouched.
+Export the rings with `ring2csv` before flashing a firmware that bumps the
+layout if the retained periods matter.
 
 The file starts with a header line. Its first column names the period key
 (`YYMMDDHH`, `YYMMDD` or `YYMM`). The current quantity columns contain period
