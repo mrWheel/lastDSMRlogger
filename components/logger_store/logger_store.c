@@ -50,8 +50,8 @@
 //-- renames, so a failed or interrupted Save always yields the complete old
 //-- or the complete new ring (recoverPendingRingEdits() resolves leftovers
 //-- at startup, before the rings open). The newest record — the open period
-//-- the snapshot upsert rewrites every minute — is locked: shown, never
-//-- edited.
+//-- the snapshot upsert rewrites every minute — keeps its amounts read-only;
+//-- its stored readings can still anchor the consumption chain for older rows.
 //-- ==========================================================================
 
 #include "logger_store.h"
@@ -1263,7 +1263,23 @@ static const char* importErrName(esp_err_t err);
 //-- Bounds of the typed SPA API: at most this many records per ring (the
 //-- largest ring capacity with headroom for the staged record).
 #define EDITOR_MAX_ENTRIES 80u
-#define EDITOR_MAX_CONSUMPTION 99999.999f
+//-- The Edit view validates consumption against the period represented by
+//-- the selected ring, rather than against one global maximum.
+static float editorMaxConsumption(loggerMeterRing_t ring)
+{
+  if (ring == LOGGER_RING_HOURS)
+  {
+    return 20.0f;
+  }
+
+  if (ring == LOGGER_RING_DAYS)
+  {
+    return 200.0f;
+  }
+
+  return 2000.0f;
+}
+
 #define EDITOR_MAX_AMOUNT 99999.99f
 
 //-- Seconds of grace the newest key may sit ahead of the device clock
@@ -1864,15 +1880,16 @@ static void editorFail(EditorJob* job, esp_err_t err, const char* fmt, ...)
 }
 
 //-- Rounds to the precision the ring stores (three decimals for the kWh
-//-- and m³ counters, two for the EUR amounts).
+//-- and m³ counters, two for the EUR amounts). roundf() and the browser's
+//-- matching half-away-from-zero rule keep negative rebuilt readings equal.
 static float editorRound3(float value)
 {
-  return nearbyintf(value * 1000.0f) / 1000.0f;
+  return roundf(value * 1000.0f) / 1000.0f;
 }
 
 static float editorRound2(float value)
 {
-  return nearbyintf(value * 100.0f) / 100.0f;
+  return roundf(value * 100.0f) / 100.0f;
 }
 
 //-- The whole Save, on the store task between two snapshots.
@@ -1966,14 +1983,42 @@ static void runEditorJob(EditorJob* job)
       goto cleanup;
     }
 
+    bool hasConsumptionEdit = false;
+    bool hasAmountEdit = false;
+
+    for (uint32_t channel = 0u; channel < LOGGER_STORE_EDITOR_CHANNELS; channel++)
+    {
+      hasConsumptionEdit = hasConsumptionEdit || edit->hasConsumption[channel];
+    }
+
+    for (uint32_t amount = 0u; amount < LOGGER_STORE_EDITOR_AMOUNTS; amount++)
+    {
+      hasAmountEdit = hasAmountEdit || edit->hasAmount[amount];
+    }
+
     const uint64_t key = entries[edit->index].keys.usedKey % active->centuryModulus;
 
-    if ((edit->index == 0u) || (key == openKey))
+    //-- A consumption edit changes only the immediately older record, so it
+    //-- may use the live row as its anchor. Amount edits still target the
+    //-- live row itself and remain locked while the logger owns it.
+    if (hasAmountEdit && ((edit->index == 0u) || (key == openKey)))
     {
       editorFail(job, ESP_ERR_INVALID_ARG,
                  "the newest (open-period) record is rewritten by the logger every minute and "
-                 "cannot be edited");
+                 "its amounts cannot be edited");
       goto cleanup;
+    }
+
+    if (hasConsumptionEdit && (edit->index + 1u < count))
+    {
+      const uint64_t olderKey = entries[edit->index + 1u].keys.usedKey % active->centuryModulus;
+
+      if (olderKey == openKey)
+      {
+        editorFail(job, ESP_ERR_INVALID_ARG,
+                   "a consumption edit cannot rewrite the live (open-period) record");
+        goto cleanup;
+      }
     }
 
     if (edit->checksum != editorChecksum(&entries[edit->index]))
@@ -2017,16 +2062,16 @@ static void runEditorJob(EditorJob* job)
       }
 
       const float value = rowEdits[index].consumption[channel];
+      const float maximum = editorMaxConsumption(job->ring);
 
-      if (!isfinite(value) || (value < 0.0f) || (value > EDITOR_MAX_CONSUMPTION) ||
+      if (!isfinite(value) || (value < 0.0f) || (value > maximum) ||
           (fabsf(value - editorRound3(value)) > 0.0002f))
       {
         editorFail(job, ESP_ERR_INVALID_ARG,
                    "row %lu %s: the entered use must not be negative (a zero use carries the "
                    "older reading forward through a missed period), with at most three "
-                   "decimals, up to %u",
-                   (unsigned long)index, editorChannelName(channel),
-                   (unsigned)EDITOR_MAX_CONSUMPTION);
+                   "decimals, up to %.3f",
+                   (unsigned long)index, editorChannelName(channel), (double)maximum);
         goto cleanup;
       }
 
@@ -2034,6 +2079,31 @@ static void runEditorJob(EditorJob* job)
       {
         editorFail(job, ESP_ERR_INVALID_ARG,
                    "the oldest record has no older baseline, so its use cannot be edited");
+        goto cleanup;
+      }
+    }
+
+    //-- The SPA displays combined T1+T2 import and export consumption. When
+    //-- both registers are present in the chain, apply the same ring-specific
+    //-- limit to that displayed total as to each individual register.
+    for (uint32_t direction = 0u; direction < 2u; direction++)
+    {
+      const uint32_t first = direction * 2u;
+
+      if (!rowEdits[index].hasConsumption[first] || !rowEdits[index].hasConsumption[first + 1u])
+      {
+        continue;
+      }
+
+      const float total = editorRound3(rowEdits[index].consumption[first] +
+                                       rowEdits[index].consumption[first + 1u]);
+      const float maximum = editorMaxConsumption(job->ring);
+
+      if (!isfinite(total) || (total < 0.0f) || (total > maximum))
+      {
+        editorFail(job, ESP_ERR_INVALID_ARG,
+                   "row %lu %s: the combined T1+T2 use must be between 0 and %.3f",
+                   (unsigned long)index, (direction == 0u) ? "Import" : "Export", (double)maximum);
         goto cleanup;
       }
     }

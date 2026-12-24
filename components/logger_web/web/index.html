@@ -665,22 +665,9 @@
         </div>
         <button id="ringEditLoad" type="button">Load</button>
         <button id="ringEditCancel" type="button">Cancel</button>
-        <!-- [Fill gaps] spreads the difference between the two correct
-             readings around every run of equal readings (periods that
-             stored the same value) over the empty periods in between, as
-             pending use edits the operator can still review, correct or
-             discard before [Save]. -->
-        <button id="ringEditFillGaps" type="button" disabled>Fill gaps</button>
-        <!-- [Add Tariffs] fills the three period amounts of every record
-             that stores none (all three EUR amounts zero), for whichever
-             ring is loaded (Hours, Days or Months): the record's own
-             usage — its readings minus the immediately older row's — times
-             the fixed tariff prices from Settings (Tariff 1/2 Delivered
-             and Received, Tariff Gas), each register priced with its own
-             rate. The amounts enter as ordinary pending edits; records
-             that already carry amounts, records with pending amount edits
-             of their own, the locked newest record and the oldest row (no
-             older baseline) are left alone and reported. -->
+        <!-- [Add Tariffs] fills the editable unit rates of records that
+             store no tariff amounts, using the fixed prices from Settings.
+             The rates remain pending until [Save]. -->
         <button id="ringEditAddTariffs" type="button" disabled>Add Tariffs</button>
         <!-- Toolbar twin of the [Save] button below the table: same
              control (identical label and enabled state, one handler), so
@@ -689,32 +676,25 @@
         <button id="ringEditSaveTop" type="button" disabled>Save</button>
       </div>
       <div id="ringEditHint" class="message" hidden></div>
-      <!-- One row per populated period, newest first (the store walks its
-           ring from the newest slot, the staged RAM record included): the
-           period key and the five cumulative readings read-only, a use
-           input next to each reading (kWh or m³ — the newest open-period
-           row and the oldest baseline row have no editable use), the three
-           editable period amounts (EUR; the export is a credit) and the
-           stored network costs as a separate read-only historical figure.
-           Invalid fields turn red with a tooltip, edited fields tint
-           subtly, repaired keys and recalculated readings mark pending.
-           Rows are built by app.js. -->
+      <!-- One row per populated period, newest first. Each row shows the
+           key, the T1/T2 choice, total import, total export, total gas
+           consumption and the three unit rates. Consumption is shown with
+           three decimals and rates with four. Invalid fields turn red with
+           a tooltip; edited fields carry a subtle tint. The live/open row
+           and the oldest baseline row remain read-only. Rows are built by
+           app.js. -->
       <div class="tableWrap" id="ringEditTableWrap" hidden>
         <table id="ringEditTable">
           <thead>
-            <tr><th class="ringEditGapHeader" title="empty periods [Fill gaps] spreads the gap use over">Fill</th><th id="ringEditKeyHeader">Hour</th><th class="valueNumeric">Import T1 kWh</th><th class="valueNumeric">Import kWh</th><th class="valueNumeric">Import T2 kWh</th><th class="valueNumeric">Import kWh</th><th class="valueNumeric">Export T1 kWh</th><th class="valueNumeric">Export kWh</th><th class="valueNumeric">Export T2 kWh</th><th class="valueNumeric">Export kWh</th><th class="valueNumeric">Gas m³</th><th class="valueNumeric">Use m³</th><th class="valueNumeric">Import €</th><th class="valueNumeric">Export € (credit)</th><th class="valueNumeric">Gas €</th><th class="valueNumeric">Netw. €</th></tr>
+            <tr><th id="ringEditKeyHeader">Key</th><th>T1 / T2</th><th class="valueNumeric">Total Import T1+T2 (kWh)</th><th class="valueNumeric">Total Export T1+T2 (kWh)</th><th class="valueNumeric">Total Gas Consumption (m³)</th><th class="valueNumeric">Tariff Import (€/kWh)</th><th class="valueNumeric">Tariff Export (€/kWh)</th><th class="valueNumeric">Tariff Gas (€/m³)</th></tr>
           </thead>
           <tbody></tbody>
         </table>
       </div>
       <!-- Save applies the whole candidate of the selected ring as one
-           transaction on the device (validated, journalled and atomically
-           published by the store task) and stays disabled until the draft
-           holds saveable edits. While descent issues remain (red readings
-           that are not strictly descending) the first press only turns the
-           button into [Are you sure?]; the second press saves the ring
-           anyway, confirmation flag included, so the store accepts the
-           candidate as it stands. -->
+           transaction on the device. An Updating <key> popup is shown while
+           the records are processed and lifts when the response lands; a
+           successful save clears the editor back to its empty state. -->
       <div class="ringEditActions">
         <button id="ringEditSave" type="button" disabled>Save</button>
       </div>
