@@ -1,5 +1,5 @@
 /* lastDSMRlogger SPA — iOS/macOS look and feel
-   Date: 2026-12-09 · Build: 31 */
+   Date: 2026-12-24 · Build: 32 */
 
 :root
 {
@@ -646,6 +646,136 @@ fieldset.iosGroup legend
   flex: 1 1 auto;
   min-width: 0;
   width: auto;
+}
+
+/* Native option popups cannot be styled consistently across browsers. The
+   native select stays in the form for values and change events, while app.js
+   presents the themed combobox and fixed listbox below. */
+select.customSelectNative
+{
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.customSelectTrigger,
+.iosRow > .customSelectTrigger
+{
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  font-family: inherit;
+  font-size: 0.92rem;
+  color: var(--fg);
+  text-align: left;
+  padding: 9px 34px 9px 12px;
+  border: 1px solid var(--separator);
+  border-radius: 9px;
+  background-color: var(--controlFill);
+  background-image: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="%238e8e93" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>');
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.iosRow > .customSelectTrigger
+{
+  flex: 1 1 auto;
+  width: auto;
+}
+
+.customSelectTrigger:hover
+{
+  border-color: var(--hairline);
+}
+
+.customSelectTrigger:focus-visible
+{
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.customSelectTrigger[aria-expanded="true"]
+{
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.customSelectTrigger:disabled
+{
+  opacity: 0.5;
+  cursor: default;
+}
+
+.customSelectValue
+{
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.customSelectMenu
+{
+  position: fixed;
+  z-index: 40;
+  padding: 4px;
+  color: var(--fg);
+  background: var(--controlFill);
+  border: 1px solid var(--separator);
+  border-radius: 9px;
+  box-shadow: var(--shadow);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.customSelectOption
+{
+  padding: 8px 10px;
+  color: var(--fg);
+  background: transparent;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.customSelectOption:hover
+{
+  background: var(--separator);
+}
+
+.customSelectOption.selected
+{
+  color: #ffffff;
+  background: var(--accent);
+}
+
+.customSelectOption.active
+{
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.customSelectOption.selected.active
+{
+  outline-color: var(--fg);
+}
+
+.customSelectOption.disabled
+{
+  opacity: 0.45;
+  cursor: default;
+}
+
+.customSelectOption.disabled:hover
+{
+  background: transparent;
 }
 
 .contractValue
@@ -1654,7 +1784,8 @@ footer
     flex: 1 1 100%;
   }
 
-  .iosRow > input
+  .iosRow > input,
+  .iosRow > .customSelectTrigger
   {
     flex: 1 1 100%;
     text-align: left;
