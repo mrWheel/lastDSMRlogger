@@ -813,12 +813,12 @@
         </div>
         <button id="refreshMonthsGraph" type="button">Refresh</button>
       </div>
-      <!-- The monthly overview of the months ring (see app.js), styled
-           after the monthsGraph mockup: every month is paired with its
-           retained predecessor — used (this period) red next to used
-           (previous) orange above the zero line, returned (this period)
-           dark green next to returned (previous) light green below it —
-           and the gas panel draws this and the previous months' lines. The
+      <!-- The monthly overview of the months ring (see app.js): every month
+           compares the same month 24 and 12 months back with this period.
+           Used bars are light red (prev. 24 months), red (prev. 12 months)
+           and dark red (this period) above the zero line; returned bars use
+           the matching light green, green and dark green shades below it.
+           The gas panel draws the same three periods as blue lines. The
            state line names the API (/api/ringfile?ring=months). -->
       <div class="hoursGraphWrap" id="monthsGraphCanvasWrap">
         <canvas id="monthsGraphCanvas" class="graphCanvas"></canvas>

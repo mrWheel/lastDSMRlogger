@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [133] - 24-12-2026 - 17:31
+fileVersion: [134] - 24-12-2026 - 18:17
 
-Buildnumber: 103
+Buildnumber: 104
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-24
 -->
@@ -499,13 +499,12 @@ restart, with the popup saying so.
   upper panel carries bars for the used (red) and returned (green) kWh on a
   zero line with a centred legend; the lower panel a blue line of the gas
   m³ per period with its own legend. The months view draws the newest
-  twelve months and pairs every period with the same month of the year
-  before — YY-MM against
-  (YY-1)-MM, so each pair compares the month against last year: the used pair — red this period, orange previous —
-  stands side by side above the zero line, the returned pair — dark green
-  this period, light green previous — below it, and the gas panel draws
-  both lines (blue this period, light blue previous); a month whose
-  year-ago counterpart the ring no longer retains draws its pair alone.
+  twelve months and compares every period with the same month 12 and 24
+  months before: the used bars are light red prev. 24 months, red prev. 12
+  months and dark red this period, left to right above the zero line; the
+  returned bars use matching light green, green and dark green shades below
+  it, and the gas panel draws the same three periods as blue lines. A
+  comparison month the ring no longer retains leaves its column or line empty.
   Each panel has grid lines with y labels, a unit label and rotated period
   labels (hours `19-11 16:00`, days `Thursday 22-10`, months `November`,
   January carrying the year); the label band is sized to the slanted text,
@@ -514,11 +513,10 @@ restart, with the popup saying so.
   show one combined chip per hovered period (issue #77) — the period label
   right aligned on the first line (`hh:mm` on hours, `dd-mm` on days) over
   the Import and the Export value of that period — while the months view
-  keeps its per-bar chips (above the zero line the used red bar, below it
-  the returned green one, split per column — this period or previous
-  year); a chip for the gas m³ rides over the gas
-  panel; the
-  state line names the API the records come from
+  keeps its per-bar chips (above the zero line a used bar, below it a
+  returned one, split per column — prev. 24 months, prev. 12 months or this
+  period); a chip for the gas m³ names the hovered period and rides over the
+  gas panel; the state line names the API the records come from
   (`/api/v3/ringfile?ring=hours|days|months`). The device turns the retained
   cumulative counters into per-period differences
   (`cmd=graph&ring=<period>`, or `GET /api/v3/graph?ring=<period>`;
@@ -1359,7 +1357,7 @@ already holds:
 
 |Mode (default)            |Effect                                                          |
 |--------------------------|----------------------------------------------------------------|
-|`merge`                   |keeps stored records and backfills every free slot of the retained window; periods older than the ring capacity (73 hours, 47 days, 25 months) are refused and reported |
+|`merge`                   |keeps stored records and backfills every free slot of the retained window; periods older than the ring capacity (73 hours, 47 days, 37 months) are refused and reported |
 |`overwrite`               |clears the ring just before the first valid data line, so the file alone names the stored periods and the whole file lands without window refusals |
 |`update`                  |only revises periods the ring already stores; every key it does not hold is refused as not stored, nothing is ever added |
 

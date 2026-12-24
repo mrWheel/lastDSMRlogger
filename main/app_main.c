@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.3.28";
+static const char* PROG_VERSION = "v1.3.29";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1997,7 +1997,7 @@ void app_main(void)
   loggerWebSetSettingsSavedCallback(onSettingsSaved);
 
   //-- The meter store runs on its own task: it mounts the LittleFS storage
-  //-- partition and keeps the last 73 hour, 47 day and 25 month records in
+  //-- partition and keeps the last 73 hour, 47 day and 37 month records in
   //-- three buffered ring files, synchronized together at every hour change.
   logBootEvent("littlefs", "store task starting");
 
