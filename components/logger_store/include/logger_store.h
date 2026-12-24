@@ -19,9 +19,12 @@
 //-- semicolon separated csv file on the volume (the import files are
 //-- shipped to the volume root by the storage partition image built from
 //-- the project's storageImage/ folder) into one ring through
-//-- ringFileEdit(): missing counter values become 0.0, missing ti, te, tg
-//-- and nc values are computed from the stored settings (average tariffs
-//-- and the prorated network and transport month amount).
+//-- ringFileEdit(). The current English columns carry period consumption and
+//-- yield, not cumulative readings: the newest row is anchored to the latest
+//-- accepted telegram and older readings are rebuilt newest to oldest. Legacy
+//-- OBIS cumulative files remain readable. Missing ti, te, tg and nc values
+//-- are computed from the stored settings (average tariffs and the prorated
+//-- network and transport month amount).
 //--
 //-- The SPA's Edit view reads and revises one ring through the editor API:
 //-- loggerStoreEditorSnapshot() hands the retained records newest first
@@ -418,56 +421,55 @@ typedef struct
 
 //-- Imports one semicolon separated csv file from the LittleFS volume into
 //-- one meter ring (the console's populate command). The first non-blank
-//-- line is the header: its first column names the period key ("YYMMDDHH",
-//-- "YYMMDD" or "YYMM"), the remaining columns name the values. The five
-//-- counters are OBIS codes: 1-0:1.8.1, 1-0:1.8.2, 1-0:2.8.1 and 1-0:2.8.2
-//-- (kWh) and the gas counter 0-1:24.1.0 (also accepted as 0-1:24.2.1 or
-//-- 0-1:24.2.3), all case-insensitive and with an optional "*255" method
-//-- suffix. The three tariff amounts carry the rubrics of the ring print:
-//-- ti (import), te (export) and tg (gas), and the monthly network and
-//-- transport amount the rubric nc. Unknown columns - including the
-//-- "#" and empty trailing
-//-- columns of handwritten files - are skipped. Every data line starts with
-//-- the period key and carries its values in header order; a blank or
-//-- missing counter value becomes 0.0. A missing or blank ti, te, tg or nc
-//-- is not imported as 0.0: the three tariff amounts are filled with the
-//-- mean of the stored manual tariff 1 and tariff 2 prices per direction
-//-- (gas carries its single rate) and nc with the stored network and
-//-- transport month amount prorated to the ring's period. The mode picks how the ring's
-// current records are
-//-- treated: MERGE backfills the retained window through ringFileEdit()
-//-- (periods older than the ring capacity are refused and counted),
-//-- OVERWRITE clears the ring just before the first valid data line so the
-//-- file alone names the stored periods, and UPDATE only revises periods
-//-- the ring already stores (every other key is refused as not stored). An
-//-- import that never reaches a valid data line leaves the ring untouched
-//-- in all three modes. The path is relative to the
-//-- LittleFS mount point ("RINGmonths.csv", the import csv files land at
-//-- the volume root with the storage partition image) and may not climb out
-//-- of the volume. Returns ESP_ERR_INVALID_ARG for a missing argument, a bad
-//-- mode or a bad header, ESP_ERR_NOT_FOUND when the file does not exist,
-//-- ESP_ERR_INVALID_STATE while the store is not running, and ESP_OK when
-//-- the file was processed (per-line outcomes land in result).
+//-- line names the period key ("YYMMDDHH", "YYMMDD" or "YYMM") and the value
+//-- columns. The current English quantity columns are Import T1, Import T2,
+//-- Export T1, Export T2 and Gas consumption. They contain period consumption
+//-- and yield, not cumulative meter readings. The newest row is anchored to
+//-- the latest accepted telegram (waiting up to 60 seconds for one when none
+//-- is retained), rows are sorted by period, and each older reading is derived
+//-- as reading(older) = reading(newer) - consumption(newer) on the rounded
+//-- millivalue grid. The oldest row is the baseline and carries zero quantity.
+//-- Legacy OBIS cumulative files remain supported as a migration path. The
+//-- amount rubrics ti, te, tg and nc are unchanged; blank amounts are valued
+//-- from the entered consumption with the stored manual rates, and blank nc
+//-- uses the prorated monthly network amount. Unknown columns are skipped.
+//-- MERGE backfills the retained window, OVERWRITE clears the ring just before
+//-- the first valid data line, and UPDATE only revises stored periods. An
+//-- import that never reaches a valid data line leaves the ring untouched.
+//-- The path is relative to the LittleFS mount point and may not climb out of
+//-- the volume. Returns ESP_ERR_INVALID_ARG for invalid input, ESP_ERR_NOT_FOUND
+//-- for a missing file, ESP_ERR_INVALID_STATE while the store is not running,
+//-- ESP_ERR_TIMEOUT when no telegram anchor arrives, and ESP_OK when processed
+//-- (per-line outcomes land in result).
 esp_err_t loggerStorePopulateRing(loggerMeterRing_t ring, const char* relativePath,
                                   loggerPopulateMode_t mode, loggerStoreImportResult* result);
 
-//-- Same import with the value columns taken in the ring's own order instead
-//-- of by their header names (the console asks the operator before importing
-//-- a file whose column names are not the standard ones): column one feeds
-//-- tariff 1 import, two tariff 2 import, three tariff 1 export, four tariff 2
-//-- export, five gas, six ti, seven te, eight tg and nine nc; columns past
+//-- Same consumption import with the value columns taken in the ring's own
+//-- order instead of by their header names (the console asks the operator
+//-- before importing a file whose column names are not the standard ones):
+//-- column one feeds Import T1, two Import T2, three Export T1, four Export T2,
+//-- five Gas consumption, six ti, seven te, eight tg and nine nc; columns past
 //-- the ninth are ignored. The data lines still start with their period key
-//-- and blank counters still land as 0.0. Same arguments, modes and return
-//-- codes as loggerStorePopulateRing().
+//-- and blank quantities land as 0.0. Same arguments, modes and return codes
+//-- as loggerStorePopulateRing().
 esp_err_t loggerStorePopulateRingByColumn(loggerMeterRing_t ring, const char* relativePath,
                                           loggerPopulateMode_t mode,
                                           loggerStoreImportResult* result);
 
+//-- Imports a CSV document supplied in memory through the v3 API. The store
+//-- writes it to a uniquely named temporary file on its own volume, runs the
+//-- same populate path as the console and removes that file afterwards. The
+//-- caller never supplies a filesystem path. The same mode, validation,
+//-- latest-telegram anchor and result rules as loggerStorePopulateRing() apply.
+esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, size_t length,
+                                      loggerPopulateMode_t mode, loggerStoreImportResult* result);
+
 //-- Reads only the header line of a volume csv file and reports whether its
 //-- column names are the standard ones: the first column names the period key
 //-- ("YYMMDDHH", "YYMMDD" or "YYMM") and every other non-empty column names a
-//-- known value column (the OBIS counter codes and the ti, te, tg and nc
-//-- rubrics, case-insensitive, with the optional "*255" suffix). *outStandard
+//-- known value column (the English consumption names or the legacy OBIS
+//-- counter codes, plus ti, te, tg and nc, case-insensitive, with the optional
+//-- "*255" suffix). *outStandard
 //-- receives the answer; empty columns never make a header non-standard. The
 //-- path rules are those of loggerStorePopulateRing(). Returns
 //-- ESP_ERR_INVALID_ARG for a missing argument or a path that climbs out of
@@ -483,13 +485,16 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
 //-- Writes one meter ring back to the LittleFS volume as a semicolon
 //-- separated csv file (the console's ring2csv command): the file lands at
 //-- the volume root as "YYMMDDhhmm-<hours|days|months>.csv" (the export
-//-- moment's wall-clock stamp plus the ring selector), carries the header
-//-- "YYMMDDHH;1-0:1.8.1;1-0:1.8.2;1-0:2.8.1;1-0:2.8.2;0-1:24.1.0;
-//-- ti;te;tg;nc" and one line per retained record, newest
-//-- period first, with the key as eight digits, the five counters at three
-//-- decimals, the three tariff amounts and the network costs at two.
-//-- The result re-imports through loggerStorePopulateRing() unchanged
-//-- (the import reads the key from every line, so the order is free).
+//-- moment's wall-clock stamp plus the ring selector), carries the English
+//-- header "YYMMDDHH;Import T1;Import T2;Export T1;Export T2;Gas consumption;
+//-- ti;te;tg;nc" (the key rubric follows the selected ring) and one line per
+//-- retained record, newest period first. Each quantity is the period's
+//-- consumption or yield against the immediately older retained row, at three
+//-- decimals; the oldest baseline row carries zero. The three tariff amounts
+//-- and network costs remain at two decimals. The result re-imports through
+//-- loggerStorePopulateRing() unchanged when the latest telegram is the same
+//-- cumulative anchor (the import reads the key from every line, so order is
+//-- free).
 //-- outRecords (optional) receives the number of records written. Returns
 //-- ESP_ERR_INVALID_ARG for an invalid ring, ESP_ERR_INVALID_STATE while the
 //-- store is not running, an I/O error when the file could not be written
@@ -509,13 +514,11 @@ esp_err_t loggerStoreRingToCsvNamed(loggerMeterRing_t ring, const char* relative
                                     uint32_t* outRecords, char* outFileName,
                                     size_t outFileNameSize);
 
-//-- Same csv content as the "YYMMDDhhmm-<hours|days|months>.csv" export
-//-- file, built
-//-- in memory instead of written to the volume (the API's csv download of
-//-- one ring): header line first, one line per retained record, oldest
-//-- period first (the ring2csv volume file prints newest first; the import
-//-- accepts either order), formatted otherwise exactly like the file so the
-//-- text re-imports through loggerStorePopulateRing() unchanged. *outText receives a
+//-- Same consumption csv content as the "YYMMDDhhmm-<hours|days|months>.csv"
+//-- export file, built in memory instead of written to the volume (the API's
+//-- csv download of one ring): header line first, one line per retained record,
+//-- oldest period first (the ring2csv volume file prints newest first; the
+//-- import accepts either order), formatted otherwise exactly like the file. *outText receives a
 //-- heap-allocated NUL-terminated buffer that the caller releases with
 //-- free(); it stays NULL on failure. outRecords (optional) receives the
 //-- number of records rendered. Returns ESP_ERR_INVALID_ARG for an invalid
