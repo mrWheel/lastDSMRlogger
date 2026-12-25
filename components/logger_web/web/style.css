@@ -1316,7 +1316,7 @@ footer
 }
 
 /* Hours and Days keep their original chip colours. The Months graph uses
-   separate single-hue period ramps, mirrored by these chip borders. */
+   combined chips with the current-period ramp colour as a direction accent. */
 .hoursGraphTooltip.tipUsed
 {
   border-left: 3px solid #ff3b30;
@@ -1325,16 +1325,6 @@ footer
 .hoursGraphTooltip.tipReturned
 {
   border-left: 3px solid #34c759;
-}
-
-.hoursGraphTooltip.tipUsedPrevious
-{
-  border-left: 3px solid #ff9500;
-}
-
-.hoursGraphTooltip.tipReturnedPrevious
-{
-  border-left: 3px solid #8ce99a;
 }
 
 .hoursGraphTooltip.tipGas
@@ -1352,39 +1342,9 @@ footer
   border-left: 3px solid #237a3b;
 }
 
-.hoursGraphTooltip.tipMonthsUsedPrevious
-{
-  border-left: 3px solid #f03e3e;
-}
-
-.hoursGraphTooltip.tipMonthsReturnedPrevious
-{
-  border-left: 3px solid #2f9e44;
-}
-
-.hoursGraphTooltip.tipMonthsUsedTwoYearsAgo
-{
-  border-left: 3px solid #ff6b6b;
-}
-
-.hoursGraphTooltip.tipMonthsReturnedTwoYearsAgo
-{
-  border-left: 3px solid #52b788;
-}
-
 .hoursGraphTooltip.tipMonthsGas
 {
   border-left: 3px solid #1864ab;
-}
-
-.hoursGraphTooltip.tipMonthsGasPrevious
-{
-  border-left: 3px solid #007aff;
-}
-
-.hoursGraphTooltip.tipMonthsGasTwoYearsAgo
-{
-  border-left: 3px solid #4dabf7;
 }
 
 /* The Tariffs graph's hover tooltip: one dark-ground card per hovered

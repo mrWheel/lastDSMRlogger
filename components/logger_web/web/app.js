@@ -5344,11 +5344,11 @@ function ringEditViewOpened()
 // the ring no longer retains leaves its column or line empty. Each panel
 // has grid lines, y labels and rotated period labels; the label band reserves
 // exactly the room the slanted text needs, so nothing is cut off and no dead
-// space is left between the panels. Hovering pops up exactly one chip on the
-// energy panel, named for and riding along the bar the cursor sits on: above
-// the zero line a used bar, below it a returned one, with the period label
-// (prev. 24 months, prev. 12 months or this period). The gas panel names the
-// hovered period in its chip as well.
+// space is left between the panels. Hovering the hours and days energy panel
+// pops up one combined Import/Export chip per period (issue #77). The months
+// view instead shows one Import, Export or Gas chip per hovered month. Its
+// rows run from this month back two years, with right-aligned values (issue
+// #128).
 // The state line names the on-device API that serves the underlying ring
 // records. Everything is drawn straight from the frame's numbers, nothing
 // is interpreted. The toolbar radio group picks the presentation (see
@@ -5387,10 +5387,7 @@ const GRAPH_COLORS =
 {
   used: "#ff3b30",
   returned: "#34c759",
-  usedPrevious: "#ff9500",
-  returnedPrevious: "#8ce99a",
   gas: "#007aff",
-  gasPrevious: "#a5d8ff",
 };
 
 //-- The Months graph has its own single-hue ramps, so the Hours and Days
@@ -6119,6 +6116,37 @@ function monthsGraphSeries(records, record)
   });
 }
 
+//-- Months tooltip rows carry the calendar month of each comparison, with the
+// current month first and the previous two years below it.
+function monthsGraphTipDate(key)
+{
+  const parts = monthsTableParts(key);
+
+  return parts === null ? String(key) : parts.monthName + "-" + parts.yearLabel;
+}
+
+function monthsGraphTipLines(series, anchorKey, field, unit)
+{
+  const ordered = series.slice().sort((left, right) => left.period.steps - right.period.steps);
+  const dates = ordered.map((entry) =>
+  {
+    const key = (entry.period.steps === 0) ? anchorKey : monthsKeyBack(anchorKey, entry.period.steps);
+
+    return monthsGraphTipDate(key || anchorKey);
+  });
+  const values = ordered.map((entry) =>
+  {
+    return entry.record ? ((entry.record[field] || 0).toFixed(3) + " " + unit) : "-";
+  });
+  const labelWidth = Math.max.apply(null, dates.map((date) => date.length));
+  const valueWidth = Math.max.apply(null, values.map((value) => value.length));
+
+  return dates.map((date, index) =>
+  {
+    return date.padEnd(labelWidth) + "  " + values[index].padStart(valueWidth);
+  });
+}
+
 function monthsGraphLegendEntries(direction)
 {
   const word = (direction === "used") ? "Import" : ((direction === "returned") ? "Export" : "Gas");
@@ -6129,13 +6157,8 @@ function monthsGraphLegendEntries(direction)
   });
 }
 
-function monthsGraphTipSuffix(key)
-{
-  return (key === "previous") ? "Previous" : ((key === "twoYearsAgo") ? "TwoYearsAgo" : "");
-}
-
-//-- Shared geometry for the three bars and their hover columns. Keeping the
-// calculation in one place prevents the tooltip from riding the wrong bar.
+//-- Shared geometry for the three bars. Keeping the calculation in one place
+// keeps the drawing consistent when the group width changes.
 function monthsGraphBarGeometry(slot, centre)
 {
   //-- Three bars stay at most 24 px wide with a 2 px surface gap between
@@ -6851,15 +6874,13 @@ function drawPeriodGraph(viewId)
   updatePeriodGraphTooltip(viewId);
 }
 
-// Hover popups: separate chips per series (same chip style as the power
-// history popup). Every view reads one bar at a time: while the cursor is
-// over the energy panel it gets exactly one chip, for the bar it sits on
-// (above the zero line that bar is a used (red) bar, below it a returned
-// (green) one), riding along that bar. The months view additionally
-// splits the slot in three columns (prev. 24 months, prev. 12 months and
-// this period); the hours and days views read the hovered period's own
-// bars. Over the gas panel a chip names the hovered gas period and its m³.
-// The chips centre on their own bar and stay inside the plot.
+// Hover popups use the same chip style as the power history popup. Hours and
+// days show their combined Import/Export chip for the hovered period and a gas
+// chip over the lower panel. The months view shows one combined Import, Export
+// or Gas chip per hovered month: the title names only the direction, followed
+// by this month and the previous two years with right-aligned values. No
+// individual bar or gas line gets its own tooltip (issue #128). Chips stay
+// inside the plot.
 function updatePeriodGraphTooltip(viewId)
 {
   const graph = periodGraphs[viewId];
@@ -6876,33 +6897,15 @@ function updatePeriodGraphTooltip(viewId)
   {
     graph.tips = {};
 
-    // The months view rides six energy bars (three periods, used and
-    // returned), the other views two. The hours and days views add one
-    // combined chip (issue #77): Import and Export of the hovered period in
-    // a single chip under the right aligned period label.
+    // The months view uses one combined chip per direction and panel: each
+    // chip lists this month and the previous two years with aligned values.
+    // The hours and days views keep their two energy chips plus one combined
+    // chip (issue #77) and a single gas chip.
     const series = paired
-                   ? [["used", "tipMonthsUsed"], ["returned", "tipMonthsReturned"]]
-                   : [["used", "tipUsed"], ["returned", "tipReturned"]];
-
-    if (paired)
-    {
-      series.push(["usedPrevious", "tipMonthsUsedPrevious"],
-                  ["returnedPrevious", "tipMonthsReturnedPrevious"],
-                  ["usedTwoYearsAgo", "tipMonthsUsedTwoYearsAgo"],
-                  ["returnedTwoYearsAgo", "tipMonthsReturnedTwoYearsAgo"]);
-    }
-    else
-    {
-      series.push(["combined", "tipBoth"]);
-    }
-
-    series.push(paired ? ["gas", "tipMonthsGas"] : ["gas", "tipGas"]);
-
-    if (paired)
-    {
-      series.push(["gasPrevious", "tipMonthsGasPrevious"],
-                  ["gasTwoYearsAgo", "tipMonthsGasTwoYearsAgo"]);
-    }
+                   ? [["used", "tipMonthsUsed"], ["returned", "tipMonthsReturned"],
+                      ["gas", "tipMonthsGas"]]
+                   : [["used", "tipUsed"], ["returned", "tipReturned"],
+                      ["combined", "tipBoth"], ["gas", "tipGas"]];
 
     series.forEach((entry) =>
     {
@@ -6910,10 +6913,10 @@ function updatePeriodGraphTooltip(viewId)
       tip.className = "hoursGraphTooltip " + entry[1];
       tip.hidden = true;
 
-      //-- The combined chip carries three lines: the chip style collapses
-      // newlines otherwise, so it keeps its own pre face like the Actual
+      //-- Combined chips carry several lines: the chip style collapses
+      // newlines otherwise, so they keep their own pre face like the Actual
       // view's chip.
-      if (entry[0] === "combined")
+      if (paired || (entry[0] === "combined"))
       {
         tip.style.whiteSpace = "pre";
       }
@@ -6943,27 +6946,6 @@ function updatePeriodGraphTooltip(viewId)
   const record = layout.records[index];
   const centre = layout.plotLeft + (index + 0.5) * layout.slot;
   const monthsSeries = paired ? monthsGraphSeries(layout.allRecords, record) : null;
-  const monthsGeometry = paired ? monthsGraphBarGeometry(layout.slot, centre) : null;
-  let monthsPeriodIndex = 0;
-
-  if (paired)
-  {
-    // Split the group at the midpoints between bar centres, just as the old
-    // two-column version split at the group centre.
-    const firstCentre = monthsGeometry.leftX + monthsGeometry.barWidth / 2;
-    const secondCentre = firstCentre + monthsGeometry.barWidth + monthsGeometry.gap;
-    const thirdCentre = secondCentre + monthsGeometry.barWidth + monthsGeometry.gap;
-
-    if (graph.hoverX >= (firstCentre + secondCentre) / 2)
-    {
-      monthsPeriodIndex = 1;
-    }
-
-    if (graph.hoverX >= (secondCentre + thirdCentre) / 2)
-    {
-      monthsPeriodIndex = 2;
-    }
-  }
 
   function place(tip, top, x)
   {
@@ -6975,34 +6957,16 @@ function updatePeriodGraphTooltip(viewId)
     tip.style.top = (canvas.offsetTop + top) + "px";
   }
 
-  function monthsColumnX()
-  {
-    return monthsGeometry.leftX + monthsPeriodIndex * (monthsGeometry.barWidth + monthsGeometry.gap) +
-           monthsGeometry.barWidth / 2;
-  }
-
   if (graph.hoverY >= layout.panelSplitY)
   {
     if (paired)
     {
-      const entry = monthsSeries[monthsPeriodIndex];
+      // One gas chip per hovered month, with the current month and the two
+      // earlier years. Missing comparison records stay visible as a dash.
+      const lines = monthsGraphTipLines(monthsSeries, record.key, "gas", "m³");
 
-      // An empty comparison column has no gas line to hover.
-      if (entry.record === null)
-      {
-        return;
-      }
-
-      const period = entry.period;
-      const tipName = "gas" + monthsGraphTipSuffix(period.key);
-      const gasEff = ((typeof entry.record.gaseff === "number") &&
-                      Number.isFinite(entry.record.gaseff))
-                     ? (" · " + entry.record.gaseff.toFixed(4) + " €/m³")
-                     : "";
-
-      tips[tipName].textContent = "Gas (" + period.label + ") " +
-                                   (entry.record.gas || 0).toFixed(3) + " m³" + gasEff;
-      place(tips[tipName], layout.panelGas.y + 2, monthsColumnX());
+      tips.gas.textContent = ["Gas"].concat(lines).join("\n");
+      place(tips.gas, layout.panelGas.y + 2, centre);
       return;
     }
 
@@ -7048,32 +7012,30 @@ function updatePeriodGraphTooltip(viewId)
     return;
   }
 
-  // Months view: one chip for the hovered bar only. The geometry mirrors
-  // drawPeriodBarsMonths; above the zero line the cursor reads a used bar,
-  // below it a returned one, and the chip names its comparison period.
-  const entry = monthsSeries[monthsPeriodIndex];
-
-  if (entry.record === null)
-  {
-    return;
-  }
-
-  const period = entry.period;
-  const suffix = monthsGraphTipSuffix(period.key);
+  // Months view: one Import or Export chip per hovered month. The chip lists
+  // all three comparison periods, regardless of which bar the cursor is on.
   const isUsed = (graph.hoverY < layout.yOfEnergy(0));
-  const value = (isUsed ? entry.record.used : entry.record.returned) || 0;
-  const tipName = (isUsed ? "used" : "returned") + suffix;
-  const label = (isUsed ? "Import" : "Export") + " (" + period.label + ")";
+  const field = isUsed ? "used" : "returned";
+  const direction = isUsed ? "Import" : "Export";
+  const tip = isUsed ? tips.used : tips.returned;
+  const lines = monthsGraphTipLines(monthsSeries, record.key, field, "kWh");
 
-  tips[tipName].textContent = label + " " + value.toFixed(3) + " kWh";
+  tip.textContent = [direction].concat(lines).join("\n");
 
+  // Four lines need room for the title and three values. Ride above the
+  // tallest Import bar or below the tallest Export bar, clamped to the panel.
+  const values = monthsSeries.map((entry) => entry.record ? (entry.record[field] || 0) : 0);
+  const maxValue = Math.max.apply(null, values);
+  const chipHeight = 74;
   const chipTop = isUsed
                 ? Math.max(energy.y + 2,
-                           Math.min(layout.yOfEnergy(value) - 22, energy.y + energy.height - 22))
+                           Math.min(layout.yOfEnergy(maxValue) - chipHeight - 2,
+                                    energy.y + energy.height - chipHeight - 2))
                 : Math.max(energy.y + 2,
-                           Math.min(layout.yOfEnergy(-value) + 3, energy.y + energy.height - 22));
+                           Math.min(layout.yOfEnergy(-maxValue) + 3,
+                                    energy.y + energy.height - chipHeight - 2));
 
-  place(tips[tipName], chipTop, monthsColumnX());
+  place(tip, chipTop, centre);
 }
 
 //-- --------------------------------------------------------------------------

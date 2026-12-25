@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [138] - 25-12-2026 - 12:57
+fileVersion: [140] - 25-12-2026 - 14:32
 
-Buildnumber: 108
+Buildnumber: 110
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-25
 -->
@@ -511,14 +511,15 @@ restart, with the popup saying so.
   labels (hours `19-11 16:00`, days `Thursday 22-10`, months `November`,
   January carrying the year); the label band is sized to the slanted text,
   so nothing is cut off and no dead space survives between the panels.
-  Hovering pops up chips on the energy panel: the hours and days views
-  show one combined chip per hovered period (issue #77) — the period label
-  right aligned on the first line (`hh:mm` on hours, `dd-mm` on days) over
-  the Import and the Export value of that period — while the months view
-  keeps its per-bar chips (above the zero line a used bar, below it a
-  returned one, split per column — prev. 24 months, prev. 12 months or this
-  period); a chip for the gas m³ names the hovered period and rides over the
-  gas panel; the state line names the API the records come from
+  Hovering pops up chips on the energy and gas panels: the hours and days
+  views show one combined chip per hovered period (issue #77) — the period
+  label right aligned on the first line (`hh:mm` on hours, `dd-mm` on days)
+  over the Import and the Export value of that period. The months view shows
+  one combined chip per hovered month and direction (issue #128): the title
+  is `Import`, `Export` or `Gas`; the following rows show this month and the
+  previous two years as `<month>-<year>`, with right-aligned values from the
+  corresponding bars/lines. Missing comparison records are shown as `-`. The
+  state line names the API the records come from
   (`/api/v3/ringfile?ring=hours|days|months`). The device turns the retained
   cumulative counters into per-period differences
   (`cmd=graph&ring=<period>`, or `GET /api/v3/graph?ring=<period>`;
