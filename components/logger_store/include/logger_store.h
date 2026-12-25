@@ -419,8 +419,9 @@ typedef struct
   char firstError[96];     //-- first refusal or failure, empty when none
 } loggerStoreImportResult;
 
-//-- Imports one semicolon separated csv file from the LittleFS volume into
-//-- one meter ring (the console's populate command). The first non-blank
+//-- Imports one CSV or ringfile JSON file from the LittleFS volume into one
+//-- meter ring (the console's populate command). The input format is selected
+//-- by the .json suffix or a leading JSON object. CSV files start with the first non-blank
 //-- line names the period key ("YYMMDDHH", "YYMMDD" or "YYMM") and the value
 //-- columns. The current English quantity columns are Import T1, Import T2,
 //-- Export T1, Export T2 and Gas consumption. They contain period consumption
@@ -436,6 +437,8 @@ typedef struct
 //-- MERGE backfills the retained window, OVERWRITE clears the ring just before
 //-- the first valid data line, and UPDATE only revises stored periods. An
 //-- import that never reaches a valid data line leaves the ring untouched.
+//-- A ringfile JSON document is validated in full and its cumulative readings
+//-- and stored amounts are written directly, without the CSV telegram anchor.
 //-- The path is relative to the LittleFS mount point and may not climb out of
 //-- the volume. Returns ESP_ERR_INVALID_ARG for invalid input, ESP_ERR_NOT_FOUND
 //-- for a missing file, ESP_ERR_INVALID_STATE while the store is not running,
@@ -463,6 +466,15 @@ esp_err_t loggerStorePopulateRingByColumn(loggerMeterRing_t ring, const char* re
 //-- latest-telegram anchor and result rules as loggerStorePopulateRing() apply.
 esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, size_t length,
                                       loggerPopulateMode_t mode, loggerStoreImportResult* result);
+
+//-- Imports a complete ringfile JSON document supplied in memory through the
+//-- v3 API. The document uses the same schema and direct cumulative-reading
+//-- rules as loggerStorePopulateRing() for .json files, with a 64 KiB bound.
+//-- The caller never supplies a filesystem path; a temporary .json file is
+//-- removed after the same populate path and mode handling has finished.
+esp_err_t loggerStorePopulateRingJsonText(loggerMeterRing_t ring, const char* text, size_t length,
+                                          loggerPopulateMode_t mode,
+                                          loggerStoreImportResult* result);
 
 //-- Reads only the header line of a volume csv file and reports whether its
 //-- column names are the standard ones: the first column names the period key
@@ -526,6 +538,29 @@ esp_err_t loggerStoreRingToCsvNamed(loggerMeterRing_t ring, const char* relative
 //-- running, ESP_ERR_NO_MEM when the buffer could not be built and another
 //-- error when the walk could not complete.
 esp_err_t loggerStoreRingToCsvText(loggerMeterRing_t ring, char** outText, uint32_t* outRecords);
+
+//-- --------------------------------------------------------------------------
+//-- Json export (ring2json)
+//-- --------------------------------------------------------------------------
+
+//-- Writes the exact ringfile JSON document returned by GET /api/v3/ringfile to
+//-- the LittleFS volume as "YYMMDDhhmm-<hours|days|months>.json". The document
+//-- contains the same cumulative readings, consumption deltas, amounts, row
+//-- pins and snapshot metadata as the API response, newest period first.
+//-- outRecords (optional) receives the number of records written.
+esp_err_t loggerStoreRingToJson(loggerMeterRing_t ring, uint32_t* outRecords);
+
+//-- Same export with a caller-chosen file name. A missing ".json" suffix is
+//-- appended; empty, hidden, long and path-traversing names are refused. The
+//-- final relative name is returned through outFileName when supplied.
+esp_err_t loggerStoreRingToJsonNamed(loggerMeterRing_t ring, const char* relativePath,
+                                     uint32_t* outRecords, char* outFileName,
+                                     size_t outFileNameSize);
+
+//-- Builds the same JSON document in memory for API clients and host-side
+//-- round-trip checks. The caller releases the returned NUL-terminated buffer
+//-- with free(); it remains NULL on failure.
+esp_err_t loggerStoreRingToJsonText(loggerMeterRing_t ring, char** outText, uint32_t* outRecords);
 
 //-- Visitor of the LittleFS volume scan: called once per entry of the
 //-- volume root. "readable" reports whether the size could be read (stat);

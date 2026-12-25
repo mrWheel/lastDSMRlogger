@@ -1,10 +1,10 @@
 # lastDSMRlogger
 <!--
-fileVersion: [135] - 24-12-2026 - 22:38
+fileVersion: [138] - 25-12-2026 - 12:57
 
-Buildnumber: 105
+Buildnumber: 108
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
-Last update-date: 2026-12-24
+Last update-date: 2026-12-25
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -59,13 +59,13 @@ What the logger offers, in short — every topic is covered in its own section:
   queryable; the `tools/` scripts turn a day-ahead feed into a tariff
   document) (section 6, `dynamicPricing.md`, `how2GetTariffs.md`);
 - **Meter store and history editor** — three ring files (hours, days,
-  months) with `ring2csv` export and `populate` import, plus an in-browser
-  editor (the **Edit** view header marks it experimental) that repairs keys
-  and consumption in one durable transaction; monthly rings are resized and
-  backfilled to 37 periods without discarding retained history, and added
-  periods remain editable through the normal row rules; while the ring is
-  written its **Save** raises a *Saving in progress...* popup that lifts when
-  the save answer lands (section 6);
+  months) with `ring2csv` and exact-API-JSON `ring2json` exports and `populate`
+  import from CSV or JSON, plus an in-browser editor (the **Edit** view header
+  marks it experimental) that repairs keys and consumption in one durable
+  transaction; monthly rings are resized and backfilled to 37 periods without
+  discarding retained history, and added periods remain editable through the
+  normal row rules; while the ring is written its **Save** raises a *Saving in
+  progress...* popup that lifts when the save answer lands (section 6);
 - **On-device TFT panel** — fourteen user screens (watt bars, per-minute
   import/export history, per-phase import/export with live price boxes,
   system info and the scrolling log of **serious events only** — state
@@ -97,7 +97,7 @@ renames are not yet included in that persistent event set.
 |`main/`                           |Application entry, NVS init, Wi-Fi provisioner and recovery manager task, board bring-up, SMB share, SNTP, mDNS and the OTA upload listener |
 |`components/logger_settings/`     |Versioned NVS settings service, validation against parser profiles, data source and interval rules, telnet ini export/import |
 |`components/logger_receiver/`     |Receive task ownership of UART adapter + parser, diagnostics, RAM telegram history, power history, UART0 TX forwarding, test-data generator |
-|`components/logger_store/`        |Meter store: three LittleFS ring files (hours, days, months), snapshot task, ring2csv/populate, ring editor transactions |
+|`components/logger_store/`        |Meter store: three LittleFS ring files (hours, days, months), snapshot task, ring2csv/ring2json/populate, ring editor transactions |
 |`components/logger_events/`       |Persistent serious-event ring (`events.rfs`, 50 records), single writer task and panel notifications |
 |`components/logger_web/`          |esp_http_server: SPA assets, JSON API under `/api/v3/` and the WebSocket transport     |
 |`components/logger_tariffs/`      |Dynamic electricity tariffs: JSON validation, atomic merge, LittleFS persistence (`tariffs.dat`), aggregation, per-minute tariff calculator |
@@ -809,7 +809,7 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/raw`                           |Exact bytes of the most recently accepted telegram (`text/plain`) |
 |GET    |`/api/v3/power`                         |Realtime power frame of the newest accepted telegram (phases and total watts/amps/volts, meter time, scale ladder step, history of the newest 100 accepted total watts) |
 |GET    |`/api/v3/ringfile?ring=hours\|days\|months` |Records of one meter ring (hours by default), newest first, with cumulative readings, consumption deltas, amounts and editor row pins |
-|POST   |`/api/v3/ringfile`                      |Applies a pinned JSON consumption/amount edit body like `/api/v3/ringedit`; a binary body instead replaces the selected ring with a complete raw `.rfs` upload |
+|POST   |`/api/v3/ringfile`                      |Imports a complete `"type":"ringfile"` JSON document with overwrite semantics; any other JSON body applies pinned consumption/amount edits like `/api/v3/ringedit`; a binary body replaces the selected ring with a complete raw `.rfs` upload |
 |GET    |`/api/v3/events`                        |Complete persistent serious-event log, oldest first, with timestamp, subsystem and reason |
 |GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and network costs (`nc`) stored with the period, oldest first |
 |GET    |`/api/v3/actualgraph`                   |Rolling table of the newest ~100 accepted telegrams: delivered and returned watts per phase, held gas m³/h and sample time, oldest first |
@@ -945,7 +945,7 @@ operators.
   session is not disturbed.
 
 The console greets with the firmware version and the peer address and answers
-these commands (read-only except `populate` and `ring2csv`, which write to
+these commands (read-only except `populate`, `ring2csv` and `ring2json`, which write to
 the LittleFS volume, `filesystem delete` and `filesystem rename`, which remove
 or rename one volume file after a typed confirmation, `settings save` and
 `settings load`, which export the NVS settings to an ini file on the volume
@@ -972,7 +972,8 @@ synchronises the ring files and reboots into the setup portal):
 |`events`         |complete persistent serious-event log from `events.rfs`, oldest first (up to 50 records), with date/time, subsystem and reason; read-only |
 |`showring <ring>`|stored records of one meter ring: `month`, `days` or `hours` (hours by default; `ringfile` stays as the old synonym) |
 |`ring2csv <ring> [csv]`|writes one meter ring to the volume; the ring selector is required (exporting is a write), the csv file name is asked unless it follows the command (empty = `YYMMDDhhmm-<ring>.csv`, newest period first) (see below) |
-|`populate <ring> [mode] [file]`|imports a LittleFS csv file into one meter ring: `hours`, `days` or `months`, mode `merge` (the default), `overwrite` or `update`; the file may follow the command directly (see below) |
+|`ring2json <ring> [json]`|writes the exact `GET /api/v3/ringfile` JSON document to a `.json` file on the volume; the ring selector is required and the filename rules match `ring2csv` (empty = `YYMMDDhhmm-<ring>.json`) |
+|`populate <ring> [mode] [file]`|imports a LittleFS CSV or ringfile JSON file into one meter ring: `hours`, `days` or `months`, mode `merge` (the default), `overwrite` or `update`; the file may follow the command directly (see below) |
 |`filesystem <action> [file]`|LittleFS volume: `list` shows files with sizes, capacity and free space (the old `store` command); `delete` asks `delete what file: ` and, when the file exists, `Are you sure (N/y)?` — deleting a **live ring file** (`hours.rfs`, `days.rfs` or `months.rfs`, which the logger holds open and littlefs refuses to unlink with EBUSY) asks one more question, `Are you sure to remove this system file?`; yes releases the file in the store task, removes the ring file and its `.rfs.lck` lock file and freezes write access to that ring for one minute, so a replacement can be uploaded over the SMB share — when the freeze expires the ring reopens with its retained records, or is rebuilt empty on the empty volume and reseeded from the next telegram; anything else cancels; `rename` asks the old name, the new name and `Are you sure (N/y)?`; `show` asks `show what file` and prints its contents skipping every control character (only visible characters); the file name may follow the action directly |
 |`settings <action> [file]`|`save` asks the ini file name (empty = `YYMMDDhhmm-settings.ini`, a plain name gets the `.ini` suffix) and writes every NVS entry to the volume; `load` asks the file and stores its values back into NVS (a restart applies them); the file name may follow the action directly |
 |`sync`           |write all ring files to storage at once and restart the synchronisation interval |
@@ -1034,9 +1035,9 @@ storage partition, the device also runs an SMB2/SMB3 file server on port 445
 (mrwheel's `smb_server` component). It publishes the whole storage volume as
 the guest share `DSMRLOGGER` **read/write**: the three ring files
 `hours.rfs`, `days.rfs` and `months.rfs`, the tariff schedule `tariffs.dat`
-and the csv files are inspectable, downloadable and uploadable from any
+and the csv/json files are inspectable, downloadable and uploadable from any
 machine on the local network — which is how a `tools/getPrices.py`
-`tariffs.dat` or a populate csv reaches the device without reflashing. The
+`tariffs.dat` or a populate CSV/JSON file reaches the device without reflashing. The
 volume is small (256 KiB), so keep uploads modest. The logger's live ring
 records are still protected: littlefs refuses to unlink a file whose
 descriptor the firmware holds, so the open ring files cannot be replaced
@@ -1292,11 +1293,11 @@ later HTTP `POST` had replaced.
 ### Importing historical periods (`populate`)
 
 The console command `populate {hours|days|months}` imports historical
-periods from a semicolon separated csv file on the LittleFS volume into one
-meter ring. After the ring selector the command asks
-`input file on LittleFS (e.g. RINGmonths.csv, empty line cancels): ` for
-the input file, relative to the volume root (typically `RINGmonths.csv`);
-an empty line cancels.
+periods from a semicolon separated CSV file or a ringfile JSON file on the
+LittleFS volume into one meter ring. After the ring selector the command asks
+`input file on LittleFS (e.g. RINGmonths.csv or RINGmonths.json, empty line cancels): `
+for the input file, relative to the volume root (typically `RINGmonths.csv` or
+`RINGmonths.json`); an empty line cancels.
 
 The ring files carry a record layout marker on the volume (the tariff
 amounts moved from one per tariff — `t1`, `t2` — to one per direction of the
@@ -1311,6 +1312,19 @@ verified ring-library transaction and backfills missing monthly records to
 The tariff schedule and the import csv files on the volume are untouched.
 Export the rings with `ring2csv` before flashing a firmware that bumps the
 layout if the retained periods matter.
+
+A `.json` input uses the exact `ringfile` document produced by
+`GET /api/v3/ringfile?ring=<hours|days|months>` (or by `ring2json`). Its
+`records` entries supply the cumulative `edT1`, `edT2`, `erT1`, `erT2` and
+`gas` readings plus `ti`, `te`, `tG` and `nc`; the document's ring selector
+must match the command's ring. The complete JSON document and every record
+are validated before the first write, then those cumulative values are
+written directly through the selected merge, overwrite or update mode. The
+CSV consumption-anchor rules below apply only to CSV input. The same complete
+document can be posted to `/api/v3/ringfile?ring=<hours|days|months>` with
+`Content-Type: application/json`; that endpoint imports it with overwrite
+semantics. Complete ringfile JSON imports are bounded to 64 KiB; other JSON
+bodies retain the 20 KiB pinned-editor bound.
 
 The file starts with a header line. Its first column names the period key
 (`YYMMDDHH`, `YYMMDD` or `YYMM`). The current quantity columns contain period
@@ -1408,6 +1422,16 @@ input file on LittleFS (e.g. RINGmonths.csv, empty line cancels): 2611240735-hou
 
 73 line(s) read, 73 edit(s) written, 0 line(s) rejected, 0 refused
 ```
+
+### Exporting a ring as JSON (`ring2json`)
+
+`ring2json {hours|days|months} [json]` writes the exact JSON document returned
+by `GET /api/v3/ringfile?ring=<hours|days|months>` to the LittleFS volume. It
+uses the same cumulative readings, consumption deltas, amounts, row pins and
+snapshot metadata as the API, newest period first. The filename prompt and
+safety rules match `ring2csv`; an empty answer keeps
+`YYMMDDhhmm-<ring>.json`, and a plain name gets the `.json` suffix. The resulting
+file can be imported directly with `populate <ring> [mode] <file>.json`.
 
 Input files land on the device through the storage partition image: drop
 them into `storageImage/` — the folder the image is built from, and the
