@@ -6,9 +6,10 @@
 //-- A plain BSD-socket console task: it listens on port 23, serves exactly
 //-- one session at a time and answers a command set from the receiver,
 //-- store and settings APIs (read-only except populate (imports a LittleFS
-//-- csv file into one meter ring), ring2csv (writes one meter ring to the
-//-- volume), filesystem delete/rename (remove or rename one volume file,
-//-- each after a typed confirmation), settings save/load (export every
+//-- csv or ringfile JSON file into one meter ring), ring2csv and ring2json
+//-- (write one meter ring to the volume), filesystem delete/rename (remove or
+//-- rename one volume file, each after a typed confirmation), settings save/load
+//-- (export every
 //-- settings field as a plain ascii ini file on the volume and read one
 //-- back into NVS),
 //-- sync (commits all ring files at once), restart (first synchronises the
@@ -144,7 +145,7 @@ static const char* tag = "loggerTelnet";
 //-- Question the populate command asks for its input file; the next line
 //-- typed is taken as the file name (relative to the LittleFS mount point).
 #define TELNET_POPULATE_QUESTION                                                                   \
-  "input file on LittleFS (e.g. RINGmonths.csv, "                                                  \
+  "input file on LittleFS (e.g. RINGmonths.csv or RINGmonths.json, "                               \
   "empty line cancels): "
 
 //-- Question the populate command asks when the column names of the chosen
@@ -170,9 +171,9 @@ static volatile bool taskRunning = false;
 //-- Pending populate input: while awaiting the file name the next line is
 //-- taken as the answer instead of as a command. One session at a time, so
 //-- plain file-scope variables are enough; a fresh client resets them. The
-//-- ring2csv export awaits its csv file name the same way (empty keeps the
-//-- default YYMMDDhhmm-<name>.csv), the restart and zerocounters commands
-//-- each await a typed y/yes.
+//-- ring2csv/ring2json exports await their file name the same way (empty keeps
+//-- the default YYMMDDhhmm-<name>.csv or .json), the restart and zerocounters
+//-- commands each await a typed y/yes.
 static bool populateAwaitingFile = false;
 static loggerMeterRing_t populateRing = LOGGER_RING_HOURS;
 static loggerPopulateMode_t populateMode = LOGGER_POPULATE_MERGE;
@@ -185,6 +186,7 @@ static loggerPopulateMode_t populateMode = LOGGER_POPULATE_MERGE;
 static bool populateAwaitingColumnConfirm = false;
 static char populatePendingFile[TELNET_LINE_MAX];
 static bool exportAwaitingName = false;
+static bool exportJson = false;
 static loggerMeterRing_t exportRing = LOGGER_RING_HOURS;
 static bool restartAwaitingConfirm = false;
 
@@ -233,10 +235,10 @@ static char pendingQuestion[TELNET_LINE_MAX];
 //-- (raw for the raw telegram dump, ringfile and exit as older spellings)
 //-- so a shortened word can name them too.
 static const char* const telnetCommands[] = {
-    "help",         "status",    "version",  "telegram",   "raw",      "power",
-    "events",       "showring",  "ringfile", "filesystem", "settings", "populate",
-    "quit",         "exit",      "ring2csv", "sync",       "verbose",  "restart",
-    "zerocounters", "bucketfix", "contract", "wifi",
+    "help",    "status",       "version",   "telegram",   "raw",      "power",
+    "events",  "showring",     "ringfile",  "filesystem", "settings", "populate",
+    "quit",    "exit",         "ring2csv",  "ring2json",  "sync",     "verbose",
+    "restart", "zerocounters", "bucketfix", "contract",   "wifi",
 };
 
 //-- The option words of the commands that take them: the unique leading-part
@@ -619,6 +621,7 @@ static void printCommandList(int fd)
                      "  events\r\n"
                      "  showring {month|days|hours}\r\n"
                      "  ring2csv {month|days|hours} [csv]\r\n"
+                     "  ring2json {month|days|hours} [json]\r\n"
                      "  populate {hours|days|months} [overwrite|update] [file]\r\n"
                      "  filesystem {list|delete|rename|show} [file]\r\n"
                      "  settings {save|load} [file]\r\n"
@@ -637,57 +640,62 @@ static void printCommandList(int fd)
 static void printHelp(int fd)
 {
   telnetSendText(
-      fd, "\r\navailable commands:\r\n"
-          "  help               this command list\r\n"
-          "  status {short|long}\r\n"
-          "                     short (the default): the firmware version plus\r\n"
-          "                     reception, the P1 pins with their polarity,\r\n"
-          "                     counters, MQTT, clock, Wi-Fi and control owner;\r\n"
-          "                     long also the device state (copyright, identity,\r\n"
-          "                     firmware and toolchain versions, memory, chip,\r\n"
-          "                     flash)\r\n"
-          "  version            firmware and managed component versions\r\n"
-          "  telegram           decoded fields of the last accepted telegram\r\n"
-          "  raw                exact bytes of the last accepted telegram\r\n"
-          "  power              the realtime power frame of the newest telegram\r\n"
-          "  events             persistent serious-event log, oldest first (read-only)\r\n"
-          "  showring {month|days|hours}\r\n"
-          "                     the stored records of one meter ring (default hours)\r\n"
-          "  ring2csv {month|days|hours} [csv]\r\n"
-          "                     write one meter ring to the volume (asks the csv file\r\n"
-          "                     name unless it follows the command; empty =\r\n"
-          "                     YYMMDDhhmm-<name>.csv, newest period first)\r\n"
-          "  populate {hours|days|months} [overwrite|update] [file]\r\n"
-          "                     import a LittleFS csv file into one meter ring: merge\r\n"
-          "                     (default) fills free slots, overwrite clears the ring\r\n"
-          "                     first, update only revises stored periods; the file\r\n"
-          "                     may follow the command directly; a file whose column\r\n"
-          "                     names are not the standard consumption ones asks Continue\r\n"
-          "                     (N/y) and then takes the columns in the ring's order\r\n"
-          "  filesystem {list|delete|rename|show} [file]\r\n"
-          "                     LittleFS volume: list files with sizes, capacity\r\n"
-          "                     and free space; delete and rename ask the file\r\n"
-          "                     names (and an Are you sure (N/y) confirmation);\r\n"
-          "                     deleting a live ring file (the logger holds it\r\n"
-          "                     open) asks one more question and then removes\r\n"
-          "                     it and freezes the ring for a minute, so a\r\n"
-          "                     replacement can be uploaded;\r\n"
-          "                     show prints a file's contents skipping control\r\n"
-          "                     characters except tab, CR and LF (shown as-is);\r\n"
-          "                     the file may follow the command directly\r\n"
-          "  settings {save|load} [file]\r\n"
-          "                     save asks the ini file name (empty =\r\n"
-          "                     YYMMDDhhmm-settings.ini, a plain name gets the\r\n"
-          "                     .ini suffix) and writes every settings field as\r\n"
-          "                     plain ascii ini to the volume; load asks the\r\n"
-          "                     file and stores its values back into NVS\r\n"
-          "                     (restart to apply them)\r\n"
-          "  contract load [file]\r\n"
-          "                     read an energyContract.ini back from the volume into\r\n"
-          "                     the contract store (the SPA's contract panel has the\r\n"
-          "                     same save path); a rejected document names its\r\n"
-          "                     section, property and line\r\n"
-          "  sync               write all ring files to storage now (resets the interval)\r\n");
+      fd,
+      "\r\navailable commands:\r\n"
+      "  help               this command list\r\n"
+      "  status {short|long}\r\n"
+      "                     short (the default): the firmware version plus\r\n"
+      "                     reception, the P1 pins with their polarity,\r\n"
+      "                     counters, MQTT, clock, Wi-Fi and control owner;\r\n"
+      "                     long also the device state (copyright, identity,\r\n"
+      "                     firmware and toolchain versions, memory, chip,\r\n"
+      "                     flash)\r\n"
+      "  version            firmware and managed component versions\r\n"
+      "  telegram           decoded fields of the last accepted telegram\r\n"
+      "  raw                exact bytes of the last accepted telegram\r\n"
+      "  power              the realtime power frame of the newest telegram\r\n"
+      "  events             persistent serious-event log, oldest first (read-only)\r\n"
+      "  showring {month|days|hours}\r\n"
+      "                     the stored records of one meter ring (default hours)\r\n"
+      "  ring2csv {month|days|hours} [csv]\r\n"
+      "                     write one meter ring as csv to the volume (asks the csv\r\n"
+      "                     file name unless it follows the command; empty =\r\n"
+      "                     YYMMDDhhmm-<name>.csv, newest period first)\r\n"
+      "  ring2json {month|days|hours} [json]\r\n"
+      "                     write the exact ringfile JSON document to a .json file\r\n"
+      "                     on the volume (asks the json file name unless it follows\r\n"
+      "                     the command; empty = YYMMDDhhmm-<name>.json)\r\n"
+      "  populate {hours|days|months} [overwrite|update] [file]\r\n"
+      "                     import a LittleFS csv or ringfile json file into one meter ring;\r\n"
+      "                     merge (default) fills free slots, overwrite clears the ring\r\n"
+      "                     first, update only revises stored periods; the file\r\n"
+      "                     may follow the command directly; a CSV file whose column\r\n"
+      "                     names are not the standard consumption ones asks Continue\r\n"
+      "                     (N/y) and then takes the columns in the ring's order\r\n"
+      "  filesystem {list|delete|rename|show} [file]\r\n"
+      "                     LittleFS volume: list files with sizes, capacity\r\n"
+      "                     and free space; delete and rename ask the file\r\n"
+      "                     names (and an Are you sure (N/y) confirmation);\r\n"
+      "                     deleting a live ring file (the logger holds it\r\n"
+      "                     open) asks one more question and then removes\r\n"
+      "                     it and freezes the ring for a minute, so a\r\n"
+      "                     replacement can be uploaded;\r\n"
+      "                     show prints a file's contents skipping control\r\n"
+      "                     characters except tab, CR and LF (shown as-is);\r\n"
+      "                     the file may follow the command directly\r\n"
+      "  settings {save|load} [file]\r\n"
+      "                     save asks the ini file name (empty =\r\n"
+      "                     YYMMDDhhmm-settings.ini, a plain name gets the\r\n"
+      "                     .ini suffix) and writes every settings field as\r\n"
+      "                     plain ascii ini to the volume; load asks the\r\n"
+      "                     file and stores its values back into NVS\r\n"
+      "                     (restart to apply them)\r\n"
+      "  contract load [file]\r\n"
+      "                     read an energyContract.ini back from the volume into\r\n"
+      "                     the contract store (the SPA's contract panel has the\r\n"
+      "                     same save path); a rejected document names its\r\n"
+      "                     section, property and line\r\n"
+      "  sync               write all ring files to storage now (resets the interval)\r\n");
 
   //-- The verbose line carries the reporting level currently set, so the
   //-- command list doubles as the current setting ("verbose 2 {0,1,2,3}").
@@ -2061,8 +2069,8 @@ static void buildSettingsFileName(const char* requested, char* outName, size_t o
   }
 }
 
-//-- Runs the populate import of one csv file into the pending ring and
-//-- reports the outcome. byColumn true takes the value columns in the ring's
+//-- Runs the populate import of one CSV or ringfile JSON file into the pending
+//-- ring and reports the outcome. byColumn true takes the value columns in the ring's
 //-- own order (the operator confirmed a non-standard header), false maps them
 //-- by their names. The import runs on the console task: ring_file_store
 //-- serialises the edits against the store task on the shared handle, so the
@@ -2135,16 +2143,69 @@ static void answerExportName(int fd, const char* name)
   finalName[0] = '\0';
 
   esp_err_t outcome =
-      loggerStoreRingToCsvNamed(exportRing, name, &records, finalName, sizeof finalName);
+      exportJson
+          ? loggerStoreRingToJsonNamed(exportRing, name, &records, finalName, sizeof finalName)
+          : loggerStoreRingToCsvNamed(exportRing, name, &records, finalName, sizeof finalName);
 
   if (outcome != ESP_OK)
   {
-    telnetPrintf(fd, "ring2csv failed: %s\r\n", esp_err_to_name(outcome));
+    telnetPrintf(fd, "%s failed: %s\r\n", exportJson ? "ring2json" : "ring2csv",
+                 esp_err_to_name(outcome));
     return;
   }
 
-  telnetPrintf(fd, "wrote %" PRIu32 " record(s) to %s on the volume (newest first)\r\n", records,
-               finalName);
+  if (exportJson)
+  {
+    telnetPrintf(fd, "wrote %" PRIu32 " record(s) to %s on the volume (JSON)\r\n", records,
+                 finalName);
+  }
+  else
+  {
+    telnetPrintf(fd, "wrote %" PRIu32 " record(s) to %s on the volume (newest first)\r\n", records,
+                 finalName);
+  }
+}
+
+//-- Starts either ring export. The pending file-name answer shares the same
+//-- state machine; exportJson selects the store's JSON or CSV writer.
+static void startExport(int fd, char* arguments, bool json)
+{
+  char* cursor = (arguments != NULL) ? arguments : (char*)"";
+  char* ringText = nextArgument(&cursor);
+  loggerMeterRing_t ring = LOGGER_RING_HOURS;
+  const char* commandName = json ? "ring2json" : "ring2csv";
+
+  if (ringText == NULL)
+  {
+    telnetPrintf(fd, "usage: %s {hours|days|months} [%s file]\r\n", commandName,
+                 json ? "json" : "csv");
+    return;
+  }
+
+  if (!resolveRing(fd, ringText, &ring))
+  {
+    return;
+  }
+
+  exportRing = ring;
+  exportJson = json;
+  char* exportName = trimSpaces(cursor);
+
+  if (exportName[0] != '\0')
+  {
+    answerExportName(fd, exportName);
+    return;
+  }
+
+  exportAwaitingName = true;
+  const char* format = json ? "json" : "csv";
+  const char* extension = json ? ".json" : ".csv";
+  snprintf(pendingQuestion, sizeof pendingQuestion,
+           "new %s file name (empty = YYMMDDhhmm-%s%s): ", format, loggerStoreRingName(ring),
+           extension);
+  loggerControlConsoleSetPrompt(NULL);
+  telnetPrintf(fd, "\r\nexporting the %s ring.\r\nnew %s file name (empty = YYMMDDhhmm-%s%s): ",
+               loggerStoreRingName(ring), format, loggerStoreRingName(ring), extension);
 }
 
 //-- Answers the delete file question with a typed (or directly supplied)
@@ -2620,7 +2681,7 @@ static void handleTab(int fd, char* line, size_t* linePos)
           fileCompletion = true;
         }
       }
-      else if (strcmp(command, "ring2csv") == 0)
+      else if ((strcmp(command, "ring2csv") == 0) || (strcmp(command, "ring2json") == 0))
       {
         if (wordIndex == 1u)
         {
@@ -3342,49 +3403,13 @@ static bool handleLine(int fd, char* line)
 
     printRingFile(fd, arguments);
   }
-  else if (strcmp(command, "ring2csv") == 0)
+  else if ((strcmp(command, "ring2csv") == 0) || (strcmp(command, "ring2json") == 0))
   {
-    //-- The first word picks the ring (no default: exporting is a write),
-    //-- the optional rest names the csv file (empty keeps the default
-    //-- YYMMDDhhmm-<name>.csv, stamped with the wall clock at export time,
-    //-- a plain name gets the .csv suffix); without it the command asks.
-    //-- The export lands at the volume root newest period first, ready for
-    //-- the SMB share and a populate re-import.
-    char* cursor = (arguments != NULL) ? arguments : (char*)"";
-    char* ringText = nextArgument(&cursor);
-    loggerMeterRing_t ring = LOGGER_RING_HOURS;
+    startExport(fd, arguments, strcmp(command, "ring2json") == 0);
 
-    if (ringText == NULL)
+    if (exportAwaitingName)
     {
-      telnetPrintf(fd, "usage: ring2csv {hours|days|months} [csv file]\r\n");
-    }
-    else if (!resolveRing(fd, ringText, &ring))
-    {
-      //-- resolveRing reported the unknown or ambiguous ring.
-    }
-    else
-    {
-      exportRing = ring;
-      char* csvName = trimSpaces(cursor);
-
-      if (csvName[0] != '\0')
-      {
-        answerExportName(fd, csvName);
-      }
-      else
-      {
-        exportAwaitingName = true;
-
-        //-- The question replaces the prompt: an event line landing while the
-        //-- question waits must not re-print a prompt below the answer.
-        snprintf(pendingQuestion, sizeof pendingQuestion,
-                 "new csv file name (empty = YYMMDDhhmm-%s.csv): ", loggerStoreRingName(ring));
-        loggerControlConsoleSetPrompt(NULL);
-        telnetPrintf(
-            fd, "\r\nexporting the %s ring.\r\nnew csv file name (empty = YYMMDDhhmm-%s.csv): ",
-            loggerStoreRingName(ring), loggerStoreRingName(ring));
-        return true; //-- the file name replaces the next prompt
-      }
+      return true; //-- the file name replaces the next prompt
     }
   }
   else if (strcmp(command, "sync") == 0)

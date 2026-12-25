@@ -58,6 +58,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <float.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdarg.h>
@@ -69,6 +70,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cJSON.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_littlefs.h"
@@ -3162,6 +3164,7 @@ typedef struct
   loggerPopulateMode_t mode;
   bool byColumn;
   bool consumptionFormat;
+  bool jsonFormat;
   loggerMeterRecord anchor;
   loggerStoreImportResult* result;
   SemaphoreHandle_t done;
@@ -4372,6 +4375,318 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
   return outcome;
 }
 
+//-- --------------------------------------------------------------------------
+//-- Ringfile JSON import
+//-- --------------------------------------------------------------------------
+
+#define STORE_JSON_MAX_BYTES (64u * 1024u)
+
+typedef struct
+{
+  uint64_t timeStamp;
+  uint32_t order;
+  loggerMeterRecord record;
+  char keyText[16];
+} JsonImportRow;
+
+static int jsonImportRowCompare(const void* left, const void* right)
+{
+  const JsonImportRow* a = (const JsonImportRow*)left;
+  const JsonImportRow* b = (const JsonImportRow*)right;
+
+  if (a->timeStamp < b->timeStamp)
+  {
+    return -1;
+  }
+
+  if (a->timeStamp > b->timeStamp)
+  {
+    return 1;
+  }
+
+  return (a->order > b->order) - (a->order < b->order);
+}
+
+static bool jsonImportNumber(const cJSON* object, const char* name, float* outValue)
+{
+  const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, name);
+
+  if (!cJSON_IsNumber(item) || !isfinite(item->valuedouble) || (item->valuedouble > FLT_MAX) ||
+      (item->valuedouble < -FLT_MAX))
+  {
+    return false;
+  }
+
+  *outValue = (float)item->valuedouble;
+  return isfinite(*outValue);
+}
+
+static bool jsonImportRow(loggerMeterRing_t ring, const cJSON* record, uint32_t order,
+                          JsonImportRow* outRow)
+{
+  if (!cJSON_IsObject(record))
+  {
+    return false;
+  }
+
+  const cJSON* keyItem = cJSON_GetObjectItemCaseSensitive(record, "key");
+
+  if (!cJSON_IsNumber(keyItem) || !isfinite(keyItem->valuedouble) || (keyItem->valuedouble < 0.0) ||
+      (keyItem->valuedouble > 99999999.0) || (floor(keyItem->valuedouble) != keyItem->valuedouble))
+  {
+    return false;
+  }
+
+  const uint64_t key = (uint64_t)keyItem->valuedouble;
+  uint64_t timeStamp = 0u;
+
+  if (!editorKeyToTimeStamp(ring, key, &timeStamp))
+  {
+    return false;
+  }
+
+  static const char* const readingNames[LOGGER_STORE_EDITOR_CHANNELS] = {"edT1", "edT2", "erT1",
+                                                                         "erT2", "gas"};
+  float readings[LOGGER_STORE_EDITOR_CHANNELS];
+
+  for (uint32_t channel = 0u; channel < LOGGER_STORE_EDITOR_CHANNELS; channel++)
+  {
+    if (!jsonImportNumber(record, readingNames[channel], &readings[channel]))
+    {
+      return false;
+    }
+
+    *editorChannelField(&outRow->record, channel) = editorRound3(readings[channel]);
+  }
+
+  if (!jsonImportNumber(record, "ti", &outRow->record.tariffAmountImportEuro) ||
+      !jsonImportNumber(record, "te", &outRow->record.tariffAmountExportEuro) ||
+      !jsonImportNumber(record, "tG", &outRow->record.tariffAmountGasEuro) ||
+      !jsonImportNumber(record, "nc", &outRow->record.networkCostsEuro))
+  {
+    return false;
+  }
+
+  outRow->record.tariffAmountImportEuro = editorRound2(outRow->record.tariffAmountImportEuro);
+  outRow->record.tariffAmountExportEuro = editorRound2(outRow->record.tariffAmountExportEuro);
+  outRow->record.tariffAmountGasEuro = editorRound2(outRow->record.tariffAmountGasEuro);
+  outRow->record.networkCostsEuro = editorRound2(outRow->record.networkCostsEuro);
+  outRow->timeStamp = timeStamp;
+  outRow->order = order;
+
+  const int keyWidth = (ring == LOGGER_RING_HOURS) ? 8 : ((ring == LOGGER_RING_DAYS) ? 6 : 4);
+  snprintf(outRow->keyText, sizeof outRow->keyText, "%0*" PRIu64, keyWidth, key);
+  return true;
+}
+
+static esp_err_t importJsonRingFile(loggerMeterRing_t ring, const char* relativePath,
+                                    loggerPopulateMode_t mode, loggerStoreImportResult* result)
+{
+  char path[STORE_IMPORT_PATH_BYTES];
+  snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
+
+  FILE* file = NULL;
+  char* text = NULL;
+  cJSON* root = NULL;
+  JsonImportRow* rows = NULL;
+  esp_err_t outcome = ESP_OK;
+  long fileLength = 0;
+
+  file = fopen(path, "rb");
+
+  if (file == NULL)
+  {
+    snprintf(result->firstError, sizeof result->firstError, "cannot open '%.60s' (errno %d)",
+             relativePath, errno);
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  if ((fseek(file, 0, SEEK_END) != 0) || ((fileLength = ftell(file)) <= 0))
+  {
+    outcome = ESP_ERR_INVALID_SIZE;
+    snprintf(result->firstError, sizeof result->firstError, "JSON document is empty or unreadable");
+    goto cleanup;
+  }
+
+  if ((unsigned long)fileLength > STORE_JSON_MAX_BYTES)
+  {
+    outcome = ESP_ERR_INVALID_SIZE;
+    snprintf(result->firstError, sizeof result->firstError, "JSON document exceeds %u bytes",
+             (unsigned)STORE_JSON_MAX_BYTES);
+    goto cleanup;
+  }
+
+  rewind(file);
+  text = storeAllocateZeroed((size_t)fileLength + 1u, sizeof *text);
+
+  if (text == NULL)
+  {
+    outcome = ESP_ERR_NO_MEM;
+    snprintf(result->firstError, sizeof result->firstError, "out of memory for the JSON document");
+    goto cleanup;
+  }
+
+  const size_t readCount = fread(text, 1u, (size_t)fileLength, file);
+
+  if ((readCount != (size_t)fileLength) || (ferror(file) != 0))
+  {
+    outcome = ESP_FAIL;
+    snprintf(result->firstError, sizeof result->firstError, "could not read the JSON document");
+    goto cleanup;
+  }
+
+  if (memchr(text, '\0', (size_t)fileLength) != NULL)
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError, "JSON document contains a NUL byte");
+    goto cleanup;
+  }
+
+  root = cJSON_Parse(text);
+
+  if ((root == NULL) || !cJSON_IsObject(root))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError, "invalid JSON document");
+    goto cleanup;
+  }
+
+  const cJSON* type = cJSON_GetObjectItemCaseSensitive(root, "type");
+  const cJSON* ringName = cJSON_GetObjectItemCaseSensitive(root, "ring");
+  loggerMeterRing_t documentRing = LOGGER_RING_HOURS;
+
+  if (!cJSON_IsString(type) || (strcmp(type->valuestring, "ringfile") != 0) ||
+      !cJSON_IsString(ringName) || !loggerStoreRingFromName(ringName->valuestring, &documentRing) ||
+      (documentRing != ring))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError,
+             "JSON document is not a ringfile for the selected %s ring", loggerStoreRingName(ring));
+    goto cleanup;
+  }
+
+  const cJSON* records = cJSON_GetObjectItemCaseSensitive(root, "records");
+
+  if (!cJSON_IsArray(records))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError, "JSON ringfile has no records array");
+    goto cleanup;
+  }
+
+  const int arrayCount = cJSON_GetArraySize(records);
+
+  if ((arrayCount <= 0) || ((uint32_t)arrayCount > STORE_IMPORT_MAX_ROWS))
+  {
+    outcome = ESP_ERR_INVALID_SIZE;
+    snprintf(result->firstError, sizeof result->firstError,
+             "JSON ringfile must contain 1..%u records", (unsigned)STORE_IMPORT_MAX_ROWS);
+    goto cleanup;
+  }
+
+  const cJSON* countItem = cJSON_GetObjectItemCaseSensitive(root, "count");
+
+  if ((countItem != NULL) &&
+      (!cJSON_IsNumber(countItem) || (countItem->valuedouble != (double)arrayCount)))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError,
+             "JSON ringfile count does not match its records array");
+    goto cleanup;
+  }
+
+  const cJSON* available = cJSON_GetObjectItemCaseSensitive(root, "available");
+
+  if ((available != NULL) && (!cJSON_IsBool(available) || !cJSON_IsTrue(available)))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError, "JSON ringfile is not available");
+    goto cleanup;
+  }
+
+  rows = storeAllocateZeroed((size_t)arrayCount, sizeof *rows);
+
+  if (rows == NULL)
+  {
+    outcome = ESP_ERR_NO_MEM;
+    snprintf(result->firstError, sizeof result->firstError, "out of memory for the JSON rows");
+    goto cleanup;
+  }
+
+  uint32_t rowCount = 0u;
+  const cJSON* record = NULL;
+
+  cJSON_ArrayForEach(record, records)
+  {
+    result->rowsRead++;
+    JsonImportRow row;
+    memset(&row, 0, sizeof row);
+
+    if (!jsonImportRow(ring, record, rowCount, &row))
+    {
+      result->rowsRejected++;
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "record %lu rejected: invalid key or value", (unsigned long)result->rowsRead);
+      goto cleanup;
+    }
+
+    rows[rowCount++] = row;
+  }
+
+  if (rowCount == 0u)
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError, "JSON ringfile has no valid records");
+    goto cleanup;
+  }
+
+  qsort(rows, rowCount, sizeof *rows, jsonImportRowCompare);
+  bool ringCleared = false;
+
+  for (uint32_t index = 0u; index < rowCount; index++)
+  {
+    const esp_err_t cleared = ensureImportRingCleared(ring, mode, &ringCleared, result);
+
+    if (cleared != ESP_OK)
+    {
+      outcome = cleared;
+      goto cleanup;
+    }
+
+    (void)storeImportedRow(ring, rows[index].timeStamp, &rows[index].record, rows[index].keyText,
+                           mode, result);
+  }
+
+  const esp_err_t synced = ringFileSync(rings[ring].handle);
+
+  if (synced != ESP_OK)
+  {
+    outcome = synced;
+    snprintf(result->firstError, sizeof result->firstError, "could not synchronize: %s",
+             importErrName(synced));
+    goto cleanup;
+  }
+
+  LOGGER_LOGI(tag,
+              "populate %s ring from %s (%s): %lu record(s) read, %lu written, %lu rejected, "
+              "%lu refused",
+              rings[ring].name, path, populateModeName(mode), (unsigned long)result->rowsRead,
+              (unsigned long)result->bucketsWritten, (unsigned long)result->rowsRejected,
+              (unsigned long)result->bucketsRefused);
+
+cleanup:
+  if (file != NULL)
+  {
+    fclose(file);
+  }
+
+  free(text);
+  free(rows);
+  cJSON_Delete(root);
+  return outcome;
+}
+
 //-- The import drives ring_file_store (LittleFS writes included), and the
 //-- component asks every driving task for at least 8 KB of stack on top of
 //-- its own locals: the console task (8 KB total) overflowed when it ran
@@ -4411,7 +4726,11 @@ static void importRingTask(void* argument)
     return;
   }
 
-  if (job->consumptionFormat)
+  if (job->jsonFormat)
+  {
+    job->outcome = importJsonRingFile(job->ring, job->relativePath, job->mode, job->result);
+  }
+  else if (job->consumptionFormat)
   {
     job->outcome = importConsumptionRingFile(job->ring, job->relativePath, job->mode, job->byColumn,
                                              &job->anchor, job->result);
@@ -4424,6 +4743,42 @@ static void importRingTask(void* argument)
   storeReleaseLocks();
   xSemaphoreGive(job->done);
   vTaskDelete(NULL);
+}
+
+//-- Selects JSON import by the .json suffix or by a leading JSON object,
+//-- while keeping extension-less and legacy CSV files on their existing path.
+static bool importJsonFormat(const char* relativePath)
+{
+  if ((relativePath == NULL) || (relativePath[0] == '\0'))
+  {
+    return false;
+  }
+
+  const size_t length = strlen(relativePath);
+
+  if ((length >= 5u) && (strcasecmp(relativePath + length - 5u, ".json") == 0))
+  {
+    return true;
+  }
+
+  char path[STORE_IMPORT_PATH_BYTES];
+  snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
+  FILE* file = fopen(path, "rb");
+
+  if (file == NULL)
+  {
+    return false;
+  }
+
+  int character = 0;
+
+  do
+  {
+    character = fgetc(file);
+  } while ((character != EOF) && isspace((unsigned char)character));
+
+  fclose(file);
+  return character == '{';
 }
 
 //-- Shared body of the two populate entry points: byColumn false selects the
@@ -4468,7 +4823,8 @@ static esp_err_t populateRingCommon(loggerMeterRing_t ring, const char* relative
   job.relativePath = relativePath;
   job.mode = mode;
   job.byColumn = byColumn;
-  job.consumptionFormat = byColumn || csvHeaderUsesConsumption(relativePath);
+  job.jsonFormat = importJsonFormat(relativePath);
+  job.consumptionFormat = !job.jsonFormat && (byColumn || csvHeaderUsesConsumption(relativePath));
   job.result = result;
   job.done = done;
   job.outcome = ESP_FAIL;
@@ -4502,8 +4858,9 @@ esp_err_t loggerStorePopulateRingByColumn(loggerMeterRing_t ring, const char* re
   return populateRingCommon(ring, relativePath, mode, true, result);
 }
 
-esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, size_t length,
-                                      loggerPopulateMode_t mode, loggerStoreImportResult* result)
+static esp_err_t populateRingTextCommon(loggerMeterRing_t ring, const char* text, size_t length,
+                                        loggerPopulateMode_t mode, loggerStoreImportResult* result,
+                                        bool json)
 {
   if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (text == NULL) ||
       (result == NULL) || (mode < LOGGER_POPULATE_MERGE) || (mode >= LOGGER_POPULATE_COUNT))
@@ -4512,16 +4869,20 @@ esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, 
   }
 
   memset(result, 0, sizeof *result);
+  const char* formatName = json ? "JSON" : "CSV";
+  const size_t maximum = json ? STORE_JSON_MAX_BYTES : STORE_IMPORT_TEXT_MAX_BYTES;
 
-  if ((length == 0u) || (length > STORE_IMPORT_TEXT_MAX_BYTES))
+  if ((length == 0u) || (length > maximum))
   {
-    snprintf(result->firstError, sizeof result->firstError, "the CSV body is empty or too large");
+    snprintf(result->firstError, sizeof result->firstError, "the %s body is empty or too large",
+             formatName);
     return ESP_ERR_INVALID_SIZE;
   }
 
   if (memchr(text, '\0', length) != NULL)
   {
-    snprintf(result->firstError, sizeof result->firstError, "the CSV body contains a NUL byte");
+    snprintf(result->firstError, sizeof result->firstError, "the %s body contains a NUL byte",
+             formatName);
     return ESP_ERR_INVALID_ARG;
   }
 
@@ -4538,9 +4899,10 @@ esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, 
     csvTextSequence++;
   }
 
+  const char* extension = json ? ".json" : ".csv";
   char relativeName[80];
-  snprintf(relativeName, sizeof relativeName, ".api-v3-%" PRIu32 "-%s.csv", csvTextSequence,
-           loggerStoreRingName(ring));
+  snprintf(relativeName, sizeof relativeName, ".api-v3-%" PRIu32 "-%s%s", csvTextSequence,
+           loggerStoreRingName(ring), extension);
 
   char path[STORE_IMPORT_PATH_BYTES];
   snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativeName);
@@ -4549,7 +4911,7 @@ esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, 
   if (file == NULL)
   {
     snprintf(result->firstError, sizeof result->firstError,
-             "could not create the temporary CSV (errno %d)", errno);
+             "could not create the temporary %s (errno %d)", formatName, errno);
     return ESP_FAIL;
   }
 
@@ -4560,13 +4922,27 @@ esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, 
   if ((written != length) || (flushResult != 0) || (closeResult != 0))
   {
     (void)unlink(path);
-    snprintf(result->firstError, sizeof result->firstError, "could not write the temporary CSV");
+    snprintf(result->firstError, sizeof result->firstError, "could not write the temporary %s",
+             formatName);
     return ESP_FAIL;
   }
 
   const esp_err_t outcome = populateRingCommon(ring, relativeName, mode, false, result);
   (void)unlink(path);
   return outcome;
+}
+
+esp_err_t loggerStorePopulateRingText(loggerMeterRing_t ring, const char* text, size_t length,
+                                      loggerPopulateMode_t mode, loggerStoreImportResult* result)
+{
+  return populateRingTextCommon(ring, text, length, mode, result, false);
+}
+
+esp_err_t loggerStorePopulateRingJsonText(loggerMeterRing_t ring, const char* text, size_t length,
+                                          loggerPopulateMode_t mode,
+                                          loggerStoreImportResult* result)
+{
+  return populateRingTextCommon(ring, text, length, mode, result, true);
 }
 
 esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStandard)
@@ -4596,6 +4972,13 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
   if (file == NULL)
   {
     return ESP_ERR_NOT_FOUND;
+  }
+
+  if (importJsonFormat(relativePath))
+  {
+    fclose(file);
+    *outStandard = true;
+    return ESP_OK;
   }
 
   esp_err_t outcome = ESP_ERR_INVALID_ARG;
@@ -4659,11 +5042,12 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
 //-- the walk can never commit more records than that.
 #define STORE_EXPORT_MAX_RECORDS 80u
 
-//-- Default csv name of a ring2csv export: the wall-clock stamp YYMMDDhhmm
-//-- of the export moment plus the ring selector ("2611240730-hours.csv"),
-//-- so consecutive exports of one ring never overwrite each other on the
-//-- volume. A wall clock that never synchronised stamps all digits zero.
-static void exportDefaultName(loggerMeterRing_t ring, char* outName, size_t outSize)
+//-- Default export name: the wall-clock stamp YYMMDDhhmm of the export moment
+//-- plus the ring selector and the requested extension ("2611240730-hours.csv"
+//-- or "2611240730-hours.json"), so consecutive exports never overwrite each
+//-- other on the volume. A wall clock that never synchronised stamps zeros.
+static void exportDefaultName(loggerMeterRing_t ring, const char* extension, char* outName,
+                              size_t outSize)
 {
   char stamp[16] = "0000000000";
   time_t now = time(NULL);
@@ -4674,7 +5058,7 @@ static void exportDefaultName(loggerMeterRing_t ring, char* outName, size_t outS
     strftime(stamp, sizeof stamp, "%y%m%d%H%M", &brokenTime);
   }
 
-  snprintf(outName, outSize, "%s-%s.csv", stamp, loggerStoreRingName(ring));
+  snprintf(outName, outSize, "%s-%s%s", stamp, loggerStoreRingName(ring), extension);
 }
 
 //-- The export walks the complete logical ring newest first, including the
@@ -4758,7 +5142,7 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
       //-- the modest buffer keeps the mount-point concatenation provably
       //-- safe against the path size.
       char defaultName[64];
-      exportDefaultName(ring, defaultName, sizeof defaultName);
+      exportDefaultName(ring, ".csv", defaultName, sizeof defaultName);
       snprintf(path, sizeof path, STORE_MOUNT_POINT "/%s", defaultName);
     }
 
@@ -4815,12 +5199,176 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
   return ESP_OK;
 }
 
+//-- Writes one JSON string token with the same escaping as the web API.
+static void writeJsonString(FILE* file, const char* value)
+{
+  fputc('"', file);
+
+  for (const char* cursor = value; *cursor != '\0'; cursor++)
+  {
+    const char character = *cursor;
+
+    if ((character == '"') || (character == '\\'))
+    {
+      fprintf(file, "\\%c", character);
+    }
+    else if ((unsigned char)character < 0x20u)
+    {
+      fprintf(file, "\\u%04X", (unsigned)(unsigned char)character);
+    }
+    else
+    {
+      fputc((unsigned char)character, file);
+    }
+  }
+
+  fputc('"', file);
+}
+
+//-- Renders the ringfile document shared by the telnet export and the API.
+//-- The field order, numeric precision and row order deliberately match
+//-- appendRingFileJson() in logger_web.c byte for byte.
+static void writeRingFileJson(FILE* file, loggerMeterRing_t ring, const loggerStoreEditorMeta* meta,
+                              const loggerStoreEditorRecord* rows, uint32_t count, bool available)
+{
+  static const char* const consumptionNames[LOGGER_STORE_EDITOR_CHANNELS] = {"edT1", "edT2", "erT1",
+                                                                             "erT2", "gas"};
+
+  fprintf(file, "{\"type\":\"ringfile\",\"ring\":\"%s\",\"records\":[", loggerStoreRingName(ring));
+
+  for (uint32_t index = 0u; index < count; index++)
+  {
+    const loggerStoreEditorRecord* row = &rows[index];
+    const loggerStoreEditorRecord* older = ((index + 1u) < count) ? &rows[index + 1u] : NULL;
+    const loggerMeterRecord* record = &row->record;
+
+    fprintf(file,
+            "%s{\"key\":%" PRIu64 ",\"edT1\":%.3f,\"edT2\":%.3f,\"erT1\":%.3f,\"erT2\":%.3f,"
+            "\"gas\":%.3f,\"ti\":%.2f,\"te\":%.2f,\"tG\":%.2f,\"nc\":%.2f",
+            (index == 0u) ? "" : ",", row->key, record->energyDeliveredTariff1Kwh,
+            record->energyDeliveredTariff2Kwh, record->energyReturnedTariff1Kwh,
+            record->energyReturnedTariff2Kwh, record->gasDeliveredM3,
+            record->tariffAmountImportEuro, record->tariffAmountExportEuro,
+            record->tariffAmountGasEuro, record->networkCostsEuro);
+    fprintf(file, ",\"index\":%" PRIu32 ",\"checksum\":%" PRIu32 ",\"staged\":%s,\"locked\":%s",
+            index, row->checksum, row->staged ? "true" : "false", row->locked ? "true" : "false");
+    fputs(",\"consumption\":{", file);
+
+    for (uint32_t channel = 0u; channel < LOGGER_STORE_EDITOR_CHANNELS; channel++)
+    {
+      const float value =
+          (older != NULL) ? exportConsumptionDelta(record, &older->record, channel) : 0.0f;
+      fprintf(file, "%s\"%s\":%.3f", (channel > 0u) ? "," : "", consumptionNames[channel],
+              (double)value);
+    }
+
+    fprintf(file,
+            "},\"amounts\":{\"ti\":%.2f,\"te\":%.2f,\"tg\":%.2f},\"network\":%.2f,"
+            "\"hasBaseline\":%s}",
+            (double)record->tariffAmountImportEuro, (double)record->tariffAmountExportEuro,
+            (double)record->tariffAmountGasEuro, (double)record->networkCostsEuro,
+            (older != NULL) ? "true" : "false");
+  }
+
+  fprintf(file,
+          "],\"available\":%s,\"count\":%" PRIu32 ",\"newestKey\":%" PRIu64 ",\"capacity\":%" PRIu32
+          ",\"clockSynced\":%s,\"openPeriodKey\":%" PRIu64 ",\"anchorOk\":%s,\"anchorProblem\":",
+          available ? "true" : "false", meta->count, (count > 0u) ? rows[0].key : 0u,
+          meta->capacity, meta->clockSynced ? "true" : "false", meta->openPeriodKey,
+          meta->anchorOk ? "true" : "false");
+  writeJsonString(file, meta->anchorProblem);
+  fputc('}', file);
+}
+
+//-- Snapshots one ring and writes its JSON document to a caller stream or a
+//-- newly named volume file. The snapshot takes the store access lock itself;
+//-- the export task must not hold that lock while calling this function.
+static esp_err_t exportRingJsonFile(loggerMeterRing_t ring, FILE* file, const char* relativeName,
+                                    uint32_t* outRecords)
+{
+  MeterRing* active = &rings[ring];
+
+  if (active->handle == NULL)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  loggerStoreEditorRecord* rows = storeAllocateZeroed(LOGGER_STORE_EDITOR_MAX_EDITS, sizeof *rows);
+
+  if (rows == NULL)
+  {
+    return ESP_ERR_NO_MEM;
+  }
+
+  loggerStoreEditorMeta meta;
+  memset(&meta, 0, sizeof meta);
+  uint32_t count = 0u;
+  esp_err_t outcome =
+      loggerStoreEditorSnapshot(ring, &meta, rows, LOGGER_STORE_EDITOR_MAX_EDITS, &count);
+
+  if (outcome != ESP_OK)
+  {
+    free(rows);
+    return outcome;
+  }
+
+  const bool ownFile = (file == NULL);
+  char path[STORE_IMPORT_PATH_BYTES];
+  path[0] = '\0';
+
+  if (ownFile)
+  {
+    if (relativeName != NULL)
+    {
+      snprintf(path, sizeof path, STORE_MOUNT_POINT "/%s", relativeName);
+    }
+    else
+    {
+      char defaultName[64];
+      exportDefaultName(ring, ".json", defaultName, sizeof defaultName);
+      snprintf(path, sizeof path, STORE_MOUNT_POINT "/%s", defaultName);
+    }
+
+    file = fopen(path, "w");
+
+    if (file == NULL)
+    {
+      LOGGER_LOGW(tag, "ring2json could not open %s: errno %d", path, errno);
+      free(rows);
+      return ESP_FAIL;
+    }
+  }
+
+  writeRingFileJson(file, ring, &meta, rows, count, true);
+  bool writeFailed = (ferror(file) != 0);
+
+  if (ownFile && (fclose(file) != 0))
+  {
+    writeFailed = true;
+  }
+
+  if (!writeFailed)
+  {
+    if (outRecords != NULL)
+    {
+      *outRecords = count;
+    }
+
+    LOGGER_LOGI(tag, "ring2json wrote %" PRIu32 " record(s) of the %s ring to %s", count,
+                active->name, ownFile ? path : "memory");
+  }
+
+  free(rows);
+  return writeFailed ? ESP_FAIL : ESP_OK;
+}
+
 typedef struct
 {
   loggerMeterRing_t ring;
   FILE* file;
   const char* relativeName;
   bool newestFirst;
+  bool jsonFormat;
   uint32_t* outRecords;
   SemaphoreHandle_t done;
   esp_err_t outcome;
@@ -4830,19 +5378,28 @@ static void exportRingTask(void* argument)
 {
   ExportJob* job = (ExportJob*)argument;
 
-  //-- The export walk rides the shared handle: keep it off a handle an
-  //-- editor Save is closing for its rename swap.
-  if (!storeTakeAccess(pdMS_TO_TICKS(60000)))
+  if (job->jsonFormat)
   {
-    job->outcome = ESP_ERR_INVALID_STATE;
-    xSemaphoreGive(job->done);
-    vTaskDelete(NULL);
-    return;
+    //-- The JSON snapshot takes the access lock itself.
+    job->outcome = exportRingJsonFile(job->ring, job->file, job->relativeName, job->outRecords);
+  }
+  else
+  {
+    //-- The CSV export walk rides the shared handle: keep it off a handle an
+    //-- editor Save is closing for its rename swap.
+    if (!storeTakeAccess(pdMS_TO_TICKS(60000)))
+    {
+      job->outcome = ESP_ERR_INVALID_STATE;
+      xSemaphoreGive(job->done);
+      vTaskDelete(NULL);
+      return;
+    }
+
+    job->outcome =
+        exportRingFile(job->ring, job->file, job->relativeName, job->newestFirst, job->outRecords);
+    storeReleaseAccess();
   }
 
-  job->outcome =
-      exportRingFile(job->ring, job->file, job->relativeName, job->newestFirst, job->outRecords);
-  storeReleaseAccess();
   xSemaphoreGive(job->done);
   vTaskDelete(NULL);
 }
@@ -4851,7 +5408,7 @@ static void exportRingTask(void* argument)
 //-- component asks for a generous stack for any task driving the ring
 //-- cursor) while the calling task waits on the semaphore.
 static esp_err_t runExportJob(loggerMeterRing_t ring, FILE* file, const char* relativeName,
-                              bool newestFirst, uint32_t* outRecords)
+                              bool newestFirst, bool jsonFormat, uint32_t* outRecords)
 {
   SemaphoreHandle_t done = xSemaphoreCreateBinary();
 
@@ -4865,6 +5422,7 @@ static esp_err_t runExportJob(loggerMeterRing_t ring, FILE* file, const char* re
   job.file = file;
   job.relativeName = relativeName;
   job.newestFirst = newestFirst;
+  job.jsonFormat = jsonFormat;
   job.outRecords = outRecords;
   job.done = done;
   job.outcome = ESP_FAIL;
@@ -4883,22 +5441,25 @@ static esp_err_t runExportJob(loggerMeterRing_t ring, FILE* file, const char* re
   return job.outcome;
 }
 
-//-- Accepted volume name of a ring2csv export: a plain file name at the
-//-- volume root, never empty, never hidden, never climbing out of the
-//-- volume. A missing ".csv" suffix is appended so every export stays a csv
-//-- the populate command will accept. The final name lands in outName.
-static bool exportNameUsable(const char* requested, char* outName, size_t outSize)
+//-- Accepted volume name of an export: a plain file name at the volume root,
+//-- never empty, never hidden, never climbing out of the volume. A missing
+//-- requested suffix is appended so the populate command recognises the format.
+//-- The final name lands in outName.
+static bool exportNameUsable(const char* requested, const char* extension, char* outName,
+                             size_t outSize)
 {
-  if ((requested == NULL) || (outName == NULL) || (outSize == 0u) || (requested[0] == '\0') ||
-      (requested[0] == '.') || (strchr(requested, '/') != NULL) ||
+  if ((requested == NULL) || (extension == NULL) || (outName == NULL) || (outSize == 0u) ||
+      (requested[0] == '\0') || (requested[0] == '.') || (strchr(requested, '/') != NULL) ||
       (strchr(requested, '\\') != NULL) || (strstr(requested, "..") != NULL))
   {
     return false;
   }
 
-  size_t length = strlen(requested);
+  const size_t extensionLength = strlen(extension);
+  const size_t length = strlen(requested);
 
-  if ((length >= 4u) && (strcasecmp(requested + length - 4u, ".csv") == 0))
+  if ((length >= extensionLength) &&
+      (strcasecmp(requested + length - extensionLength, extension) == 0))
   {
     if (length >= outSize)
     {
@@ -4909,12 +5470,12 @@ static bool exportNameUsable(const char* requested, char* outName, size_t outSiz
   }
   else
   {
-    if ((length + 4u) >= outSize)
+    if ((length + extensionLength) >= outSize)
     {
       return false;
     }
 
-    snprintf(outName, outSize, "%s.csv", requested);
+    snprintf(outName, outSize, "%s%s", requested, extension);
   }
 
   return true;
@@ -4952,7 +5513,7 @@ esp_err_t loggerStoreRingToCsvNamed(loggerMeterRing_t ring, const char* relative
 
   if ((relativePath != NULL) && (relativePath[0] != '\0'))
   {
-    if (!exportNameUsable(relativePath, name, sizeof name))
+    if (!exportNameUsable(relativePath, ".csv", name, sizeof name))
     {
       return ESP_ERR_INVALID_ARG;
     }
@@ -4961,7 +5522,7 @@ esp_err_t loggerStoreRingToCsvNamed(loggerMeterRing_t ring, const char* relative
   {
     //-- Default export name: the wall-clock stamp plus the ring selector,
     //-- so exports land side by side instead of overwriting one file.
-    exportDefaultName(ring, name, sizeof name);
+    exportDefaultName(ring, ".csv", name, sizeof name);
   }
 
   if ((outFileName != NULL) && (outFileNameSize > 0u))
@@ -4971,7 +5532,7 @@ esp_err_t loggerStoreRingToCsvNamed(loggerMeterRing_t ring, const char* relative
 
   //-- The volume file is written newest period first (the console's ring2csv
   //-- spelling); the import accepts either order.
-  return runExportJob(ring, NULL, name, true, outRecords);
+  return runExportJob(ring, NULL, name, true, false, outRecords);
 }
 
 esp_err_t loggerStoreRingToCsvText(loggerMeterRing_t ring, char** outText, uint32_t* outRecords)
@@ -5006,9 +5567,110 @@ esp_err_t loggerStoreRingToCsvText(loggerMeterRing_t ring, char** outText, uint3
 
   //-- The download keeps its historic oldest-first row order (the volume
   //-- export prints newest first).
-  esp_err_t outcome = runExportJob(ring, stream, NULL, false, outRecords);
+  esp_err_t outcome = runExportJob(ring, stream, NULL, false, false, outRecords);
   bool writeFailed = (ferror(stream) != 0);
   fclose(stream);
+
+  if ((outcome != ESP_OK) || writeFailed || (text == NULL))
+  {
+    free(text);
+    return (outcome != ESP_OK) ? outcome : ESP_ERR_NO_MEM;
+  }
+
+  *outText = text;
+  return ESP_OK;
+}
+
+//-- --------------------------------------------------------------------------
+//-- Json export (ring2json)
+//-- --------------------------------------------------------------------------
+
+esp_err_t loggerStoreRingToJson(loggerMeterRing_t ring, uint32_t* outRecords)
+{
+  return loggerStoreRingToJsonNamed(ring, NULL, outRecords, NULL, 0u);
+}
+
+esp_err_t loggerStoreRingToJsonNamed(loggerMeterRing_t ring, const char* relativePath,
+                                     uint32_t* outRecords, char* outFileName,
+                                     size_t outFileNameSize)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (outFileName != NULL)
+  {
+    outFileName[0] = '\0';
+  }
+
+  if (outRecords != NULL)
+  {
+    *outRecords = 0u;
+  }
+
+  if (rings[ring].handle == NULL)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  char name[STORE_IMPORT_PATH_BYTES];
+
+  if ((relativePath != NULL) && (relativePath[0] != '\0'))
+  {
+    if (!exportNameUsable(relativePath, ".json", name, sizeof name))
+    {
+      return ESP_ERR_INVALID_ARG;
+    }
+  }
+  else
+  {
+    exportDefaultName(ring, ".json", name, sizeof name);
+  }
+
+  if ((outFileName != NULL) && (outFileNameSize > 0u))
+  {
+    snprintf(outFileName, outFileNameSize, "%s", name);
+  }
+
+  return runExportJob(ring, NULL, name, true, true, outRecords);
+}
+
+esp_err_t loggerStoreRingToJsonText(loggerMeterRing_t ring, char** outText, uint32_t* outRecords)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (outText == NULL))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  *outText = NULL;
+
+  if (outRecords != NULL)
+  {
+    *outRecords = 0u;
+  }
+
+  if (rings[ring].handle == NULL)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  char* text = NULL;
+  size_t textLength = 0u;
+  FILE* stream = open_memstream(&text, &textLength);
+
+  if (stream == NULL)
+  {
+    return ESP_ERR_NO_MEM;
+  }
+
+  esp_err_t outcome = runExportJob(ring, stream, NULL, false, true, outRecords);
+  bool writeFailed = (ferror(stream) != 0);
+
+  if (fclose(stream) != 0)
+  {
+    writeFailed = true;
+  }
 
   if ((outcome != ESP_OK) || writeFailed || (text == NULL))
   {

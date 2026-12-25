@@ -144,6 +144,10 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- few kilobytes, the bound leaves headroom above it and above any
 //-- capacity the rings may grow to.
 #define WEB_RINGUPLOAD_BODY_MAX (16u * 1024u)
+//-- A complete ringfile JSON document may be much larger than the pinned
+//-- editor request. The store's JSON importer accepts at most 64 KiB; use
+//-- the same bound for the HTTP JSON import path.
+#define WEB_RINGFILE_BODY_MAX (64u * 1024u)
 
 //-- Result codes from the ring library up from this value (its documented
 //-- error base) are storage trouble: the editor answers those as 500.
@@ -3004,7 +3008,7 @@ static bool ringEditReadNumber(const cJSON* object, const char* name, float* out
   return true;
 }
 
-static esp_err_t handleRingEditPost(httpd_req_t* req)
+static esp_err_t handleRingEditPostBounded(httpd_req_t* req, size_t bodyLimit)
 {
   int contentLength = req->content_len;
 
@@ -3013,7 +3017,7 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
     return sendError(req, 400, "missing JSON body");
   }
 
-  if ((size_t)contentLength > WEB_RINGEDIT_BODY_MAX)
+  if ((size_t)contentLength > bodyLimit)
   {
     return sendError(req, 400, "the request exceeds the editor bound");
   }
@@ -3043,12 +3047,65 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
   body[contentLength] = '\0';
 
   cJSON* root = cJSON_Parse(body);
-  free(body);
 
   if (root == NULL)
   {
+    free(body);
     return sendError(req, 400, "malformed JSON body");
   }
+
+  //-- A complete ringfile document is an import, not a pinned editor save.
+  //-- Keep the existing pinned-edit path for bodies without this type tag.
+  const cJSON* documentType = cJSON_GetObjectItemCaseSensitive(root, "type");
+
+  if (cJSON_IsString(documentType) && (strcmp(documentType->valuestring, "ringfile") == 0))
+  {
+    loggerMeterRing_t documentRing = LOGGER_RING_HOURS;
+    const cJSON* documentRingItem = cJSON_GetObjectItemCaseSensitive(root, "ring");
+    const char* query = strchr(req->uri, '?');
+    loggerMeterRing_t queryRing = documentRing;
+
+    if (!cJSON_IsString(documentRingItem) ||
+        !loggerStoreRingFromName(documentRingItem->valuestring, &documentRing) ||
+        ((query != NULL) &&
+         (!ringFromParameters(query + 1, &queryRing) || (queryRing != documentRing))))
+    {
+      free(body);
+      cJSON_Delete(root);
+      return sendError(req, 400, "the ringfile document needs a valid ring matching ?ring=");
+    }
+
+    loggerStoreImportResult importResult;
+    memset(&importResult, 0, sizeof importResult);
+    const esp_err_t importOutcome = loggerStorePopulateRingJsonText(
+        documentRing, body, (size_t)contentLength, LOGGER_POPULATE_OVERWRITE, &importResult);
+    free(body);
+    cJSON_Delete(root);
+
+    if (importOutcome != ESP_OK)
+    {
+      const char* reason = (importResult.firstError[0] != '\0') ? importResult.firstError
+                                                                : "the ringfile import was refused";
+      LOGGER_LOGW(tag, "ringfile JSON import refused (%s ring): %s",
+                  loggerStoreRingName(documentRing), reason);
+      return sendRingEditError(req, importOutcome, reason);
+    }
+
+    char reply[160];
+    snprintf(reply, sizeof reply,
+             "{\"ok\":true,\"type\":\"ringfile\",\"ring\":\"%s\",\"records\":%" PRIu32 "}",
+             loggerStoreRingName(documentRing), importResult.rowsRead);
+    return sendJson(req, reply);
+  }
+
+  if ((size_t)contentLength > WEB_RINGEDIT_BODY_MAX)
+  {
+    free(body);
+    cJSON_Delete(root);
+    return sendError(req, 400, "the request exceeds the editor bound");
+  }
+
+  free(body);
 
   esp_err_t refusal = ESP_OK;
   const char* reason = "the request was refused";
@@ -3261,14 +3318,21 @@ static esp_err_t handleRingEditPost(httpd_req_t* req)
   return sendJson(req, "{\"ok\":true}");
 }
 
+static esp_err_t handleRingEditPost(httpd_req_t* req)
+{
+  return handleRingEditPostBounded(req, WEB_RINGEDIT_BODY_MAX);
+}
+
 //-- ------------------------------------------------------------------------
 //-- v3 API: ring file upload (the complete-file replacement, issue #93)
 //-- ------------------------------------------------------------------------
 
-//-- A JSON body applies the pinned consumption/amount edits exposed by the
-//-- ring-file GET, using the same store transaction as the editor POST. A
-//-- binary body instead replaces one ring file with an uploaded complete
-//-- copy: the raw request body is the whole .rfs file as another device's
+//-- A complete JSON ringfile document is imported as a full ring through the
+//-- JSON populate path (overwrite). Any other JSON body applies the pinned
+//-- consumption/amount edits exposed by the ring-file GET, using the same store
+//-- transaction as the editor POST. A binary body instead replaces one ring
+//-- file with an uploaded complete copy: the raw request body is the whole .rfs
+//-- file as another device's
 //-- volume carries it, and ?ring= names the ring file to replace. The store
 //-- task validates raw bytes as a ring of the selected schema and publishes
 //-- them as one transaction; the answer names the ring and its record count.
@@ -3293,7 +3357,7 @@ static esp_err_t handleRingUploadPost(httpd_req_t* req)
 
   if (jsonBody)
   {
-    return handleRingEditPost(req);
+    return handleRingEditPostBounded(req, WEB_RINGFILE_BODY_MAX);
   }
 
   if (contentLength > WEB_RINGUPLOAD_BODY_MAX)
