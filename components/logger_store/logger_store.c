@@ -728,6 +728,10 @@ static float networkCostsForRing(loggerMeterRing_t ring, float monthlyEuro, uint
 //-- Ring file life cycle
 //-- --------------------------------------------------------------------------
 
+//-- Backfills missing monthly periods after a capacity change or the first
+//-- snapshot. The definition is below the calendar-key helpers.
+static esp_err_t supplementMonthsRing(MeterRing* ring, ringFileHandle_t* handle);
+
 //-- Opens one ring read-write: created empty on first boot, reopened with
 //-- its retained records after that, always buffered with a one-record
 //-- staging buffer. False when the ring could not be opened.
@@ -799,35 +803,76 @@ static bool openMeterRing(MeterRing* ring)
                 ring->path, info.schemaId, info.count, info.capacity);
   }
 
-  //-- A ring file keeps the capacity it was created with in its header, so
-  //-- a ring whose configured capacity grew would silently stay on the old
-  //-- table. Rebuild such a file empty once (the console's populate command
-  //-- fills it again) instead of ignoring the new capacity.
+  //-- A ring file keeps the capacity it was created with in its header. The
+  //-- monthly ring is resized through the component's verified transaction so
+  //-- the retained history survives the 25-to-37-record migration; the other
+  //-- rings keep the established empty-rebuild migration path.
   if ((info.capacity != 0u) && (info.capacity != ring->maxRecords))
   {
-    LOGGER_LOGW(tag,
-                "ring file %s was built for %" PRIu32 " records but the ring now retains %" PRIu32
-                ": rebuilding it empty (re-run populate to fill it)",
-                ring->path, info.capacity, ring->maxRecords);
-    ringFileClose(handle);
-    (void)unlink(ring->path);
-    (void)ringFileBreakStaleLock(ring->path);
-    handle = NULL;
+    if (ring == &rings[LOGGER_RING_MONTHS])
+    {
+      LOGGER_LOGI(tag, "resizing ring file %s from %" PRIu32 " to %" PRIu32 " records", ring->path,
+                  info.capacity, ring->maxRecords);
+      result = ringFileResize(handle, ring->maxRecords);
 
-    result = ringFileCreate(ring->path, &config, &handle);
+      if (result == ESP_OK)
+      {
+        result = ringFileGetInfo(handle, &info);
+      }
+
+      if ((result != ESP_OK) || (info.capacity != ring->maxRecords))
+      {
+        LOGGER_LOGE(tag, "could not resize ring file %s: %s", ring->path,
+                    (result == ESP_OK) ? "capacity mismatch" : esp_err_to_name(result));
+        loggerEventsLog("littlefs", "%s resize failed", ring->name);
+        ringFileClose(handle);
+        return false;
+      }
+
+      LOGGER_LOGI(tag, "ring file %s resized: %" PRIu32 " of %" PRIu32 " records retained",
+                  ring->path, info.count, info.capacity);
+    }
+    else
+    {
+      LOGGER_LOGW(tag,
+                  "ring file %s was built for %" PRIu32 " records but the ring now retains %" PRIu32
+                  ": rebuilding it empty (re-run populate to fill it)",
+                  ring->path, info.capacity, ring->maxRecords);
+      ringFileClose(handle);
+      (void)unlink(ring->path);
+      (void)ringFileBreakStaleLock(ring->path);
+      handle = NULL;
+
+      result = ringFileCreate(ring->path, &config, &handle);
+
+      if (result != ESP_OK)
+      {
+        LOGGER_LOGE(tag, "could not rebuild ring file %s: %s", ring->path, esp_err_to_name(result));
+        loggerEventsLog("littlefs", "%s rebuild failed: %s", ring->name, esp_err_to_name(result));
+        return false;
+      }
+
+      if (ringFileGetInfo(handle, &info) == ESP_OK)
+      {
+        LOGGER_LOGI(tag,
+                    "ring file %s rebuilt: file type '%s', %" PRIu32 " of %" PRIu32
+                    " records retained",
+                    ring->path, info.schemaId, info.count, info.capacity);
+      }
+    }
+  }
+
+  if (ring == &rings[LOGGER_RING_MONTHS])
+  {
+    result = supplementMonthsRing(ring, handle);
 
     if (result != ESP_OK)
     {
-      LOGGER_LOGE(tag, "could not rebuild ring file %s: %s", ring->path, esp_err_to_name(result));
-      loggerEventsLog("littlefs", "%s rebuild failed: %s", ring->name, esp_err_to_name(result));
-      return false;
-    }
-
-    if (ringFileGetInfo(handle, &info) == ESP_OK)
-    {
-      LOGGER_LOGI(
-          tag, "ring file %s rebuilt: file type '%s', %" PRIu32 " of %" PRIu32 " records retained",
-          ring->path, info.schemaId, info.count, info.capacity);
+      //-- A damaged key sequence or a transient write failure must not take
+      //-- the meter store down. The retained records stay available and the
+      //-- next snapshot retries the backfill.
+      LOGGER_LOGW(tag, "months ring backfill incomplete: %s; retained records kept",
+                  esp_err_to_name(result));
     }
   }
 
@@ -1715,6 +1760,196 @@ static esp_err_t editorWalkRing(loggerMeterRing_t ring, MeterRingEntry* entries,
   }
 
   return ESP_OK;
+}
+
+//-- A monthly ring can be shorter than its capacity after the 25-to-37
+//-- migration, after an import, or immediately after the first snapshot.
+//-- Add the missing calendar periods without changing any retained payload.
+//-- Each missing period inherits the readings of the nearest older retained
+//-- period (or the oldest retained period at the tail), so its calculated use
+//-- is zero and an existing period keeps its original difference to the next
+//-- retained period. Energy amounts start at zero; the fixed network amount
+//-- of the baseline month is retained for the synthetic monthly record.
+static esp_err_t supplementMonthsRing(MeterRing* ring, ringFileHandle_t* handle)
+{
+  ringFileInfo_t info;
+  esp_err_t result = ringFileGetInfo(handle, &info);
+
+  if (result != ESP_OK)
+  {
+    return result;
+  }
+
+  //-- An empty ring gets its first real reading before it is backfilled;
+  //-- copying a zero or a stale payload into 37 months would invent history.
+  if ((info.count == 0u) || (info.count >= info.capacity))
+  {
+    return ESP_OK;
+  }
+
+  if (info.capacity != ring->maxRecords)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  const uint32_t capacity = info.capacity;
+  MeterRingEntry* existing = storeAllocateZeroed(capacity, sizeof *existing);
+  bool* present = storeAllocateZeroed(capacity, sizeof *present);
+  uint32_t* source = storeAllocateZeroed(capacity, sizeof *source);
+  uint64_t* expectedKeys = storeAllocateZeroed(capacity, sizeof *expectedKeys);
+  esp_err_t outcome = ESP_ERR_NO_MEM;
+
+  if ((existing == NULL) || (present == NULL) || (source == NULL) || (expectedKeys == NULL))
+  {
+    goto cleanup;
+  }
+
+  MeterRingEntry entry;
+  ringFileIterator_t iterator;
+  memset(&entry, 0, sizeof entry);
+  memset(&iterator, 0, sizeof iterator);
+
+  uint32_t count = 0u;
+  result = ringFileIteratorBegin(handle, &iterator, RING_FILE_ITER_NEWEST, NULL, &entry);
+
+  if (result == RING_FILE_STORE_ERR_RING_EMPTY)
+  {
+    outcome = ESP_OK;
+    goto cleanup;
+  }
+
+  while (result == ESP_OK)
+  {
+    if (count >= capacity)
+    {
+      outcome = ESP_ERR_INVALID_SIZE;
+      goto cleanup;
+    }
+
+    existing[count++] = entry;
+    result = ringFileIteratorPrevious(handle, &iterator, &entry);
+  }
+
+  if ((result != RING_FILE_STORE_ERR_ITER_END) || (count == 0u) || (count >= capacity))
+  {
+    outcome = (result == RING_FILE_STORE_ERR_ITER_END) ? ESP_OK : result;
+    goto cleanup;
+  }
+
+  char anchorProblem[128];
+  const uint64_t anchorKey = existing[0].keys.usedKey % ring->centuryModulus;
+
+  if (!editorExpectedSequence(LOGGER_RING_MONTHS, anchorKey, capacity, expectedKeys, anchorProblem,
+                              sizeof anchorProblem))
+  {
+    LOGGER_LOGW(tag, "months backfill anchor rejected: %s", anchorProblem);
+    outcome = ESP_ERR_INVALID_STATE;
+    goto cleanup;
+  }
+
+  //-- Map the retained keys onto the expected newest-first calendar sequence.
+  //-- Gaps are allowed, but duplicates, reordered keys and unknown keys are
+  //-- left for the editor's explicit repair instead of being overwritten here.
+  uint32_t nextPosition = 0u;
+
+  for (uint32_t index = 0u; index < count; index++)
+  {
+    const uint64_t key = existing[index].keys.usedKey % ring->centuryModulus;
+    uint32_t position = nextPosition;
+
+    while ((position < capacity) && (expectedKeys[position] != key))
+    {
+      position++;
+    }
+
+    if (position >= capacity)
+    {
+      outcome = ESP_ERR_INVALID_STATE;
+      goto cleanup;
+    }
+
+    present[position] = true;
+    source[position] = index;
+    nextPosition = position + 1u;
+  }
+
+  uint32_t added = 0u;
+
+  for (uint32_t position = 0u; position < capacity; position++)
+  {
+    if (present[position])
+    {
+      continue;
+    }
+
+    uint64_t timeStamp = 0u;
+
+    if (!editorKeyToTimeStamp(LOGGER_RING_MONTHS, expectedKeys[position], &timeStamp))
+    {
+      outcome = ESP_ERR_INVALID_ARG;
+      goto cleanup;
+    }
+
+    //-- Recheck the key immediately before writing. This keeps the operation
+    //-- idempotent if a staged record became visible during the walk.
+    const uint64_t usedKey = (20ULL * ring->centuryModulus) + expectedKeys[position];
+    MeterRingEntry stored;
+    result = ringFileReadByKey(handle, usedKey, &stored);
+
+    if (result == ESP_OK)
+    {
+      continue;
+    }
+
+    if (result != RING_FILE_STORE_ERR_KEY_NOT_FOUND)
+    {
+      outcome = result;
+      goto cleanup;
+    }
+
+    uint32_t older = position + 1u;
+
+    while ((older < capacity) && !present[older])
+    {
+      older++;
+    }
+
+    const loggerMeterRecord* baseline =
+        (older < capacity) ? &existing[source[older]].meter : &existing[count - 1u].meter;
+    loggerMeterRecord record = *baseline;
+
+    record.tariffAmountImportEuro = 0.0f;
+    record.tariffAmountExportEuro = 0.0f;
+    record.tariffAmountGasEuro = 0.0f;
+
+    result = ringFileEdit(handle, timeStamp, &record);
+
+    if (result != ESP_OK)
+    {
+      outcome = result;
+      goto cleanup;
+    }
+
+    added++;
+  }
+
+  result = ringFileGetInfo(handle, &info);
+
+  if ((result != ESP_OK) || (info.count != capacity))
+  {
+    outcome = (result == ESP_OK) ? ESP_ERR_INVALID_STATE : result;
+    goto cleanup;
+  }
+
+  LOGGER_LOGI(tag, "months ring backfilled: %" PRIu32 " missing record(s) added", added);
+  outcome = ESP_OK;
+
+cleanup:
+  free(existing);
+  free(present);
+  free(source);
+  free(expectedKeys);
+  return outcome;
 }
 
 esp_err_t loggerStoreEditorSnapshot(loggerMeterRing_t ring, loggerStoreEditorMeta* outMeta,
@@ -4968,6 +5203,18 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
       LOGGER_LOGW(tag, "%s ring record for key %" PRIu64 " refused: %s", rings[ring].name, ringKey,
                   esp_err_to_name(result));
       loggerEventsLog("littlefs", "%s ring write failed", rings[ring].name);
+    }
+    else if (ring == LOGGER_RING_MONTHS)
+    {
+      //-- A newly created ring is empty at open time. Once its first real
+      //-- reading exists, fill the older periods from that reading as the
+      //-- baseline; later snapshots see a full ring and return immediately.
+      esp_err_t backfillResult = supplementMonthsRing(&rings[ring], rings[ring].handle);
+
+      if (backfillResult != ESP_OK)
+      {
+        LOGGER_LOGI(tag, "months ring backfill deferred: %s", esp_err_to_name(backfillResult));
+      }
     }
 
     if (ring == LOGGER_RING_HOURS)
