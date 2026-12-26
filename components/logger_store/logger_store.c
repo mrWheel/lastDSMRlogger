@@ -81,7 +81,9 @@
 #include "freertos/task.h"
 #include "logger_control.h"
 #include "logger_events.h"
+#include "logger_json_guard.h"
 #include "logger_receiver.h"
+#include "logger_snapshot_guard.h"
 #include "logger_settings.h"
 #include "ring_file_store.h"
 
@@ -4543,6 +4545,13 @@ static esp_err_t importJsonRingFile(loggerMeterRing_t ring, const char* relative
     goto cleanup;
   }
 
+  if (!loggerJsonGuardValidate(text, (size_t)fileLength, result->firstError,
+                               sizeof result->firstError))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    goto cleanup;
+  }
+
   root = cJSON_Parse(text);
 
   if ((root == NULL) || !cJSON_IsObject(root))
@@ -6011,10 +6020,10 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
   bool refusedByNegative = false;
   bool telegramSeen = readLatestMeterCounters(&record, &tariffIndicator, &refusedByNegative);
 
-  //-- A telegram publishing a negative counter is not a P1 reading: the
-  //-- snapshot is postponed and the rings keep their previous values until
-  //-- a sound telegram arrives (the reader already named the OBIS).
-  if (refusedByNegative)
+  //-- No retained telegram means there is no sound counter record to store.
+  //-- Postpone before settings, upserts and months backfill can write zeros.
+  //-- A negative counter is refused by the reader for the same reason.
+  if (!loggerStoreSnapshotAllowed(telegramSeen, refusedByNegative))
   {
     return false;
   }

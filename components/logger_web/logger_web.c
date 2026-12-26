@@ -53,6 +53,7 @@
 #include "logger_control.h"
 #include "logger_contract.h"
 #include "logger_events.h"
+#include "logger_json_guard.h"
 #include "logger_mqtt.h"
 #include "logger_pricing.h"
 #include "logger_receiver.h"
@@ -3045,6 +3046,14 @@ static esp_err_t handleRingEditPostBounded(httpd_req_t* req, size_t bodyLimit)
   }
 
   body[contentLength] = '\0';
+
+  char jsonReason[160] = "";
+
+  if (!loggerJsonGuardValidate(body, (size_t)contentLength, jsonReason, sizeof jsonReason))
+  {
+    free(body);
+    return sendError(req, 400, jsonReason);
+  }
 
   cJSON* root = cJSON_Parse(body);
 

@@ -2,7 +2,7 @@
 # Date: 2026-11-22 · Build: 2
 
 idf_component_register(
-  SRCS "logger_store.c"
+  SRCS "logger_store.c" "logger_json_guard.c"
   INCLUDE_DIRS "include"
   REQUIRES ring_file_store littlefs logger_receiver logger_settings logger_control logger_events
            espressif__cjson
