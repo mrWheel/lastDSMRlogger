@@ -526,9 +526,21 @@ esp_err_t loggerStoreRingToCsvNamed(loggerMeterRing_t ring, const char* relative
                                     uint32_t* outRecords, char* outFileName,
                                     size_t outFileNameSize);
 
+//-- Writer of one bounded CSV chunk. The callback runs after the ring snapshot
+//-- has been released, so a slow network client never holds the store lock.
+typedef esp_err_t (*loggerStoreCsvChunkWriter)(const char* data, size_t length, void* userData);
+
+//-- Streams the API's oldest-first consumption CSV without building the whole
+//-- document in memory. The ring walk takes a consistent snapshot in
+//-- PSRAM-preferred memory, releases the access lock, and then calls writer
+//-- with bounded chunks. outRecords receives the snapshot count on success.
+esp_err_t loggerStoreRingCsvStream(loggerMeterRing_t ring, loggerStoreCsvChunkWriter writer,
+                                   void* userData, uint32_t* outRecords);
+
 //-- Same consumption csv content as the "YYMMDDhhmm-<hours|days|months>.csv"
-//-- export file, built in memory instead of written to the volume (the API's
-//-- csv download of one ring): header line first, one line per retained record,
+//-- export file, built in memory instead of written to the volume. This is the
+//-- legacy in-memory helper; the HTTP API uses loggerStoreRingCsvStream.
+//-- Header line first, one line per retained record,
 //-- oldest period first (the ring2csv volume file prints newest first; the
 //-- import accepts either order), formatted otherwise exactly like the file. *outText receives a
 //-- heap-allocated NUL-terminated buffer that the caller releases with

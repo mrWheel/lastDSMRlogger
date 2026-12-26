@@ -74,6 +74,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_littlefs.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -5032,6 +5033,28 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
 //-- Csv export (ring2csv)
 //-- --------------------------------------------------------------------------
 
+//-- Report the memory state at the point of failure. The internal and external
+//-- heaps are deliberately separate: a large PSRAM allocation does not make a
+//-- contiguous internal block available to a task stack or a stdio buffer.
+static void logCsvExportFailure(const char* operation, loggerMeterRing_t ring, size_t requested,
+                                uint32_t records, esp_err_t error, int errorNumber)
+{
+  const uint64_t uptimeMs = (uint64_t)(esp_timer_get_time() / 1000);
+
+  LOGGER_LOGE(tag,
+              "CSV export failed: operation=%s ring=%s requested=%lu records=%" PRIu32
+              " freeInternal=%lu largestInternal=%lu minInternal=%lu freePsram=%lu "
+              "largestPsram=%lu minPsram=%lu uptimeMs=%" PRIu64 " error=%s errno=%d",
+              operation, loggerStoreRingName(ring), (unsigned long)requested, records,
+              (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+              (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+              (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+              (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+              (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+              (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM), uptimeMs,
+              esp_err_to_name(error), errorNumber);
+}
+
 //-- The export walks and writes through ring_file_store and LittleFS just
 //-- like the import, so it runs on a one-shot task; its stack is wider than
 //-- the import's because the entry array below rides on it.
@@ -5041,6 +5064,8 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
 //-- The retained window is bounded by the largest ring capacity (hours);
 //-- the walk can never commit more records than that.
 #define STORE_EXPORT_MAX_RECORDS 80u
+#define STORE_EXPORT_LINE_BYTES 512u
+#define STORE_EXPORT_CHUNK_BYTES 1024u
 
 //-- Default export name: the wall-clock stamp YYMMDDhhmm of the export moment
 //-- plus the ring selector and the requested extension ("2611240730-hours.csv"
@@ -5063,8 +5088,9 @@ static void exportDefaultName(loggerMeterRing_t ring, const char* extension, cha
 
 //-- The export walks the complete logical ring newest first, including the
 //-- staged row and corrupt keys, and writes period consumption rather than
-//-- cumulative readings. The caller may hand an already open stream (the
-//-- in-memory csv text of the API); with file NULL the volume file is opened
+//-- cumulative readings. The caller may hand an already open stream (for
+//-- example the legacy in-memory compatibility export); with file NULL the
+//-- volume file is opened
 //-- and closed here like the console's ring2csv always did: relativeName names
 //-- it at the volume root (already validated by the caller; NULL keeps the
 //-- default YYMMDDhhmm-<name>.csv) and newestFirst picks newest period first,
@@ -5096,6 +5122,118 @@ static const char* exportKeyName(loggerMeterRing_t ring)
   return (ring == LOGGER_RING_DAYS) ? "YYMMDD" : "YYMM";
 }
 
+//-- Format one row exactly like the established fprintf-based CSV writer. A
+//-- bounded line buffer makes an oversized value an error instead of silently
+//-- truncating a download.
+static esp_err_t exportFormatCsvLine(loggerMeterRing_t ring, const MeterRingEntry* entries,
+                                     uint32_t collected, uint32_t logicalIndex, char* buffer,
+                                     size_t bufferSize, size_t* outLength)
+{
+  MeterRing* active = &rings[ring];
+  const MeterRingEntry* record = &entries[logicalIndex];
+  const MeterRingEntry* olderEntry =
+      ((logicalIndex + 1u) < collected) ? &entries[logicalIndex + 1u] : NULL;
+  const loggerMeterRecord* meter = &record->meter;
+  const loggerMeterRecord* older = (olderEntry != NULL) ? &olderEntry->meter : NULL;
+  const uint64_t key = record->keys.usedKey % active->centuryModulus;
+  const int keyWidth = (ring == LOGGER_RING_HOURS) ? 8 : ((ring == LOGGER_RING_DAYS) ? 6 : 4);
+  const int length =
+      snprintf(buffer, bufferSize, "%0*" PRIu64 ";%.3f;%.3f;%.3f;%.3f;%.3f;%.2f;%.2f;%.2f;%.2f\r\n",
+               keyWidth, key, exportConsumptionDelta(meter, older, 0u),
+               exportConsumptionDelta(meter, older, 1u), exportConsumptionDelta(meter, older, 2u),
+               exportConsumptionDelta(meter, older, 3u), exportConsumptionDelta(meter, older, 4u),
+               meter->tariffAmountImportEuro, meter->tariffAmountExportEuro,
+               meter->tariffAmountGasEuro, meter->networkCostsEuro);
+
+  if ((length < 0) || ((size_t)length >= bufferSize))
+  {
+    return ESP_ERR_INVALID_SIZE;
+  }
+
+  *outLength = (size_t)length;
+  return ESP_OK;
+}
+
+//-- Append to a bounded output chunk and flush it before it can grow. The
+//-- HTTP download therefore uses bounded memory instead of a whole CSV buffer.
+static esp_err_t exportAppendChunk(char* chunk, size_t* chunkLength, const char* data,
+                                   size_t length, loggerStoreCsvChunkWriter writer, void* userData)
+{
+  while (length > 0u)
+  {
+    const size_t available = STORE_EXPORT_CHUNK_BYTES - *chunkLength;
+    const size_t copy = (length < available) ? length : available;
+    memcpy(chunk + *chunkLength, data, copy);
+    *chunkLength += copy;
+    data += copy;
+    length -= copy;
+
+    if (*chunkLength == STORE_EXPORT_CHUNK_BYTES)
+    {
+      const esp_err_t outcome = writer(chunk, *chunkLength, userData);
+
+      if (outcome != ESP_OK)
+      {
+        return outcome;
+      }
+
+      *chunkLength = 0u;
+    }
+  }
+
+  return ESP_OK;
+}
+
+//-- Write the header and all snapshot rows through one bounded chunk path.
+//-- The row order and numeric formatting match the established ring2csv output.
+static esp_err_t exportWriteCsvEntries(loggerMeterRing_t ring, const MeterRingEntry* entries,
+                                       uint32_t collected, bool newestFirst,
+                                       loggerStoreCsvChunkWriter writer, void* userData)
+{
+  char chunk[STORE_EXPORT_CHUNK_BYTES];
+  size_t chunkLength = 0u;
+  char line[STORE_EXPORT_LINE_BYTES];
+  size_t lineLength = 0u;
+  const int headerLength =
+      snprintf(line, sizeof line,
+               "%s;Import T1;Import T2;Export T1;Export T2;Gas consumption;ti;te;tg;nc\r\n",
+               exportKeyName(ring));
+
+  if ((headerLength < 0) || ((size_t)headerLength >= sizeof line))
+  {
+    return ESP_ERR_INVALID_SIZE;
+  }
+
+  esp_err_t outcome =
+      exportAppendChunk(chunk, &chunkLength, line, (size_t)headerLength, writer, userData);
+
+  if (outcome != ESP_OK)
+  {
+    return outcome;
+  }
+
+  for (uint32_t index = 0u; index < collected; index++)
+  {
+    const uint32_t logicalIndex = newestFirst ? index : (collected - 1u - index);
+    outcome =
+        exportFormatCsvLine(ring, entries, collected, logicalIndex, line, sizeof line, &lineLength);
+
+    if (outcome != ESP_OK)
+    {
+      return outcome;
+    }
+
+    outcome = exportAppendChunk(chunk, &chunkLength, line, lineLength, writer, userData);
+
+    if (outcome != ESP_OK)
+    {
+      return outcome;
+    }
+  }
+
+  return (chunkLength > 0u) ? writer(chunk, chunkLength, userData) : ESP_OK;
+}
+
 static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* relativeName,
                                 bool newestFirst, uint32_t* outRecords)
 {
@@ -5112,6 +5250,10 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
 
   if (entries == NULL)
   {
+    const int errorNumber = errno;
+    logCsvExportFailure("allocate ring snapshot", ring,
+                        (size_t)STORE_EXPORT_MAX_RECORDS * sizeof *entries,
+                        STORE_EXPORT_MAX_RECORDS, ESP_ERR_NO_MEM, errorNumber);
     return ESP_ERR_NO_MEM;
   }
 
@@ -5122,6 +5264,8 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
 
   if (result != ESP_OK)
   {
+    const int errorNumber = errno;
+    logCsvExportFailure("walk ring snapshot", ring, 0u, collected, result, errorNumber);
     free(entries);
     return result;
   }
@@ -5150,7 +5294,9 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
 
     if (file == NULL)
     {
-      LOGGER_LOGW(tag, "ring2csv could not open %s: errno %d", path, errno);
+      const int errorNumber = errno;
+      LOGGER_LOGW(tag, "ring2csv could not open %s: errno %d", path, errorNumber);
+      logCsvExportFailure("open CSV output file", ring, 0u, collected, ESP_FAIL, errorNumber);
       free(entries);
       return ESP_FAIL;
     }
@@ -5179,9 +5325,21 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
             meter->tariffAmountExportEuro, meter->tariffAmountGasEuro, meter->networkCostsEuro);
   }
 
-  if (ownFile)
+  bool writeFailed = (ferror(file) != 0);
+  int writeError = errno;
+
+  if (ownFile && (fclose(file) != 0))
   {
-    fclose(file);
+    writeFailed = true;
+    writeError = errno;
+  }
+
+  if (writeFailed)
+  {
+    const esp_err_t writeResult = (writeError == ENOMEM) ? ESP_ERR_NO_MEM : ESP_FAIL;
+    logCsvExportFailure("write CSV output", ring, 0u, collected, writeResult, writeError);
+    free(entries);
+    return writeResult;
   }
 
   if (outRecords != NULL)
@@ -5197,6 +5355,77 @@ static esp_err_t exportRingFile(loggerMeterRing_t ring, FILE* file, const char* 
 
   free(entries);
   return ESP_OK;
+}
+
+esp_err_t loggerStoreRingCsvStream(loggerMeterRing_t ring, loggerStoreCsvChunkWriter writer,
+                                   void* userData, uint32_t* outRecords)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (writer == NULL))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (outRecords != NULL)
+  {
+    *outRecords = 0u;
+  }
+
+  if (rings[ring].handle == NULL)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  //-- Only the snapshot needs the ring handle. It is copied before any
+  //-- network write, so the access lock is released before the caller can
+  //-- block on a slow or disconnected HTTP client.
+  MeterRingEntry* entries = storeAllocateZeroed(STORE_EXPORT_MAX_RECORDS, sizeof *entries);
+
+  if (entries == NULL)
+  {
+    const int errorNumber = errno;
+    logCsvExportFailure("allocate streaming ring snapshot", ring,
+                        (size_t)STORE_EXPORT_MAX_RECORDS * sizeof *entries,
+                        STORE_EXPORT_MAX_RECORDS, ESP_ERR_NO_MEM, errorNumber);
+    return ESP_ERR_NO_MEM;
+  }
+
+  if (!storeTakeAccess(pdMS_TO_TICKS(60000)))
+  {
+    free(entries);
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  uint32_t collected = 0u;
+  uint32_t capacity = 0u;
+  esp_err_t outcome =
+      editorWalkRing(ring, entries, NULL, STORE_EXPORT_MAX_RECORDS, &collected, &capacity);
+  storeReleaseAccess();
+
+  if (outcome != ESP_OK)
+  {
+    const int errorNumber = errno;
+    logCsvExportFailure("walk streaming ring snapshot", ring, 0u, collected, outcome, errorNumber);
+    free(entries);
+    return outcome;
+  }
+
+  outcome = exportWriteCsvEntries(ring, entries, collected, false, writer, userData);
+
+  if (outcome == ESP_OK)
+  {
+    if (outRecords != NULL)
+    {
+      *outRecords = collected;
+    }
+  }
+  else
+  {
+    const int errorNumber = errno;
+    logCsvExportFailure("stream CSV response", ring, 0u, collected, outcome, errorNumber);
+  }
+
+  free(entries);
+  return outcome;
 }
 
 //-- Writes one JSON string token with the same escaping as the web API.
@@ -5400,6 +5629,8 @@ static void exportRingTask(void* argument)
     storeReleaseAccess();
   }
 
+  LOGGER_LOGI(tag, "ring export stack high-water mark: %u",
+              (unsigned)uxTaskGetStackHighWaterMark(NULL));
   xSemaphoreGive(job->done);
   vTaskDelete(NULL);
 }
@@ -5414,6 +5645,13 @@ static esp_err_t runExportJob(loggerMeterRing_t ring, FILE* file, const char* re
 
   if (done == NULL)
   {
+    const int errorNumber = errno;
+
+    if (!jsonFormat)
+    {
+      logCsvExportFailure("create export semaphore", ring, 0u, 0u, ESP_ERR_NO_MEM, errorNumber);
+    }
+
     return ESP_ERR_NO_MEM;
   }
 
@@ -5430,8 +5668,16 @@ static esp_err_t runExportJob(loggerMeterRing_t ring, FILE* file, const char* re
   if (xTaskCreate(exportRingTask, "ringExport", STORE_EXPORT_TASK_STACK_BYTES, &job,
                   STORE_EXPORT_TASK_PRIORITY, NULL) != pdPASS)
   {
+    const int errorNumber = errno;
     vSemaphoreDelete(done);
     LOGGER_LOGE(tag, "could not create the ring export task");
+
+    if (!jsonFormat)
+    {
+      logCsvExportFailure("create export task", ring, STORE_EXPORT_TASK_STACK_BYTES, 0u,
+                          ESP_ERR_NO_MEM, errorNumber);
+    }
+
     return ESP_ERR_NO_MEM;
   }
 
@@ -5562,19 +5808,37 @@ esp_err_t loggerStoreRingToCsvText(loggerMeterRing_t ring, char** outText, uint3
 
   if (stream == NULL)
   {
-    return ESP_ERR_NO_MEM;
+    const int errorNumber = errno;
+    const esp_err_t openOutcome = (errorNumber == ENOMEM) ? ESP_ERR_NO_MEM : ESP_FAIL;
+    logCsvExportFailure("create memory stream", ring, 0u, 0u, openOutcome, errorNumber);
+    return openOutcome;
   }
 
   //-- The download keeps its historic oldest-first row order (the volume
   //-- export prints newest first).
   esp_err_t outcome = runExportJob(ring, stream, NULL, false, false, outRecords);
   bool writeFailed = (ferror(stream) != 0);
-  fclose(stream);
+  int streamError = errno;
 
-  if ((outcome != ESP_OK) || writeFailed || (text == NULL))
+  if (fclose(stream) != 0)
+  {
+    writeFailed = true;
+    streamError = errno;
+  }
+
+  if (outcome != ESP_OK)
   {
     free(text);
-    return (outcome != ESP_OK) ? outcome : ESP_ERR_NO_MEM;
+    return outcome;
+  }
+
+  if (writeFailed || (text == NULL))
+  {
+    const esp_err_t streamOutcome = (streamError == ENOMEM) ? ESP_ERR_NO_MEM : ESP_FAIL;
+    logCsvExportFailure("write/finalise memory stream", ring, textLength, 0u, streamOutcome,
+                        streamError);
+    free(text);
+    return streamOutcome;
   }
 
   *outText = text;
