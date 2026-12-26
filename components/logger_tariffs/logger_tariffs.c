@@ -48,6 +48,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "logger_control.h"
+#include "logger_json_guard.h"
 #include "logger_settings.h"
 #include "logger_store.h"
 
@@ -88,9 +89,7 @@ static const char* tag = "loggerTariffs";
 #define TARIFF_PRESENT_EXPORT 0x02u
 #define TARIFF_PRESENT_GAS 0x04u
 
-//-- The nesting bound the pre-parse scan enforces (the shared format nests
-//-- object > array > object: three levels; two levels of headroom).
-#define TARIFF_JSON_DEPTH_MAX 6
+//-- The shared pre-scan enforces the structural nesting bound before parsing.
 
 //-- --------------------------------------------------------------------------
 //-- State
@@ -763,7 +762,10 @@ static void ensureLoaded(void)
 //-- cJSON recursion -- and with it the caller's stack -- arbitrarily deep.
 static bool payloadLooksSafe(const char* json, size_t length, char* reason, size_t reasonSize)
 {
-  int depth = 0;
+  if (!loggerJsonGuardValidate(json, length, reason, reasonSize))
+  {
+    return false;
+  }
 
   for (size_t index = 0u; index < length; index++)
   {
@@ -774,27 +776,6 @@ static bool payloadLooksSafe(const char* json, size_t length, char* reason, size
       snprintf(reason, reasonSize, "the document must be printable ASCII");
       return false;
     }
-
-    if ((byte == '{') || (byte == '['))
-    {
-      depth++;
-    }
-    else if ((byte == '}') || (byte == ']'))
-    {
-      depth--;
-    }
-
-    if ((depth < 0) || (depth > TARIFF_JSON_DEPTH_MAX))
-    {
-      snprintf(reason, reasonSize, "the document nests too deeply");
-      return false;
-    }
-  }
-
-  if (depth != 0)
-  {
-    snprintf(reason, reasonSize, "unbalanced braces or brackets");
-    return false;
   }
 
   return true;

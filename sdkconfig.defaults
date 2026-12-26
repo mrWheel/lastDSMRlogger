@@ -61,3 +61,8 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # UART receiver is live; flash operations disable the cache, so the UART ISR
 # must stay in IRAM to never lose a received byte (joltwallet/littlefs README).
 CONFIG_UART_ISR_IN_IRAM=y
+
+# Bound recursive cJSON parsing as defense in depth. The shared pre-scan
+# rejects deeper documents before parsing; valid tariff and ringfile documents
+# need at most four levels.
+CONFIG_CJSON_NESTING_LIMIT=6
