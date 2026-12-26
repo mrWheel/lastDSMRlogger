@@ -4341,12 +4341,38 @@ static esp_err_t handleApiV3StoreGet(httpd_req_t* req)
   return result;
 }
 
+typedef struct
+{
+  httpd_req_t* req;
+  loggerMeterRing_t ring;
+  bool responseStarted;
+} CsvHttpStream;
+
+static esp_err_t csvHttpChunk(const char* data, size_t length, void* userData)
+{
+  CsvHttpStream* stream = (CsvHttpStream*)userData;
+
+  if (!stream->responseStarted)
+  {
+    char disposition[64];
+    snprintf(disposition, sizeof disposition, "attachment; filename=\"RING%s.csv\"",
+             loggerStoreRingName(stream->ring));
+    httpd_resp_set_hdr(stream->req, "Content-Disposition", disposition);
+    httpd_resp_set_type(stream->req, "text/csv; charset=utf-8");
+    stream->responseStarted = true;
+  }
+
+  return httpd_resp_send_chunk(stream->req, data, (ssize_t)length);
+}
+
 static esp_err_t handleApiV3CsvGet(httpd_req_t* req)
 {
   //-- The consumption csv content the console's ring2csv command writes to
-  //-- the volume, served directly as a download: same English header and
-  //-- period deltas, re-importable through populate with the latest-telegram
-  //-- anchor. The optional ?ring= query selects the ring (hours by default).
+  //-- the volume, served as bounded chunks: same English header and period
+  //-- deltas, re-importable through populate with the latest-telegram anchor.
+  //-- The optional ?ring= query selects the ring (hours by default). Do not
+  //-- use the legacy memstream plus 12 KiB one-shot task here: the target can
+  //-- have ample total RAM but no contiguous internal block that large.
   loggerMeterRing_t ring = LOGGER_RING_HOURS;
   const char* query = strchr(req->uri, '?');
 
@@ -4355,34 +4381,41 @@ static esp_err_t handleApiV3CsvGet(httpd_req_t* req)
     return sendError(req, 400, "unknown ring");
   }
 
-  char* text = NULL;
+  CsvHttpStream stream;
+  memset(&stream, 0, sizeof stream);
+  stream.req = req;
+  stream.ring = ring;
+
   uint32_t records = 0u;
-  esp_err_t outcome = loggerStoreRingToCsvText(ring, &text, &records);
+  esp_err_t outcome = loggerStoreRingCsvStream(ring, csvHttpChunk, &stream, &records);
 
   if (outcome != ESP_OK)
   {
-    free(text);
-    return sendError(req, 500,
-                     (outcome == ESP_ERR_INVALID_STATE) ? "meter store not running"
-                                                        : esp_err_to_name(outcome));
+    if (!stream.responseStarted)
+    {
+      return sendError(req, 500,
+                       (outcome == ESP_ERR_INVALID_STATE) ? "meter store not running"
+                                                          : esp_err_to_name(outcome));
+    }
+
+    //-- A chunked response cannot be changed into a JSON error after its
+    //-- first chunk. Returning an error makes httpd close the session without
+    //-- sending a successful final chunk or a misleading JSON response.
+    LOGGER_LOGW(tag, "v3 csv transfer failed for the %s ring: %s", loggerStoreRingName(ring),
+                esp_err_to_name(outcome));
+    return outcome;
   }
-
-  char disposition[64];
-  snprintf(disposition, sizeof disposition, "attachment; filename=\"RING%s.csv\"",
-           loggerStoreRingName(ring));
-
-  httpd_resp_set_hdr(req, "Content-Disposition", disposition);
-  httpd_resp_set_type(req, "text/csv; charset=utf-8");
 
   LOGGER_LOGI(tag, "v3 csv served %" PRIu32 " record(s) of the %s ring", records,
               loggerStoreRingName(ring));
+  LOGGER_LOGI(tag, "httpd csv stack high-water mark: %u",
+              (unsigned)uxTaskGetStackHighWaterMark(NULL));
   loggerControlConsoleEvent(LOGGER_VERBOSE_ALL, LOGGER_CONSOLE_INFO,
                             "api: csv download of the %s ring (%" PRIu32 " record(s))",
                             loggerStoreRingName(ring), records);
 
-  esp_err_t result = httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
-  free(text);
-  return result;
+  //-- The zero-length chunk is sent only after every snapshot row was sent.
+  return httpd_resp_send_chunk(req, NULL, 0);
 }
 
 static bool csvPopulateModeFromParameters(const char* parameters, loggerPopulateMode_t* outMode)

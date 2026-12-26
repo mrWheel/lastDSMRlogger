@@ -1,10 +1,10 @@
 # lastDSMRlogger
 <!--
-fileVersion: [140] - 25-12-2026 - 14:32
+fileVersion: [142] - 26-12-2026 - 01:54
 
-Buildnumber: 110
+Buildnumber: 112
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
-Last update-date: 2026-12-25
+Last update-date: 2026-12-26
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -815,7 +815,7 @@ and a save that omits the `mqttPassword` field keeps the stored password
 |GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and network costs (`nc`) stored with the period, oldest first |
 |GET    |`/api/v3/actualgraph`                   |Rolling table of the newest ~100 accepted telegrams: delivered and returned watts per phase, held gas m³/h and sample time, oldest first |
 |GET    |`/api/v3/store`                         |Console `filesystem list` command as JSON: every LittleFS volume file with its size, plus capacity, used and free bytes |
-|GET    |`/api/v3/csv?ring=hours\|days\|months`  |Console `ring2csv` content as a `text/csv` download: English consumption columns and per-period deltas, re-importable through populate with the latest-telegram anchor (the download lists oldest first while the volume file lists newest first), without touching the volume |
+|GET    |`/api/v3/csv?ring=hours\|days\|months`  |Console `ring2csv` content as a `text/csv` download: English consumption columns and per-period deltas, re-importable through populate with the latest-telegram anchor (the download lists oldest first while the volume file lists newest first), without touching the volume; bounded chunked streaming from a consistent ring snapshot |
 |POST   |`/api/v3/csv?ring=hours\|days\|months`  |Imports a CSV body through the same populate conversion as the console; required `ring`, optional `mode=merge\|overwrite\|update` (default `merge`) |
 |POST   |`/api/v3/view`                          |Reports the active browser screen name to the device display  |
 |GET    |`/api/v3/ringedit?ring=hours\|days\|months` |Editor snapshot of one meter ring: records newest first (the staged record and automatically backfilled monthly periods included) with row pins, checksums and calendar key repair previews; answers `storeRunning`, `clockSynced` and the anchor verdict the editor needs |
@@ -1473,6 +1473,11 @@ in `loggerReceiverInit()` and fall back to internal RAM when PSRAM is
 absent. Only task code touches those buffers — never an ISR or a DMA
 descriptor — so the radios, task stacks and drivers keep the internal DRAM
 heap (~200 KB free at rest) entirely to themselves.
+
+CSV API downloads take an 80-record snapshot in PSRAM-preferred memory, release
+the store access lock before network writes, and send bounded chunks of at most
+1 KiB. They do not allocate a per-export 12 KiB task stack or a whole-file
+memory stream.
 
 The oldest record is evicted first. Rejected candidates only update
 diagnostics and counters; the last accepted record stays intact. HTTP
