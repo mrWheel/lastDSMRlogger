@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -111,6 +112,8 @@ extern const char contractHelpNlStart[] asm("_binary_contractHelp_nl_md_start");
 extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 
 #define WEB_BODY_MAX 768
+#define WEB_BODY_DEADLINE_MS 10000u
+#define WEB_RECV_WAIT_TIMEOUT_S 5
 #define WEB_STATUS_JSON_BYTES 1024
 #define WEB_LIST_JSON_BYTES 2048
 #define WEB_CONFIG_JSON_BYTES 6144
@@ -285,6 +288,11 @@ static void wsClientAdd(int fd)
     LOGGER_LOGI(tag, "websocket client %d %s", fd,
                 stored ? "connected" : "rejected: client limit reached");
   }
+
+  if (server != NULL)
+  {
+    (void)httpd_sess_update_lru_counter(server, fd);
+  }
 }
 
 static void wsClientRemove(int fd)
@@ -380,10 +388,16 @@ static void wsSendToClient(int fd, const char* text)
   frame.payload = (uint8_t*)(uintptr_t)text;
   frame.len = strlen(text);
 
-  if (wsSendFrame(server, fd, &frame) != ESP_OK)
+  esp_err_t sent = wsSendFrame(server, fd, &frame);
+
+  if (sent != ESP_OK)
   {
     wsClientRemove(fd);
+    return;
   }
+
+  //-- Keep the control WebSocket most-recently-used so LRU purge cannot evict it.
+  (void)httpd_sess_update_lru_counter(server, fd);
 }
 
 //-- Copies the fd of the /ws client that currently holds the web control
@@ -650,9 +664,76 @@ static esp_err_t sendAsset(httpd_req_t* req, const char* start, const char* end,
 //-- Form body parsing (browser to device updates)
 //-- --------------------------------------------------------------------------
 
+static uint64_t webNowMs(void)
+{
+  return (uint64_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+}
+
+//-- Receive one body chunk with the remaining overall deadline as the socket
+//-- timeout, then restore the server default for subsequent keep-alive requests.
+static int recvBodyChunk(httpd_req_t* req, void* buffer, size_t size, uint64_t* deadlineMs)
+{
+  uint64_t nowMs = webNowMs();
+
+  if (nowMs >= *deadlineMs)
+  {
+    (void)shutdown(httpd_req_to_sockfd(req), SHUT_RDWR);
+    return -1;
+  }
+
+  uint64_t remainingMs = *deadlineMs - nowMs;
+  struct timeval timeout;
+  timeout.tv_sec = (time_t)(remainingMs / 1000u);
+  timeout.tv_usec = (long)((remainingMs % 1000u) * 1000u);
+
+  if ((timeout.tv_sec == 0) && (timeout.tv_usec == 0))
+  {
+    timeout.tv_usec = 1;
+  }
+
+  int fd = httpd_req_to_sockfd(req);
+
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0)
+  {
+    return -1;
+  }
+
+  int chunk = httpd_req_recv(req, buffer, size);
+  if (webNowMs() >= *deadlineMs)
+  {
+    (void)shutdown(fd, SHUT_RDWR);
+  }
+  struct timeval defaultTimeout = {.tv_sec = WEB_RECV_WAIT_TIMEOUT_S, .tv_usec = 0};
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &defaultTimeout, sizeof defaultTimeout);
+  return chunk;
+}
+
+//-- Read a complete body within one overall deadline, so a client that trickles
+//-- bytes cannot hold the single httpd task forever.
+static bool recvBodyWhole(httpd_req_t* req, void* buffer, size_t length)
+{
+  uint64_t deadlineMs = webNowMs() + WEB_BODY_DEADLINE_MS;
+  size_t received = 0u;
+
+  while (received < length)
+  {
+    int chunk = recvBodyChunk(req, (char*)buffer + received, length - received, &deadlineMs);
+
+    if (chunk <= 0)
+    {
+      return false;
+    }
+
+    received += (size_t)chunk;
+  }
+
+  return true;
+}
+
 static int readBody(httpd_req_t* req, char* buffer, size_t bufferSize)
 {
-  int length = httpd_req_recv(req, buffer, bufferSize - 1u);
+  uint64_t deadlineMs = webNowMs() + WEB_BODY_DEADLINE_MS;
+  int length = recvBodyChunk(req, buffer, bufferSize - 1u, &deadlineMs);
 
   if (length <= 0)
   {
@@ -3030,19 +3111,10 @@ static esp_err_t handleRingEditPostBounded(httpd_req_t* req, size_t bodyLimit)
     return sendError(req, 500, "out of memory");
   }
 
-  int received = 0;
-
-  while (received < contentLength)
+  if (!recvBodyWhole(req, body, (size_t)contentLength))
   {
-    int chunk = httpd_req_recv(req, body + received, (size_t)(contentLength - received));
-
-    if (chunk <= 0)
-    {
-      free(body);
-      return sendError(req, 400, "cannot read body");
-    }
-
-    received += chunk;
+    free(body);
+    return sendError(req, 400, "cannot read body");
   }
 
   body[contentLength] = '\0';
@@ -3389,19 +3461,10 @@ static esp_err_t handleRingUploadPost(httpd_req_t* req)
     return sendError(req, 500, "out of memory");
   }
 
-  int received = 0;
-
-  while (received < contentLength)
+  if (!recvBodyWhole(req, body, (size_t)contentLength))
   {
-    int chunk = httpd_req_recv(req, body + received, (size_t)(contentLength - received));
-
-    if (chunk <= 0)
-    {
-      free(body);
-      return sendError(req, 400, "cannot read body");
-    }
-
-    received += chunk;
+    free(body);
+    return sendError(req, 400, "cannot read body");
   }
 
   //-- The body is raw file bytes; the NUL only keeps string helpers away
@@ -3869,19 +3932,10 @@ static esp_err_t handleTariffsElectricityPost(httpd_req_t* req)
     return sendError(req, 500, "out of memory");
   }
 
-  int received = 0;
-
-  while (received < contentLength)
+  if (!recvBodyWhole(req, body, (size_t)contentLength))
   {
-    int chunk = httpd_req_recv(req, body + received, (size_t)(contentLength - received));
-
-    if (chunk <= 0)
-    {
-      free(body);
-      return sendError(req, 400, "cannot read body");
-    }
-
-    received += chunk;
+    free(body);
+    return sendError(req, 400, "cannot read body");
   }
 
   body[contentLength] = '\0';
@@ -4491,19 +4545,10 @@ static esp_err_t handleApiV3CsvPost(httpd_req_t* req)
     return sendError(req, 500, "out of memory");
   }
 
-  int received = 0;
-
-  while (received < contentLength)
+  if (!recvBodyWhole(req, body, (size_t)contentLength))
   {
-    const int chunk = httpd_req_recv(req, body + received, (size_t)(contentLength - received));
-
-    if (chunk <= 0)
-    {
-      free(body);
-      return sendError(req, 400, "cannot read CSV body");
-    }
-
-    received += chunk;
+    free(body);
+    return sendError(req, 400, "cannot read CSV body");
   }
 
   loggerStoreImportResult result;
@@ -5227,21 +5272,12 @@ static bool readBodyWhole(httpd_req_t* req, char* buffer, size_t bufferSize)
     return false;
   }
 
-  int received = 0;
-
-  while (received < contentLength)
+  if (!recvBodyWhole(req, buffer, (size_t)contentLength))
   {
-    int chunk = httpd_req_recv(req, buffer + received, (size_t)(contentLength - received));
-
-    if (chunk <= 0)
-    {
-      return false;
-    }
-
-    received += chunk;
+    return false;
   }
 
-  buffer[received] = '\0';
+  buffer[contentLength] = '\0';
   return true;
 }
 
@@ -5817,6 +5853,13 @@ esp_err_t loggerWebStart(void)
   //-- sdkconfig.defaults). The telnet console and SNTP share the LWIP pool.
   config.max_open_sockets = 8;
 
+  //-- Drop dead peers instead of leaving them in the fixed socket pool.
+  config.keep_alive_enable = true;
+  config.keep_alive_idle = 30;
+  config.keep_alive_interval = 5;
+  config.keep_alive_count = 3;
+  config.recv_wait_timeout = WEB_RECV_WAIT_TIMEOUT_S;
+
   //-- WebSocket command handling builds the telegram detail JSON (nested
   //-- string builders plus vsnprintf) on the httpd task stack: the 4 KB
   //-- default overflows there, which silently killed the whole web server
@@ -5826,9 +5869,9 @@ esp_err_t loggerWebStart(void)
   //-- both paths with headroom.
   config.stack_size = 10240;
 
-  //-- WebSocket sessions stay open for the life of the page; an LRU purge
-  //-- could evict them to make room for ordinary requests.
-  config.lru_purge_enable = false;
+  //-- Purge idle ordinary clients when the socket pool is full. wsClientAdd and
+  //-- wsSendToClient refresh the control WebSocket so it stays protected.
+  config.lru_purge_enable = true;
 
   //-- Clears the web control slot and the /ws table when a socket closes.
   config.close_fn = webCloseFn;
