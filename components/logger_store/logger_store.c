@@ -54,6 +54,7 @@
 //-- ==========================================================================
 
 #include "logger_store.h"
+#include "logger_store_amend.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -143,7 +144,7 @@ static void* storeAllocateZeroed(size_t count, size_t itemSize)
 
 //-- ring_file_store documents at least 8 KB of stack for any task driving
 //-- the component; the extra headroom covers the console formatting too.
-#define STORE_TASK_STACK_BYTES 10240
+#define STORE_TASK_STACK_BYTES 12288
 #define STORE_TASK_PRIORITY 3
 
 //-- System-time floor for a usable wall clock; before the first SNTP sync
@@ -169,13 +170,6 @@ static void* storeAllocateZeroed(size_t count, size_t itemSize)
 //-- in the tariffs component (it owns the tariff table and the manual
 //-- fallback prices); the store reaches it through these pointers.
 static loggerStorePricingHooks pricingHooks;
-
-//-- Period key the store task last seeded per ring (0 is no key): on the
-//-- first snapshot of a key the store looks the key up in the ring and
-//-- hands the row it finds (if any) to the engine as the period's seed, so
-//-- a reboot inside an open period continues the amounts the ring holds
-//-- instead of restarting them from zero.
-static uint64_t pricingPeriodKey[LOGGER_RING_COUNT];
 
 //-- Manual synchronisation request (the console's sync command): the flag
 //-- forces the next snapshot to commit all rings regardless of the interval,
@@ -1293,10 +1287,9 @@ esp_err_t loggerStoreListRecords(loggerMeterRing_t ring, loggerStoreRecordVisito
 //-- complete old ring or the complete new one. The newest record — the open
 //-- period the logger rewrites with every snapshot — is locked: the editor
 //-- shows it and refuses to edit it, so a Save never fights the snapshot
-//-- and saved corrections to closed periods stay (the pricing engine only
-//-- ever values the live period; a closed bucket finalizes just the row
-//-- the engine itself closed, and the row's checksum then flags a stale
-//-- editor Save).
+//-- and saved corrections to closed periods stay (only a late slice, gas
+//-- lagging into an earlier period, adds to such a row; its checksum then
+//-- flags a stale editor Save).
 //-- ==========================================================================
 
 //-- Volume companions of one ring file during a Save.
@@ -5963,48 +5956,6 @@ esp_err_t loggerStoreRingToJsonText(loggerMeterRing_t ring, char** outText, uint
 //-- current record of all three rings. In buffered mode the records stay in
 //-- the one-record staging buffers until a new period opens or the hourly
 //-- synchronization commits them. Reports the wall-clock timestamp it used.
-//-- Finalizes the stored row of a closed period with the closed bucket's
-//-- final amounts: the full stored entry (keys and payload) is read, the
-//-- three tariff amounts replaced and written back through
-//-- ringFileUpdateByKey, which preserves the bucket's position. The row's
-//-- counters and timestamp stay as they are — the closed bucket only
-//-- corrects the amounts. Nothing happens when the ring holds no row for
-//-- the period any more (retention moved on, or the ring was rebuilt).
-static void finalizeStoredRow(const MeterRing* ring, uint64_t key,
-                              const loggerStorePeriodBucket* closed)
-{
-  ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
-
-  if (ringFileGranularityFromSchemaId(ring->schemaId, &granularity) != ESP_OK)
-  {
-    return;
-  }
-
-  //-- The component derives the usedKey from the full 14-digit timestamp;
-  //-- the closed bucket carries the century-stripped period key, so the
-  //-- century digits go back on (the store's timestamps fix the century to
-  //-- 20, the same figure currentTimeStamp builds with).
-  uint64_t usedKey = (20ULL * ring->centuryModulus) + key;
-  MeterRingEntry entry;
-
-  if (ringFileReadByKey(ring->handle, usedKey, &entry) != ESP_OK)
-  {
-    return;
-  }
-
-  entry.meter.tariffAmountImportEuro = (float)closed->amounts.importEuro;
-  entry.meter.tariffAmountExportEuro = (float)closed->amounts.exportEuro;
-  entry.meter.tariffAmountGasEuro = (float)closed->amounts.gasEuro;
-
-  esp_err_t result = ringFileUpdateByKey(ring->handle, usedKey, entry.keys.timeStamp, &entry.meter);
-
-  if (result != ESP_OK)
-  {
-    LOGGER_LOGW(tag, "%s row %" PRIu64 " could not be finalized: %s", ring->name, key,
-                esp_err_to_name(result));
-  }
-}
-
 static bool storeSnapshot(uint64_t* outTimeStamp)
 {
   uint64_t timeStamp = 0u;
@@ -6044,13 +5995,21 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
   //-- The hours ring amounts name the tariffs in the one summary line.
   loggerMeterRecord logged = record;
 
+  //-- Amendments and corrections write rows too: each row's read-add-write runs under
+  //-- the access lock.
+  if (!storeTakeAccess(pdMS_TO_TICKS(60000)))
+  {
+    LOGGER_LOGW(tag, "ring snapshot postponed: the store is busy");
+    return false;
+  }
+
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
     //-- A ring with no open handle (its system file was removed and its
     //-- one-minute freeze runs, or a reopen keeps failing) is skipped
-    //-- whole: no seed, no finalization and no upsert against a closed
-    //-- ring. The pricing bucket keeps accumulating and reaches the ring
-    //-- at the first snapshot after it reopens.
+    //-- whole. The pricing bucket of an open period keeps accumulating and
+    //-- reaches the ring at the first snapshot after it reopens; amounts for a
+    //-- period that finishes while the ring is closed are lost (logged).
     if (rings[ring].handle == NULL)
     {
       continue;
@@ -6063,75 +6022,25 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
     uint64_t ringKey = 0u;
     (void)meterRingKey(&rings[ring], timeStamp, &ringKey);
 
-    //-- The period's first snapshot since boot: hand the row the ring
-    //-- already holds for this period (if any) to the pricing engine as the
-    //-- bucket's seed, so a reboot inside an open period continues the
-    //-- amounts the ring stores instead of restarting them from zero. The
-    //-- lookup key is the usedKey the component derives from the timestamp
-    //-- (the century digits kept); the engine's own key is that key with
-    //-- the century stripped, so it cannot be used for the lookup here.
-    if ((pricingHooks.seedPeriod != NULL) && (pricingPeriodKey[ring] != ringKey))
-    {
-      ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
-      uint64_t usedKey = 0u;
-      MeterRingEntry periodRow;
-
-      pricingPeriodKey[ring] = ringKey;
-
-      if ((ringFileGranularityFromSchemaId(rings[ring].schemaId, &granularity) == ESP_OK) &&
-          (ringFileTimeStampToUsedKey(timeStamp, granularity, &usedKey) == ESP_OK) &&
-          (ringFileReadByKey(rings[ring].handle, usedKey, &periodRow) == ESP_OK))
-      {
-        loggerStorePeriodAmounts stored;
-        stored.importEuro = periodRow.meter.tariffAmountImportEuro;
-        stored.exportEuro = periodRow.meter.tariffAmountExportEuro;
-        stored.gasEuro = periodRow.meter.tariffAmountGasEuro;
-        pricingHooks.seedPeriod(ring, ringKey, &stored);
-      }
-      else
-      {
-        pricingHooks.seedPeriod(ring, ringKey, NULL);
-      }
-    }
-
-    //-- The period that just ended: when the engine holds its closed bucket
-    //-- (the open one it replaced when the period advanced), finalize the
-    //-- ring's previous row with the bucket's final amounts.
-    if (pricingHooks.takeClosedPeriod != NULL)
-    {
-      loggerStorePeriodBucket closed;
-
-      if (pricingHooks.takeClosedPeriod(ring, &closed))
-      {
-        finalizeStoredRow(&rings[ring], closed.key, &closed);
-      }
-    }
-
     //-- The network amount belongs to the ring's own period: the month
     //-- amount prorated by real time to the period's actual length.
     ringRecord.networkCostsEuro =
         networkCostsForRing(ring, snapshotSettings.networkCostsPerMonthEuro, timeStamp);
 
-    //-- The three tariff amounts: the open bucket of this ring's period. A
-    //-- record with no bucket behind it (no engine, or the period opened
-    //-- without a single reading yet) stores honest zeros.
-    ringRecord.tariffAmountImportEuro = 0.0f;
-    ringRecord.tariffAmountExportEuro = 0.0f;
-    ringRecord.tariffAmountGasEuro = 0.0f;
+    ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
+    uint64_t usedKey = 0u;
+    esp_err_t result = ringFileGranularityFromSchemaId(rings[ring].schemaId, &granularity);
 
-    if (pricingHooks.getOpenPeriod != NULL)
+    if (result == ESP_OK)
     {
-      loggerStorePeriodBucket open;
-
-      if (pricingHooks.getOpenPeriod(ring, ringKey, &open))
-      {
-        ringRecord.tariffAmountImportEuro = (float)open.amounts.importEuro;
-        ringRecord.tariffAmountExportEuro = (float)open.amounts.exportEuro;
-        ringRecord.tariffAmountGasEuro = (float)open.amounts.gasEuro;
-      }
+      result = ringFileTimeStampToUsedKey(timeStamp, granularity, &usedKey);
     }
 
-    esp_err_t result = ringFileUpsert(rings[ring].handle, timeStamp, &ringRecord);
+    if (result == ESP_OK)
+    {
+      result = loggerStoreUpsertOpenRow(rings[ring].handle, &pricingHooks, ring, ringKey, usedKey,
+                                        timeStamp, &ringRecord);
+    }
 
     if (result != ESP_OK)
     {
@@ -6157,6 +6066,8 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
       logged = ringRecord;
     }
   }
+
+  storeReleaseAccess();
 
   //-- One summary line per snapshot: the hour key leads, the counters keep
   //-- the units of the telegram (kWh and m³), the tariff amounts are in EUR
@@ -6497,15 +6408,68 @@ static esp_err_t runRingUpload(void)
   return outcome;
 }
 
+static void drainPricing(void)
+{
+  if (pricingHooks.drain != NULL)
+  {
+    pricingHooks.drain();
+  }
+}
+
+//-- A request that wants the store task's full round before the minute is up.
+static bool storeRequestPending(void)
+{
+  return systemRemovePending || ringUploadPending || syncRequested || (syncForcedRing >= 0) ||
+         ((editorQueue != NULL) && (uxQueueMessagesWaiting(editorQueue) > 0u));
+}
+
+//-- Sleeps until the minute tick or a console/web request, pricing the
+//-- readings that arrive meanwhile.
+static void storeWaitForRound(void)
+{
+  if (storeWakeSem == NULL)
+  {
+    vTaskDelay(pdMS_TO_TICKS(STORE_RECORD_INTERVAL_MS));
+    drainPricing();
+    return;
+  }
+
+  const TickType_t interval = pdMS_TO_TICKS(STORE_RECORD_INTERVAL_MS);
+  const TickType_t start = xTaskGetTickCount();
+  bool round = false;
+
+  while (!round)
+  {
+    const TickType_t elapsed = xTaskGetTickCount() - start;
+    const bool woken =
+        (elapsed < interval) && (xSemaphoreTake(storeWakeSem, interval - elapsed) == pdTRUE);
+
+    drainPricing();
+    round = !woken || storeRequestPending();
+  }
+}
+
 static void storeTask(void* argument)
 {
   (void)argument;
 
-  if (!openMeterRings())
+  bool locked = storeTakeAccess(portMAX_DELAY);
+  bool opened = openMeterRings();
+
+  if (locked)
+  {
+    storeReleaseAccess();
+  }
+
+  if (!opened)
   {
     LOGGER_LOGE(tag, "meter store stays disabled");
-    vTaskDelete(NULL);
-    return;
+
+    //-- Contract reloads and scheduled tariff prices still need the drain.
+    for (;;)
+    {
+      storeWaitForRound();
+    }
   }
 
   //-- Time of the last synchronization of each ring and whether one has
@@ -6517,17 +6481,7 @@ static void storeTask(void* argument)
 
   for (;;)
   {
-    //-- The minute tick is a semaphore timeout so the console's sync command
-    //-- can wake the task early: a give makes the very next iteration run
-    //-- (which, with the request flag set, also commits the rings).
-    if (storeWakeSem != NULL)
-    {
-      xSemaphoreTake(storeWakeSem, pdMS_TO_TICKS(STORE_RECORD_INTERVAL_MS));
-    }
-    else
-    {
-      vTaskDelay(pdMS_TO_TICKS(STORE_RECORD_INTERVAL_MS));
-    }
+    storeWaitForRound();
 
     //-- Editor Save jobs first: the store task runs the whole transaction
     //-- here, between two snapshots, so a publish never interleaves with
@@ -7115,68 +7069,142 @@ esp_err_t loggerStoreUploadRingFile(loggerMeterRing_t ring, const char* data, si
 //-- the console's restart waits for before it reboots.
 #define SET_OPEN_PERIOD_SYNC_TIMEOUT_MS 10000u
 
-esp_err_t loggerStoreSetOpenPeriodAmount(loggerMeterRing_t ring, loggerStorePeriodAmountKind_t kind,
-                                         double euro)
+void loggerStoreWake(void)
 {
-  if ((ring >= LOGGER_RING_COUNT) || (kind >= LOGGER_STORE_AMOUNT_COUNT))
+  if (storeWakeSem != NULL)
+  {
+    xSemaphoreGive(storeWakeSem);
+  }
+}
+
+bool loggerStoreAmendLock(void)
+{
+  return storeTakeAccess(portMAX_DELAY);
+}
+
+void loggerStoreAmendUnlock(void)
+{
+  storeReleaseAccess();
+}
+
+esp_err_t loggerStoreAmendPeriod(loggerMeterRing_t ring, uint64_t ringKey,
+                                 const loggerStorePeriodAmounts* delta)
+{
+  if ((ring >= LOGGER_RING_COUNT) || (delta == NULL))
   {
     return ESP_ERR_INVALID_ARG;
   }
 
-  if (pricingHooks.setPeriodAmount == NULL)
+  uint64_t timeStamp = 0u;
+
+  if ((rings[ring].handle == NULL) || !editorKeyToTimeStamp(ring, ringKey, &timeStamp))
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  const uint64_t usedKey = (20ULL * rings[ring].centuryModulus) + ringKey;
+  esp_err_t result = loggerStoreAmendRow(rings[ring].handle, usedKey, timeStamp, delta, NULL);
+
+  if (result != ESP_ERR_NOT_FOUND)
+  {
+    return result;
+  }
+
+  //-- No row to copy the counters from: the latest telegram's serve.
+  loggerMeterRecord latest;
+  uint8_t tariffIndicator = 0u;
+  bool refusedByNegative = false;
+
+  if (!readLatestMeterCounters(&latest, &tariffIndicator, &refusedByNegative) || refusedByNegative)
+  {
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  latest.tariffAmountImportEuro = 0.0f;
+  latest.tariffAmountExportEuro = 0.0f;
+  latest.tariffAmountGasEuro = 0.0f;
+  latest.networkCostsEuro = 0.0f;
+
+  return loggerStoreAmendRow(rings[ring].handle, usedKey, timeStamp, delta, &latest);
+}
+
+//-- Replaces one amount of the current row under the access lock and drops the
+//-- engine's pending share of it. ESP_ERR_NOT_FOUND: no row for the period yet.
+static esp_err_t replaceOpenPeriodAmount(loggerMeterRing_t ring, loggerStorePeriodAmountKind_t kind,
+                                         double euro)
+{
+  uint64_t timeStamp = 0u;
+  uint64_t ringKey = 0u;
+
+  if (!currentTimeStamp(&timeStamp) || !meterRingKey(&rings[ring], timeStamp, &ringKey) ||
+      !storeTakeAccess(pdMS_TO_TICKS(60000)))
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  const uint64_t usedKey = (20ULL * rings[ring].centuryModulus) + ringKey;
+  MeterRingEntry entry;
+  esp_err_t result = ESP_ERR_INVALID_STATE;
+
+  if (rings[ring].handle != NULL)
+  {
+    result = ringFileReadByKey(rings[ring].handle, usedKey, &entry);
+
+    if ((result == RING_FILE_STORE_ERR_KEY_NOT_FOUND) || (result == RING_FILE_STORE_ERR_RING_EMPTY))
+    {
+      result = ESP_ERR_NOT_FOUND;
+    }
+  }
+
+  if (result == ESP_OK)
+  {
+    float* amounts[LOGGER_STORE_AMOUNT_COUNT] = {&entry.meter.tariffAmountImportEuro,
+                                                 &entry.meter.tariffAmountExportEuro,
+                                                 &entry.meter.tariffAmountGasEuro};
+    *amounts[kind] = (float)euro;
+    result = ringFileUpdateByKey(rings[ring].handle, usedKey, entry.keys.timeStamp, &entry.meter);
+
+    if (result == ESP_OK)
+    {
+      pricingHooks.discardOpenAmount(ring, ringKey, kind);
+    }
+  }
+
+  storeReleaseAccess();
+  return result;
+}
+
+esp_err_t loggerStoreSetOpenPeriodAmount(loggerMeterRing_t ring, loggerStorePeriodAmountKind_t kind,
+                                         double euro)
+{
+  if ((ring >= LOGGER_RING_COUNT) || (kind >= LOGGER_STORE_AMOUNT_COUNT) || !isfinite(euro))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (pricingHooks.discardOpenAmount == NULL)
   {
     return ESP_ERR_NOT_SUPPORTED;
   }
 
-  //-- The store task must be up with its volume mounted: the period key
-  //-- comes from the ring's own schema and century modulus, and the commit
-  //-- below needs the store. A target ring under its system-file freeze
-  //-- skips that commit; the corrected bucket stays the engine's source of
-  //-- truth and the mirror reaches the ring when it reopens.
   if ((storeWakeSem == NULL) || (!volumeMounted))
   {
     return ESP_ERR_INVALID_STATE;
   }
 
-  uint64_t timeStamp = 0u;
-  uint64_t ringKey = 0u;
+  esp_err_t result = replaceOpenPeriodAmount(ring, kind, euro);
 
-  if (!currentTimeStamp(&timeStamp) || !meterRingKey(&rings[ring], timeStamp, &ringKey))
+  //-- A period that has no row yet gets one from an early snapshot.
+  if ((result == ESP_ERR_NOT_FOUND) &&
+      loggerStoreRequestSyncAndWait(SET_OPEN_PERIOD_SYNC_TIMEOUT_MS))
   {
-    return ESP_ERR_INVALID_STATE;
+    result = replaceOpenPeriodAmount(ring, kind, euro);
   }
 
-  //-- The engine seeds an open period from the stored row at the first
-  //-- snapshot after a boot and ADDS the row's amounts to the bucket, so a
-  //-- correction arriving before that seed would be added to them instead of
-  //-- replacing them. The seed runs first when the period has none yet.
-  if (pricingPeriodKey[ring] != ringKey)
+  if (result != ESP_OK)
   {
-    if (!loggerStoreRequestSyncAndWait(SET_OPEN_PERIOD_SYNC_TIMEOUT_MS))
-    {
-      return ESP_ERR_INVALID_STATE;
-    }
-
-    //-- The snapshot ran while it waited: the period may have moved on and
-    //-- the key above is stale by now.
-    if (!currentTimeStamp(&timeStamp) || !meterRingKey(&rings[ring], timeStamp, &ringKey))
-    {
-      return ESP_ERR_INVALID_STATE;
-    }
+    return result;
   }
 
-  if (!pricingHooks.setPeriodAmount(ring, ringKey, kind, euro))
-  {
-    return ESP_FAIL;
-  }
-
-  //-- The corrected bucket reaches storage now: the ring's newest row holds
-  //-- the corrected amount, so a reboot inside the period seeds from it
-  //-- instead of from the amount the correction replaced.
-  if (!loggerStoreRequestSyncAndWait(SET_OPEN_PERIOD_SYNC_TIMEOUT_MS))
-  {
-    return ESP_FAIL;
-  }
-
-  return ESP_OK;
+  return loggerStoreRequestSyncAndWait(SET_OPEN_PERIOD_SYNC_TIMEOUT_MS) ? ESP_OK : ESP_FAIL;
 }

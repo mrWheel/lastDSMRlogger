@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.4.2";
+static const char* PROG_VERSION = "v1.4.4";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -2024,8 +2024,8 @@ void app_main(void)
   else
   {
     //-- The single pricing path for the meter rings: the receiver feeds
-    //-- every accepted telegram into the engine and the store takes the
-    //-- amounts from its open and closed buckets (dynamic tariff prices
+    //-- every accepted telegram into the engine; the store adds the open
+    //-- period's amounts to its rows and late slices amend rows directly (dynamic tariff prices
     //-- with the manual fallback inside the engine).
     esp_err_t pricingStarted = loggerTariffsPricingInit();
 
@@ -2036,10 +2036,10 @@ void app_main(void)
     else
     {
       static const loggerStorePricingHooks pricingHooks = {
-          .seedPeriod = loggerTariffsPricingSeedBucket,
-          .takeClosedPeriod = loggerTariffsPricingTakeClosedBucket,
+          .drain = loggerTariffsPricingDrain,
           .getOpenPeriod = loggerTariffsPricingGetOpenBucket,
-          .setPeriodAmount = loggerTariffsPricingSetOpenBucketAmount,
+          .consumeOpenPeriod = loggerTariffsPricingConsumeOpenBucket,
+          .discardOpenAmount = loggerTariffsPricingDiscardOpenAmount,
       };
 
       loggerReceiverSetReadingHook(loggerTariffsPricingFeedReading);
