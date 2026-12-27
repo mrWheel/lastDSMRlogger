@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -71,6 +72,7 @@
 #include "cJSON.h"
 
 static const char* tag = "loggerWeb";
+static bool webRequestAllowed(httpd_req_t* req);
 
 //-- The application's notification for a saved configuration (network
 //-- identity and MQTT live in the application, not in this component);
@@ -604,6 +606,10 @@ static esp_err_t sendError(httpd_req_t* req, httpd_err_code_t code, const char* 
   if (code >= 500)
   {
     httpd_resp_set_status(req, "500 Internal Server Error");
+  }
+  else if (code == 403)
+  {
+    httpd_resp_set_status(req, "403 Forbidden");
   }
   else if (code == 409)
   {
@@ -1448,6 +1454,10 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
   char text[LOGGER_MQTT_BROKER_MAX];
   loggerSettingsConfig candidate;
   memset(&candidate, 0, sizeof candidate);
+  loggerSettingsConfig carried;
+  memset(&carried, 0, sizeof carried);
+  bool haveCarried =
+      (loggerSettingsLoad(&carried) == ESP_OK) || loggerReceiverGetActiveConfig(&carried);
   candidate.structVersion = LOGGER_SETTINGS_VERSION;
 
   //-- The board display mode defaults to the piggyback board (today's
@@ -1555,21 +1565,16 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
   //-- not carry it), a present empty field is an explicit clear.
   const char* mqttPasswordOutcome = "kept";
 
-  if (formGet(body, "mqttPassword", text, sizeof text))
+  bool passwordSupplied = formGet(body, "mqttPassword", text, sizeof text);
+
+  if (passwordSupplied)
   {
     copyTrimmed(candidate.mqttPassword, sizeof candidate.mqttPassword, text);
     mqttPasswordOutcome = (candidate.mqttPassword[0] != '\0') ? "updated" : "cleared";
   }
-  else
+  else if (haveCarried)
   {
-    loggerSettingsConfig carried;
-
-    //-- Same precedence as the settings frame: the stored configuration
-    //-- first, the receiver's active one as the fallback.
-    if ((loggerSettingsLoad(&carried) == ESP_OK) || loggerReceiverGetActiveConfig(&carried))
-    {
-      snprintf(candidate.mqttPassword, sizeof candidate.mqttPassword, "%s", carried.mqttPassword);
-    }
+    snprintf(candidate.mqttPassword, sizeof candidate.mqttPassword, "%s", carried.mqttPassword);
   }
 
   if (formGet(body, "mqttTopTopic", text, sizeof text))
@@ -1604,6 +1609,17 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
   }
 
   candidate.mqttPort = (uint16_t)((mqttPort < 0) ? 0 : mqttPort);
+
+  //-- The broker text includes any mqtt:// or mqtts:// scheme, so comparing it
+  //-- also covers a scheme change. Never carry the old password to a new endpoint.
+  bool brokerChanged = haveCarried && ((strcmp(candidate.mqttBroker, carried.mqttBroker) != 0) ||
+                                       (candidate.mqttPort != carried.mqttPort));
+
+  if (brokerChanged && !passwordSupplied)
+  {
+    candidate.mqttPassword[0] = '\0';
+    mqttPasswordOutcome = "cleared";
+  }
 
   //-- The broadcast interval is clamped to its bounds; 0 means no broadcast.
   int mqttInterval = 0;
@@ -5817,6 +5833,169 @@ static esp_err_t handleApiV3HelpGet(httpd_req_t* req)
 //-- Server lifecycle
 //-- --------------------------------------------------------------------------
 
+typedef esp_err_t (*webRequestHandler)(httpd_req_t*);
+
+//-- Compare a Host or Origin value with one device hostname/address. The value
+//-- may carry a scheme and a port; both are ignored for this comparison.
+static bool hostValueMatches(const char* value, const char* expected)
+{
+  if ((value == NULL) || (expected == NULL) || (expected[0] == '\0'))
+  {
+    return false;
+  }
+
+  const char* start = value;
+  const char* scheme = strstr(start, "://");
+
+  if (scheme != NULL)
+  {
+    start = scheme + 3;
+  }
+
+  const char* end = start;
+
+  while ((*end != '\0') && (*end != '/') && (*end != '?') && (*end != '#'))
+  {
+    end++;
+  }
+
+  size_t length = (size_t)(end - start);
+
+  if (length == 0u)
+  {
+    return false;
+  }
+
+  if (start[0] == '[')
+  {
+    const char* close = memchr(start, ']', length);
+
+    if (close != NULL)
+    {
+      length = (size_t)(close - start) + 1u;
+    }
+  }
+  else
+  {
+    const char* colon = memchr(start, ':', length);
+
+    if (colon != NULL)
+    {
+      length = (size_t)(colon - start);
+    }
+  }
+
+  return (strlen(expected) == length) && (strncasecmp(start, expected, length) == 0);
+}
+
+//-- A request is allowed only when Host names this device and, when present,
+//-- Origin names the same device. This blocks DNS rebinding and cross-origin
+//-- driving of the unauthenticated LAN API without requiring a login.
+static bool webRequestAllowed(httpd_req_t* req)
+{
+  char host[256];
+
+  if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof host) != ESP_OK)
+  {
+    return false;
+  }
+
+  char deviceIp[16] = "";
+  char deviceHostname[LOGGER_HOSTNAME_MAX] = "";
+  esp_netif_t* station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+
+  if (station != NULL)
+  {
+    esp_netif_ip_info_t ipInfo;
+
+    if ((esp_netif_get_ip_info(station, &ipInfo) == ESP_OK) && (ipInfo.ip.addr != 0u))
+    {
+      struct in_addr address;
+      address.s_addr = ipInfo.ip.addr;
+      (void)inet_ntop(AF_INET, &address, deviceIp, sizeof deviceIp);
+    }
+
+    const char* current = NULL;
+
+    if ((esp_netif_get_hostname(station, &current) == ESP_OK) && (current != NULL) &&
+        (current[0] != '\0'))
+    {
+      snprintf(deviceHostname, sizeof deviceHostname, "%s", current);
+    }
+  }
+
+  if (deviceHostname[0] == '\0')
+  {
+    snprintf(deviceHostname, sizeof deviceHostname, "dsmrlogger");
+  }
+
+  char deviceLocalHostname[LOGGER_HOSTNAME_MAX + 7] = "";
+
+  if (strstr(deviceHostname, ".local") == NULL)
+  {
+    snprintf(deviceLocalHostname, sizeof deviceLocalHostname, "%s.local", deviceHostname);
+  }
+
+  bool hostOk = hostValueMatches(host, deviceIp) || hostValueMatches(host, deviceHostname) ||
+                hostValueMatches(host, deviceLocalHostname);
+
+  if (!hostOk)
+  {
+    LOGGER_LOGW(tag, "web request refused: Host does not name this device");
+    return false;
+  }
+
+  char origin[256];
+  esp_err_t originResult = httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof origin);
+
+  if (originResult == ESP_OK)
+  {
+    bool originOk = hostValueMatches(origin, deviceIp) ||
+                    hostValueMatches(origin, deviceHostname) ||
+                    hostValueMatches(origin, deviceLocalHostname);
+
+    if (!originOk)
+    {
+      LOGGER_LOGW(tag, "web request refused: Origin does not name this device");
+      return false;
+    }
+  }
+  else if (originResult != ESP_ERR_NOT_FOUND)
+  {
+    return false;
+  }
+
+  return true;
+}
+
+static esp_err_t guardedRequestHandler(httpd_req_t* req)
+{
+  webRequestHandler original = (webRequestHandler)req->user_ctx;
+
+  if (original == NULL)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (!webRequestAllowed(req))
+  {
+    return sendError(req, 403, "forbidden host/origin");
+  }
+
+  return original(req);
+}
+
+static esp_err_t webSocketPreHandshake(httpd_req_t* req)
+{
+  if (!webRequestAllowed(req))
+  {
+    LOGGER_LOGW(tag, "websocket handshake refused: host/origin mismatch");
+    return ESP_FAIL;
+  }
+
+  return ESP_OK;
+}
+
 static esp_err_t registerUri(httpd_handle_t handle, const char* uri, httpd_method_t method,
                              bool isWebSocket, esp_err_t (*handler)(httpd_req_t*))
 {
@@ -5824,8 +6003,14 @@ static esp_err_t registerUri(httpd_handle_t handle, const char* uri, httpd_metho
   memset(&uriHandler, 0, sizeof uriHandler);
   uriHandler.uri = uri;
   uriHandler.method = method;
-  uriHandler.handler = handler;
+  uriHandler.handler = isWebSocket ? handler : guardedRequestHandler;
+  uriHandler.user_ctx = isWebSocket ? NULL : (void*)handler;
   uriHandler.is_websocket = isWebSocket;
+
+  if (isWebSocket)
+  {
+    uriHandler.ws_pre_handshake_cb = webSocketPreHandshake;
+  }
 
   esp_err_t result = httpd_register_uri_handler(handle, &uriHandler);
 
