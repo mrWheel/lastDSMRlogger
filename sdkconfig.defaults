@@ -17,6 +17,7 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # The SPA exchanges its dynamic data with the device over a WebSocket; the
 # esp_http_server WebSocket support must be compiled in.
 CONFIG_HTTPD_WS_SUPPORT=y
+CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT=y
 
 # Socket headroom: one browser page load alone opens about five concurrent
 # connections (index.html, style.css, app.js, favicon.ico and /ws), and the
