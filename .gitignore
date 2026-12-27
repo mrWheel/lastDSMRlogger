@@ -28,7 +28,7 @@ tools/configEnergy.cfg
 *.un~
 
 # python temp
-__pycach__
+__pycache__/
 
 # macOS
 .DS_Store
