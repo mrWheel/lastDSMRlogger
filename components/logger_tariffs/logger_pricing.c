@@ -14,9 +14,10 @@
 //-- bucket at once, before retention can discard anything.
 //-- at once, before retention can discard anything.
 //--
-//-- The engine runs on its own mutex: the pricing task prices the queued
-//-- readings under it while the store hooks read the same state from the
-//-- store task. The feed hook only enqueues, so the parserDSMR UART task
+//-- The engine has no task of its own: the store task prices the queued
+//-- readings (loggerTariffsPricingDrain) on its stack, which is sized for the
+//-- ring file writes. The engine's mutex guards the state against the other
+//-- store-facing callers. The feed hook only enqueues, so the parserDSMR UART task
 //-- stays as light as reception needs it. Besides the pricing itself the
 //-- engine keeps the auxiliary billing layer (pricing.aux on the meter
 //-- store volume: the coverage, watermarks, recurring charge accruals and
@@ -50,12 +51,6 @@ static const char* tag = "pricing";
 //-- epoch cannot name a period or a price instant (the same floor the meter
 //-- store and the tariffs component use).
 #define PRICING_CLOCK_FLOOR 1700000000ULL
-
-//-- The pricing task parks on the work semaphore between bursts, but a meter
-//-- that never publishes would leave it parked forever; this idle timeout
-//-- wakes it often enough to apply due scheduled tariff price changes even
-//-- without a single reading.
-#define PRICING_IDLE_CHECK_MS 30000u
 
 //-- A validated delta allocated proportionally over a gap longer than this
 //-- many seconds flags the bucket estimated: the energy is real, its exact
@@ -95,16 +90,15 @@ static PricingChannel channelErT1;
 static PricingChannel channelErT2;
 static PricingChannel channelGas;
 
-//-- Per ring: the open bucket (the period accumulating now) and the most
-//-- recently closed bucket (the period that just ended, waiting for the
-//-- store to finalize the previous row with its final amounts).
+//-- Per ring: the newest period the engine has priced into. Its bucket
+//-- amounts are only what the ring row does not hold yet; the store adds them
+//-- at its snapshot and consumes them. Older periods have no bucket: their
+//-- slices amend the stored row directly.
 typedef struct
 {
   bool openValid;
+  bool auxRestored; //-- the auxiliary record was merged into the open bucket
   loggerStorePeriodBucket open;
-  bool closedValid;
-  loggerStorePeriodBucket closed;
-  uint64_t seededKey; //-- the period key already seeded this session (0: none)
 } PricingRing;
 
 static PricingRing pricingRings[LOGGER_RING_COUNT];
@@ -118,7 +112,7 @@ static SemaphoreHandle_t pricingMutex;
 //-- months = 145) with headroom, so an aux record outlives its ring row.
 //-- The array lives in PSRAM-preferred memory (7.5 KiB of internal RAM is
 //-- too scarce for it next to the radio stacks); every access runs under
-//-- the pricing mutex (the pricing task writes, the store and web tasks read).
+//-- the pricing mutex (the store task writes, the store and web tasks read).
 #define PRICING_AUX_MAX_RECORDS 160u
 #define PRICING_AUX_FILE_NAME "pricing.aux"
 #define PRICING_AUX_FILE_TMP_NAME "pricing.aux.tmp"
@@ -127,15 +121,21 @@ static SemaphoreHandle_t pricingMutex;
 
 //-- The recurring charge accruals of one whole-period ResolveCharges call
 //-- (at most LOGGER_CONTRACT_CHARGES_MAX lines). Static under the pricing
-//-- mutex: the pricing task stack is far too small for 16 accrual records.
+//-- mutex: a task stack is too small for 16 accrual records.
 static loggerContractChargeAccrual accrualScratch[LOGGER_CONTRACT_CHARGES_MAX];
 
 static loggerPricingAuxRecord* auxRecords;
 static uint32_t auxCount;
 static bool auxLoadAttempted;
 
+//-- A late slice changed an auxiliary record; written once per reading.
+static bool auxDirty;
+
+//-- The store's amendment lock is held for the reading being priced.
+static bool storeLocked;
+
 //-- The contract reload request (the web save/seed path raises it, the
-//-- pricing worker answers it at the next reading-queue drain).
+//-- store task answers it at the next reading-queue drain).
 static volatile bool contractReloadRequested;
 
 //-- --------------------------------------------------------------------------
@@ -655,45 +655,180 @@ static void ensureAuxLoaded(void)
 //-- Buckets
 //-- --------------------------------------------------------------------------
 
-//-- The open bucket of one ring for a period key: opened empty when the
-//-- ring has none or its period advanced (the open bucket then becomes the
-//-- closed one for the store, when it carried anything — an earlier closure
-//-- the store has not drained yet is replaced).
-static loggerStorePeriodBucket* bucketFor(PricingRing* ring, uint64_t key)
+//-- Merges one period's auxiliary record into a bucket, so coverage continues
+//-- across a reboot and a late slice extends the closed period's record.
+static void bucketMergeAux(loggerMeterRing_t ring, loggerStorePeriodBucket* bucket)
 {
-  if (!ring->openValid)
+  const loggerPricingAuxRecord* slot = (auxRecords != NULL) ? auxFind(ring, bucket->key) : NULL;
+
+  if (slot == NULL)
   {
-    memset(&ring->open, 0, sizeof ring->open);
-    ring->open.key = key;
-    ring->openValid = true;
-    return &ring->open;
+    return;
   }
 
-  if (ring->open.key == key)
+  bucket->coveredSec += slot->coveredSec;
+
+  if ((slot->firstUnix != 0u) &&
+      ((bucket->firstUnix == 0u) || (slot->firstUnix < bucket->firstUnix)))
   {
-    return &ring->open;
+    bucket->firstUnix = slot->firstUnix;
   }
 
-  bool carriedAnything = (ring->open.coveredSec > 0u) || (ring->open.amounts.importEuro != 0.0) ||
-                         (ring->open.amounts.exportEuro != 0.0) ||
-                         (ring->open.amounts.gasEuro != 0.0) || (ring->open.importWh != 0.0) ||
-                         (ring->open.exportWh != 0.0) || (ring->open.gasMilliM3 != 0.0);
-
-  if (carriedAnything)
+  if (slot->lastUnix > bucket->lastUnix)
   {
-    ring->closed = ring->open;
-    ring->closedValid = true;
-
-    //-- The period that just ended writes its auxiliary record (coverage,
-    //-- watermarks, the whole-period charge accrual, the currency and the
-    //-- repeated-hour breakdown) and the file write makes it durable.
-    auxClosePeriod((loggerMeterRing_t)(ring - pricingRings), &ring->closed);
+    bucket->lastUnix = slot->lastUnix;
   }
 
-  memset(&ring->open, 0, sizeof ring->open);
-  ring->open.key = key;
-  ring->openValid = true;
-  return &ring->open;
+  bucket->estimated = bucket->estimated || ((slot->flags & 1u) != 0u);
+
+  if (ring == LOGGER_RING_HOURS)
+  {
+    if (slot->firstUnix != 0u)
+    {
+      bucket->firstUtcHourUnix = slot->firstUnix - (slot->firstUnix % 3600u);
+    }
+
+    if (slot->dupSecondStartUnix != 0u)
+    {
+      bucket->dupSecondStartUnix = slot->dupSecondStartUnix;
+    }
+
+    bucket->dupSecondCoveredSec += slot->dupSecondCoveredSec;
+    bucket->dupSecondImportEuro += slot->dupSecondImportEuro;
+    bucket->dupSecondExportEuro += slot->dupSecondExportEuro;
+    bucket->dupSecondGasEuro += slot->dupSecondGasEuro;
+  }
+}
+
+//-- The auxiliary file is read after the store mounts, which can be after the
+//-- first bucket opened: the merge happens once, as soon as it can.
+static void restoreOpenBucket(loggerMeterRing_t ring)
+{
+  PricingRing* state = &pricingRings[ring];
+
+  if (state->openValid && !state->auxRestored && auxLoadAttempted)
+  {
+    bucketMergeAux(ring, &state->open);
+    state->auxRestored = true;
+  }
+}
+
+//-- Adds amounts to the stored row of a period that is no longer open.
+static void amendStoredPeriod(loggerMeterRing_t ring, uint64_t key,
+                              const loggerStorePeriodAmounts* amounts)
+{
+  if ((amounts->importEuro == 0.0) && (amounts->exportEuro == 0.0) && (amounts->gasEuro == 0.0))
+  {
+    return;
+  }
+
+  esp_err_t result =
+      storeLocked ? loggerStoreAmendPeriod(ring, key, amounts) : ESP_ERR_INVALID_STATE;
+
+  if (result != ESP_OK)
+  {
+    LOGGER_LOGW(tag, "ring %d period %llu could not be amended: %s", (int)ring,
+                (unsigned long long)key, esp_err_to_name(result));
+  }
+}
+
+//-- The open bucket of one ring for a period key, or NULL for a period older
+//-- than the open one: the engine never rotates backwards. Advancing writes
+//-- what the store has not consumed yet into the row of the finished period.
+static loggerStorePeriodBucket* bucketFor(loggerMeterRing_t ring, uint64_t key)
+{
+  PricingRing* state = &pricingRings[ring];
+
+  if (state->openValid)
+  {
+    restoreOpenBucket(ring);
+
+    if (key == state->open.key)
+    {
+      return &state->open;
+    }
+
+    if (key < state->open.key)
+    {
+      return NULL;
+    }
+
+    if (state->open.coveredSec > 0u)
+    {
+      //-- The finished period's auxiliary record: coverage, watermarks, the
+      //-- whole-period charge accrual and the repeated-hour breakdown.
+      auxClosePeriod(ring, &state->open);
+    }
+
+    amendStoredPeriod(ring, state->open.key, &state->open.amounts);
+  }
+
+  memset(&state->open, 0, sizeof state->open);
+  state->open.key = key;
+  state->openValid = true;
+  state->auxRestored = false;
+  restoreOpenBucket(ring);
+  return &state->open;
+}
+
+//-- Adds one slice's amounts, quantities and coverage to a bucket.
+static void accumulateSlice(loggerMeterRing_t ring, loggerStorePeriodBucket* bucket,
+                            uint64_t fromUnix, uint64_t toUnix, double importEuro,
+                            double exportEuro, double gasEuro, double importWh, double exportWh,
+                            double gasMilliM3, bool estimated)
+{
+  uint64_t sliceSec = toUnix - fromUnix;
+
+  bucket->amounts.importEuro += importEuro;
+  bucket->amounts.exportEuro += exportEuro;
+  bucket->amounts.gasEuro += gasEuro;
+  bucket->importWh += importWh;
+  bucket->exportWh += exportWh;
+  bucket->gasMilliM3 += gasMilliM3;
+  bucket->coveredSec += sliceSec;
+
+  if ((bucket->firstUnix == 0u) || (fromUnix < bucket->firstUnix))
+  {
+    bucket->firstUnix = fromUnix;
+  }
+
+  if (toUnix > bucket->lastUnix)
+  {
+    bucket->lastUnix = toUnix;
+  }
+
+  bucket->estimated = bucket->estimated || estimated;
+
+  //-- The autumn repeated hour: both occurrences price into the one local
+  //-- hour bucket (the same stripped key). The UTC hour the bucket's first
+  //-- slice fell in stands as the first occurrence; a slice from another
+  //-- UTC hour under the same local key is the second occurrence and its
+  //-- totals ride along separately, so the auxiliary layer keeps both UTC
+  //-- hour totals while the ring row shows the merged local hour. (A gap
+  //-- that crosses the transition without a boundary reading prices as one
+  //-- merged slice — the engine's documented repeated-hour behaviour — and
+  //-- lands wholly in the first occurrence's hour.)
+  if (ring == LOGGER_RING_HOURS)
+  {
+    uint64_t sliceUtcHour = fromUnix - (fromUnix % 3600ULL);
+
+    if (bucket->firstUtcHourUnix == 0ULL)
+    {
+      bucket->firstUtcHourUnix = sliceUtcHour;
+    }
+    else if (sliceUtcHour != bucket->firstUtcHourUnix)
+    {
+      if (bucket->dupSecondStartUnix == 0ULL)
+      {
+        bucket->dupSecondStartUnix = sliceUtcHour;
+      }
+
+      bucket->dupSecondCoveredSec += sliceSec;
+      bucket->dupSecondImportEuro += importEuro;
+      bucket->dupSecondExportEuro += exportEuro;
+      bucket->dupSecondGasEuro += gasEuro;
+    }
+  }
 }
 
 //-- Adds one priced slice to the hour, day and month bucket the slice's
@@ -705,8 +840,6 @@ static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro
                            double gasEuro, double importWh, double exportWh, double gasMilliM3,
                            bool estimated)
 {
-  uint64_t sliceSec = toUnix - fromUnix;
-
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
     uint64_t key = periodKeyFor(ring, fromUnix);
@@ -716,57 +849,34 @@ static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro
       continue;
     }
 
-    loggerStorePeriodBucket* bucket = bucketFor(&pricingRings[ring], key);
+    loggerStorePeriodBucket* bucket = bucketFor(ring, key);
 
-    bucket->amounts.importEuro += importEuro;
-    bucket->amounts.exportEuro += exportEuro;
-    bucket->amounts.gasEuro += gasEuro;
-    bucket->importWh += importWh;
-    bucket->exportWh += exportWh;
-    bucket->gasMilliM3 += gasMilliM3;
-    bucket->coveredSec += sliceSec;
-
-    if ((bucket->firstUnix == 0u) || (fromUnix < bucket->firstUnix))
+    if (bucket != NULL)
     {
-      bucket->firstUnix = fromUnix;
+      accumulateSlice(ring, bucket, fromUnix, toUnix, importEuro, exportEuro, gasEuro, importWh,
+                      exportWh, gasMilliM3, estimated);
+      continue;
     }
 
-    if (toUnix > bucket->lastUnix)
+    //-- A late slice (gas is priced at its M-Bus capture time): the row is
+    //-- amended now, nothing is queued.
+    loggerStorePeriodBucket late;
+    memset(&late, 0, sizeof late);
+    late.key = key;
+    bucketMergeAux(ring, &late);
+    accumulateSlice(ring, &late, fromUnix, toUnix, importEuro, exportEuro, gasEuro, importWh,
+                    exportWh, gasMilliM3, estimated);
+
+    const loggerStorePeriodAmounts delta = {
+        .importEuro = importEuro, .exportEuro = exportEuro, .gasEuro = gasEuro};
+    amendStoredPeriod(ring, key, &delta);
+
+    if (auxRecords != NULL)
     {
-      bucket->lastUnix = toUnix;
-    }
-
-    bucket->estimated = bucket->estimated || estimated;
-
-    //-- The autumn repeated hour: both occurrences price into the one local
-    //-- hour bucket (the same stripped key). The UTC hour the bucket's first
-    //-- slice fell in stands as the first occurrence; a slice from another
-    //-- UTC hour under the same local key is the second occurrence and its
-    //-- totals ride along separately, so the auxiliary layer keeps both UTC
-    //-- hour totals while the ring row shows the merged local hour. (A gap
-    //-- that crosses the transition without a boundary reading prices as one
-    //-- merged slice — the engine's documented repeated-hour behaviour — and
-    //-- lands wholly in the first occurrence's hour.)
-    if (ring == LOGGER_RING_HOURS)
-    {
-      uint64_t sliceUtcHour = fromUnix - (fromUnix % 3600ULL);
-
-      if (bucket->firstUtcHourUnix == 0ULL)
-      {
-        bucket->firstUtcHourUnix = sliceUtcHour;
-      }
-      else if (sliceUtcHour != bucket->firstUtcHourUnix)
-      {
-        if (bucket->dupSecondStartUnix == 0ULL)
-        {
-          bucket->dupSecondStartUnix = sliceUtcHour;
-        }
-
-        bucket->dupSecondCoveredSec += sliceSec;
-        bucket->dupSecondImportEuro += importEuro;
-        bucket->dupSecondExportEuro += exportEuro;
-        bucket->dupSecondGasEuro += gasEuro;
-      }
+      loggerPricingAuxRecord record;
+      auxBuildRecord(ring, &late, 0u, &record);
+      auxUpsert(&record);
+      auxDirty = true;
     }
   }
 }
@@ -895,24 +1005,16 @@ static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, dou
 
 //-- The receiver hook runs in the parserDSMR UART task, whose 4 KB stack
 //-- must stay as light as reception needs it: the hook only copies the
-//-- reading into this small ring and signals the pricing task, which runs
-//-- the whole pricing path on its own task. The ring keeps the newest
+//-- reading into this small ring and wakes the store task, which runs the
+//-- whole pricing path. The ring keeps the newest
 //-- readings; when it overflows, the oldest drops (its energy stays
 //-- unpriced and the buckets show the coverage hole — nothing is invented).
 #define PRICING_QUEUE_DEPTH 16u
-
-//-- The pricing task: below the store and the receiver, above the idle
-//-- tasks. The stack stays modest — the heavy lifting (the settings load
-//-- and the calendar walks) moved off the parserDSMR UART task into here.
-#define PRICING_TASK_STACK_BYTES 4096u
-#define PRICING_TASK_PRIORITY 2u
 
 static loggerTelegramReading pendingReadings[PRICING_QUEUE_DEPTH];
 static uint32_t pendingHead;
 static uint32_t pendingCount;
 static SemaphoreHandle_t pricingQueueMutex;
-static SemaphoreHandle_t pricingWorkSem;
-static TaskHandle_t pricingTaskHandle;
 
 //-- Validates one channel's counter move since the previous accepted
 //-- reading: false when the telegram does not publish the channel, when the
@@ -1085,8 +1187,27 @@ void loggerTariffsPricingRequestReload(void)
   contractReloadRequested = true;
 }
 
+//-- Ends a reading: writes changed auxiliary records and drops both locks.
+static void finishReading(void)
+{
+  if (auxDirty)
+  {
+    auxDirty = false;
+    auxSave();
+  }
+
+  bool locked = storeLocked;
+  storeLocked = false;
+  xSemaphoreGive(pricingMutex);
+
+  if (locked)
+  {
+    loggerStoreAmendUnlock();
+  }
+}
+
 //-- The full pricing path for one reading: the validated channel deltas,
-//-- the slice walk and the bucket fan-out. Runs on the pricing task under
+//-- the slice walk and the bucket fan-out. Runs on the store task under
 //-- the pricing mutex (the store hooks read the same state).
 static void processReading(const loggerTelegramReading* reading)
 {
@@ -1097,7 +1218,15 @@ static void processReading(const loggerTelegramReading* reading)
 
   tryLoadContract(reading->hasTime ? (int64_t)reading->timeUnix : 0);
 
+  //-- Lock order: store first, then pricing (the store calls the engine while
+  //-- it holds its lock). Held for the whole reading, so a snapshot never sees
+  //-- half of it.
+  bool locked = loggerStoreAmendLock();
+
   xSemaphoreTake(pricingMutex, portMAX_DELAY);
+
+  storeLocked = locked;
+  ensureAuxLoaded();
 
   PriceSource source;
   bool haveSource = loadPriceSource(&source);
@@ -1142,7 +1271,7 @@ static void processReading(const loggerTelegramReading* reading)
       channelGas.baselineTimeUnix = 0u;
     }
 
-    xSemaphoreGive(pricingMutex);
+    finishReading();
     return;
   }
 
@@ -1229,70 +1358,58 @@ static void processReading(const loggerTelegramReading* reading)
     priceGap(fromGas, gasTime, 0.0, 0.0, 0.0, 0.0, (double)deltaGas, &source);
   }
 
-  xSemaphoreGive(pricingMutex);
+  finishReading();
 }
 
-//-- Drains the reading ring on its own task: every queued reading runs the
-//-- full pricing path under the pricing mutex, so the store hooks always
-//-- see consistent state. The task parks on the work semaphore between
-//-- bursts; a dropped-overload reading never wakes it twice. The park carries
-//-- an idle timeout so a meter that never publishes still wakes the task
-//-- often enough to apply due scheduled tariff price changes.
-static void pricingTask(void* argument)
+//-- Prices every queued reading, on the calling (store) task, so the store
+//-- hooks always see consistent state. Also the place a saved contract is
+//-- swapped in and due scheduled tariff prices take over.
+void loggerTariffsPricingDrain(void)
 {
-  (void)argument;
+  if (pricingQueueMutex == NULL)
+  {
+    return;
+  }
 
   for (;;)
   {
-    //-- Wait for the next reading burst; the idle timeout keeps the task
-    //-- alive without readings so due tariff schedules still get applied.
-    (void)xSemaphoreTake(pricingWorkSem, pdMS_TO_TICKS(PRICING_IDLE_CHECK_MS));
+    loggerTelegramReading reading;
 
-    for (;;)
+    xSemaphoreTake(pricingQueueMutex, portMAX_DELAY);
+
+    if (pendingCount == 0u)
     {
-      loggerTelegramReading reading;
-
-      xSemaphoreTake(pricingQueueMutex, portMAX_DELAY);
-
-      if (pendingCount == 0u)
-      {
-        xSemaphoreGive(pricingQueueMutex);
-
-        //-- The queue has drained: a pending contract reload (raised by the
-        //-- web save/seed path) swaps the model in here, so every reading
-        //-- queued before the save was priced against the model it arrived
-        //-- under. A reading that arrives during the reload waits on the
-        //-- work semaphore and prices against the new model.
-        if (contractReloadRequested)
-        {
-          contractReloadRequested = false;
-          reloadContractModel();
-        }
-
-        break;
-      }
-
-      reading = pendingReadings[pendingHead];
-      pendingHead = (pendingHead + 1u) % PRICING_QUEUE_DEPTH;
-      pendingCount--;
-
       xSemaphoreGive(pricingQueueMutex);
-
-      processReading(&reading);
+      break;
     }
 
-    //-- The burst has drained (or the idle timeout expired): every scheduled
-    //-- tariff price change whose effective instant has arrived takes over
-    //-- its live price here, so the pricing engine — which only ever reads
-    //-- the live prices — values the next reading with the new rate without
-    //-- the browser or a save being involved.
-    (void)loggerSettingsApplyDueTariffSchedules();
+    reading = pendingReadings[pendingHead];
+    pendingHead = (pendingHead + 1u) % PRICING_QUEUE_DEPTH;
+    pendingCount--;
+
+    xSemaphoreGive(pricingQueueMutex);
+
+    processReading(&reading);
   }
+
+  //-- The queue has drained: a pending contract reload (raised by the web
+  //-- save/seed path) swaps the model in here, so every reading queued before
+  //-- the save was priced against the model it arrived under.
+  if (contractReloadRequested)
+  {
+    contractReloadRequested = false;
+    reloadContractModel();
+  }
+
+  //-- Every scheduled tariff price change whose effective instant has arrived
+  //-- takes over its live price here, so the engine values the next reading
+  //-- with the new rate without the browser or a save being involved.
+  (void)loggerSettingsApplyDueTariffSchedules();
 }
 
 void loggerTariffsPricingFeedReading(const loggerTelegramReading* reading)
 {
-  if ((reading == NULL) || (pricingQueueMutex == NULL) || (pricingWorkSem == NULL))
+  if ((reading == NULL) || (pricingQueueMutex == NULL))
   {
     return;
   }
@@ -1310,100 +1427,12 @@ void loggerTariffsPricingFeedReading(const loggerTelegramReading* reading)
   pendingCount++;
 
   xSemaphoreGive(pricingQueueMutex);
-  xSemaphoreGive(pricingWorkSem);
+  loggerStoreWake();
 }
 
 //-- --------------------------------------------------------------------------
 //-- Store interface
 //-- --------------------------------------------------------------------------
-
-void loggerTariffsPricingSeedBucket(loggerMeterRing_t ring, uint64_t key,
-                                    const loggerStorePeriodAmounts* stored)
-{
-  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (pricingMutex == NULL))
-  {
-    return;
-  }
-
-  xSemaphoreTake(pricingMutex, portMAX_DELAY);
-
-  ensureAuxLoaded();
-
-  PricingRing* state = &pricingRings[ring];
-
-  //-- A bucket this session already seeded ignores the call: the store seeds
-  //-- every period key once, and a second seed would double the amounts.
-  if (state->seededKey == key)
-  {
-    xSemaphoreGive(pricingMutex);
-    return;
-  }
-
-  state->seededKey = key;
-
-  loggerStorePeriodBucket* bucket = bucketFor(state, key);
-
-  if (stored != NULL)
-  {
-    bucket->amounts.importEuro += stored->importEuro;
-    bucket->amounts.exportEuro += stored->exportEuro;
-    bucket->amounts.gasEuro += stored->gasEuro;
-  }
-
-  //-- The auxiliary record of this period (when the layer holds one): the
-  //-- coverage, the watermarks, the estimated flag and the repeated-hour
-  //-- breakdown continue where the last file write left them. The amounts
-  //-- already continue from the stored row the store seeded with; the
-  //-- coverage is best-effort across a reboot inside an open period (it
-  //-- trails at most one period close behind the money).
-  loggerPricingAuxRecord* auxSlot = auxFind(ring, key);
-
-  if (auxSlot != NULL)
-  {
-    bucket->coveredSec = auxSlot->coveredSec;
-    bucket->firstUnix = auxSlot->firstUnix;
-    bucket->lastUnix = auxSlot->lastUnix;
-    bucket->estimated = (auxSlot->flags & 1u) != 0u;
-
-    if (ring == LOGGER_RING_HOURS)
-    {
-      bucket->firstUtcHourUnix =
-          (auxSlot->firstUnix != 0u) ? (auxSlot->firstUnix - (auxSlot->firstUnix % 3600u)) : 0u;
-      bucket->dupSecondStartUnix = auxSlot->dupSecondStartUnix;
-      bucket->dupSecondCoveredSec = auxSlot->dupSecondCoveredSec;
-      bucket->dupSecondImportEuro = auxSlot->dupSecondImportEuro;
-      bucket->dupSecondExportEuro = auxSlot->dupSecondExportEuro;
-      bucket->dupSecondGasEuro = auxSlot->dupSecondGasEuro;
-    }
-  }
-
-  xSemaphoreGive(pricingMutex);
-}
-
-bool loggerTariffsPricingTakeClosedBucket(loggerMeterRing_t ring, loggerStorePeriodBucket* out)
-{
-  if ((out == NULL) || (ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) ||
-      (pricingMutex == NULL))
-  {
-    return false;
-  }
-
-  xSemaphoreTake(pricingMutex, portMAX_DELAY);
-
-  PricingRing* state = &pricingRings[ring];
-
-  if (!state->closedValid)
-  {
-    xSemaphoreGive(pricingMutex);
-    return false;
-  }
-
-  *out = state->closed;
-  state->closedValid = false;
-
-  xSemaphoreGive(pricingMutex);
-  return true;
-}
 
 bool loggerTariffsPricingGetOpenBucket(loggerMeterRing_t ring, uint64_t key,
                                        loggerStorePeriodBucket* out)
@@ -1417,6 +1446,7 @@ bool loggerTariffsPricingGetOpenBucket(loggerMeterRing_t ring, uint64_t key,
   xSemaphoreTake(pricingMutex, portMAX_DELAY);
 
   ensureAuxLoaded();
+  restoreOpenBucket(ring);
 
   PricingRing* state = &pricingRings[ring];
 
@@ -1438,39 +1468,61 @@ bool loggerTariffsPricingGetOpenBucket(loggerMeterRing_t ring, uint64_t key,
   return true;
 }
 
-bool loggerTariffsPricingSetOpenBucketAmount(loggerMeterRing_t ring, uint64_t key,
-                                             loggerStorePeriodAmountKind_t kind, double euro)
+void loggerTariffsPricingConsumeOpenBucket(loggerMeterRing_t ring, uint64_t key,
+                                           const loggerStorePeriodAmounts* written)
 {
-  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (pricingMutex == NULL) ||
-      (kind < LOGGER_STORE_AMOUNT_IMPORT) || (kind >= LOGGER_STORE_AMOUNT_COUNT) || !isfinite(euro))
+  if ((written == NULL) || (ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) ||
+      (pricingMutex == NULL))
   {
-    return false;
+    return;
   }
 
   xSemaphoreTake(pricingMutex, portMAX_DELAY);
 
   PricingRing* state = &pricingRings[ring];
 
-  //-- The bucket of the period named by key: opened empty when the ring has
-  //-- none, and the previous period handed to the store as the closed one
-  //-- when it carried anything (the same hand-over a priced slice causes).
-  loggerStorePeriodBucket* bucket = bucketFor(state, key);
-
-  switch (kind)
+  //-- Subtract rather than clear: amounts priced since the copy stay pending.
+  if (state->openValid && (state->open.key == key))
   {
-  case LOGGER_STORE_AMOUNT_IMPORT:
-    bucket->amounts.importEuro = euro;
-    break;
-  case LOGGER_STORE_AMOUNT_EXPORT:
-    bucket->amounts.exportEuro = euro;
-    break;
-  default:
-    bucket->amounts.gasEuro = euro;
-    break;
+    state->open.amounts.importEuro -= written->importEuro;
+    state->open.amounts.exportEuro -= written->exportEuro;
+    state->open.amounts.gasEuro -= written->gasEuro;
   }
 
   xSemaphoreGive(pricingMutex);
-  return true;
+}
+
+void loggerTariffsPricingDiscardOpenAmount(loggerMeterRing_t ring, uint64_t key,
+                                           loggerStorePeriodAmountKind_t kind)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (pricingMutex == NULL))
+  {
+    return;
+  }
+
+  xSemaphoreTake(pricingMutex, portMAX_DELAY);
+
+  PricingRing* state = &pricingRings[ring];
+
+  if (state->openValid && (state->open.key == key))
+  {
+    switch (kind)
+    {
+    case LOGGER_STORE_AMOUNT_IMPORT:
+      state->open.amounts.importEuro = 0.0;
+      break;
+    case LOGGER_STORE_AMOUNT_EXPORT:
+      state->open.amounts.exportEuro = 0.0;
+      break;
+    case LOGGER_STORE_AMOUNT_GAS:
+      state->open.amounts.gasEuro = 0.0;
+      break;
+    default:
+      break;
+    }
+  }
+
+  xSemaphoreGive(pricingMutex);
 }
 
 //-- --------------------------------------------------------------------------
@@ -1490,26 +1542,13 @@ esp_err_t loggerTariffsPricingInit(void)
     }
   }
 
-  if ((pricingQueueMutex == NULL) && (pricingWorkSem == NULL))
+  if (pricingQueueMutex == NULL)
   {
     pricingQueueMutex = xSemaphoreCreateMutex();
-    pricingWorkSem = xSemaphoreCreateBinary();
 
-    if ((pricingQueueMutex == NULL) || (pricingWorkSem == NULL))
+    if (pricingQueueMutex == NULL)
     {
       LOGGER_LOGE(tag, "pricing reading ring could not be created, readings stay unpriced");
-      return ESP_ERR_NO_MEM;
-    }
-  }
-
-  if (pricingTaskHandle == NULL)
-  {
-    BaseType_t created = xTaskCreate(pricingTask, "pricing", PRICING_TASK_STACK_BYTES, NULL,
-                                     PRICING_TASK_PRIORITY, &pricingTaskHandle);
-
-    if (created != pdPASS)
-    {
-      LOGGER_LOGE(tag, "pricing task could not be created, readings stay unpriced");
       return ESP_ERR_NO_MEM;
     }
   }

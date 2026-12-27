@@ -28,12 +28,11 @@
 //-- flagged estimated on the bucket, while missing coverage stays missing
 //-- and is never invented from an absent telegram.
 //--
-//-- The engine keeps one open bucket per ring (key, the three period
-//-- amounts, the period quantities, the coverage and the estimated flag)
-//-- and the most recently closed bucket per ring for the store to finalize
-//-- the previous row with. The store seeds an open bucket with the amounts
-//-- the stored row already holds, so a reboot inside an open period
-//-- continues the amounts it stored instead of restarting them.
+//-- The engine keeps one open bucket per ring (key, the amounts not yet in the
+//-- ring row, the period quantities, the coverage and the estimated flag). The
+//-- ring row is the total: the store adds the bucket's amounts to it and
+//-- consumes them. The engine never rotates backwards; a slice for an older
+//-- period (gas lags the frame time) amends that period's row directly.
 //-- ==========================================================================
 
 #ifndef LOGGER_PRICING_H
@@ -64,40 +63,24 @@ void loggerTariffsPricingFeedReading(const loggerTelegramReading* reading);
 //-- Store interface (registered through loggerStoreSetPricingHooks)
 //-- --------------------------------------------------------------------------
 
-//-- Hands the amounts the stored row of one ring's period already holds to
-//-- the open bucket of that period: a reboot inside an open period
-//-- continues the amounts the ring stores instead of restarting them from
-//-- zero (the two cover disjoint instants and add up). A bucket this
-//-- session already seeded ignores the call; a bucket of another key is
-//-- closed for the store first when it carries anything. NULL stored means
-//-- the ring holds no row for the period and the amounts start from zero.
-void loggerTariffsPricingSeedBucket(loggerMeterRing_t ring, uint64_t key,
-                                    const loggerStorePeriodAmounts* stored);
-
-//-- Drains the most recently closed bucket of one ring (false when none
-//-- waits): the store finalizes the previous row with its final amounts.
-//-- An earlier closure the store did not drain in time is replaced — the
-//-- previous row then keeps the amounts its last snapshot upserted.
-bool loggerTariffsPricingTakeClosedBucket(loggerMeterRing_t ring, loggerStorePeriodBucket* out);
+//-- Prices the queued readings on the calling task. The store task calls this
+//-- on every wake (registered through loggerStoreSetPricingHooks).
+void loggerTariffsPricingDrain(void);
 
 //-- Copies the open bucket of one ring's period (false when no bucket is
-//-- open for that key, e.g. before the first reading of the period): the
-//-- store upserts the current row with these amounts.
+//-- open for that key, e.g. before the first reading of the period). Its
+//-- amounts are what the ring row does not hold yet.
 bool loggerTariffsPricingGetOpenBucket(loggerMeterRing_t ring, uint64_t key,
                                        loggerStorePeriodBucket* out);
 
-//-- Replaces one amount of the open bucket of one ring's period with the
-//-- given value; the other two amounts keep what they hold (false when the
-//-- ring holds no pricing state). The period the bucket accumulates is the
-//-- one named by key: a bucket of another period is closed for the store
-//-- first, so correcting across a period boundary hands the previous period
-//-- over instead of rewriting it. The engine holds the amounts of the period
-//-- that is accumulating now and the store mirrors them into the ring's
-//-- newest row every minute, which is why an amount priced wrongly cannot be
-//-- repaired by editing that row. Thread-safe: the store task and the console
-//-- task call it while the pricing task writes.
-bool loggerTariffsPricingSetOpenBucketAmount(loggerMeterRing_t ring, uint64_t key,
-                                             loggerStorePeriodAmountKind_t kind, double euro);
+//-- Takes amounts the store has added to the ring row out of the open bucket.
+void loggerTariffsPricingConsumeOpenBucket(loggerMeterRing_t ring, uint64_t key,
+                                           const loggerStorePeriodAmounts* written);
+
+//-- Drops one pending amount of the open bucket: the operator has replaced
+//-- that amount in the ring row.
+void loggerTariffsPricingDiscardOpenAmount(loggerMeterRing_t ring, uint64_t key,
+                                           loggerStorePeriodAmountKind_t kind);
 
 //-- --------------------------------------------------------------------------
 //-- Auxiliary billing layer (pricing.aux)
@@ -135,7 +118,7 @@ typedef struct
 //-- Copies the auxiliary record of one ring period (false when the
 //-- auxiliary layer holds none for the key, e.g. a period priced before
 //-- the layer existed or a period the storage never closed). Thread-safe:
-//-- the web and store tasks read while the pricing task writes.
+//-- the web task reads while the store task writes.
 bool loggerTariffsPricingGetAux(loggerMeterRing_t ring, uint64_t key, loggerPricingAuxRecord* out);
 
 //-- --------------------------------------------------------------------------
@@ -151,7 +134,7 @@ esp_err_t loggerTariffsPricingInit(void);
 //-- Contract activation
 //-- --------------------------------------------------------------------------
 
-//-- Asks the pricing worker to swap in the energyContract.ini as it stands
+//-- Asks the store task to swap in the energyContract.ini as it stands
 //-- now: the swap happens at the next reading-queue drain, so every
 //-- reading queued before the save was already priced against the model it
 //-- arrived under (the per-slice resolution is by measurement time, so a

@@ -150,21 +150,21 @@ typedef enum
 //-- bucket; the pricing auxiliary layer persists this breakdown.
 typedef struct
 {
-  uint64_t key; //-- period key the bucket accumulates
-  loggerStorePeriodAmounts amounts;
-  double importWh;              //-- used energy inside the period
-  double exportWh;              //-- delivered-back energy inside the period
-  double gasMilliM3;            //-- gas inside the period
-  uint64_t coveredSec;          //-- seconds inside the period with a reading
-  uint64_t firstUnix;           //-- UTC seconds of the first priced slice
-  uint64_t lastUnix;            //-- UTC seconds of the last priced slice
-  bool estimated;               //-- a proportional allocation was needed
-  uint64_t firstUtcHourUnix;    //-- UTC hour of the first slice (0: unset)
-  uint64_t dupSecondStartUnix;  //-- UTC hour of the second occurrence (0: none)
-  uint64_t dupSecondCoveredSec; //-- coverage of the second occurrence
-  double dupSecondImportEuro;   //-- import amount of the second occurrence
-  double dupSecondExportEuro;   //-- export amount of the second occurrence
-  double dupSecondGasEuro;      //-- gas amount of the second occurrence
+  uint64_t key;                     //-- period key the bucket accumulates
+  loggerStorePeriodAmounts amounts; //-- not yet written to the ring row
+  double importWh;                  //-- used energy inside the period
+  double exportWh;                  //-- delivered-back energy inside the period
+  double gasMilliM3;                //-- gas inside the period
+  uint64_t coveredSec;              //-- seconds inside the period with a reading
+  uint64_t firstUnix;               //-- UTC seconds of the first priced slice
+  uint64_t lastUnix;                //-- UTC seconds of the last priced slice
+  bool estimated;                   //-- a proportional allocation was needed
+  uint64_t firstUtcHourUnix;        //-- UTC hour of the first slice (0: unset)
+  uint64_t dupSecondStartUnix;      //-- UTC hour of the second occurrence (0: none)
+  uint64_t dupSecondCoveredSec;     //-- coverage of the second occurrence
+  double dupSecondImportEuro;       //-- import amount of the second occurrence
+  double dupSecondExportEuro;       //-- export amount of the second occurrence
+  double dupSecondGasEuro;          //-- gas amount of the second occurrence
 } loggerStorePeriodBucket;
 
 //-- The pricing interface the store task uses. The engine itself lives in
@@ -174,35 +174,41 @@ typedef struct
 //-- The pointer is read per snapshot.
 typedef struct
 {
-  //-- Hands the amounts the stored row of one ring's period already holds
-  //-- to the open bucket of that period (NULL stored: the ring holds no row
-  //-- for the period and the amounts start from zero). Seeds a reboot
-  //-- continuation of an open period.
-  void (*seedPeriod)(loggerMeterRing_t ring, uint64_t ringKey,
-                     const loggerStorePeriodAmounts* stored);
-
-  //-- Drains the most recently closed bucket of one ring (false when none
-  //-- waits). The store finalizes the previous row with the closed
-  //-- bucket's final amounts and quantities.
-  bool (*takeClosedPeriod)(loggerMeterRing_t ring, loggerStorePeriodBucket* out);
+  //-- Prices the queued readings; runs on the store task, without the amend
+  //-- lock held.
+  void (*drain)(void);
 
   //-- Copies the open bucket of one ring's period (false when no bucket is
-  //-- open for that key yet). The store upserts the current row with the
-  //-- bucket's amounts and quantities.
+  //-- open for that key yet). Its amounts are what the row does not hold yet:
+  //-- the store adds them to the stored amounts.
   bool (*getOpenPeriod)(loggerMeterRing_t ring, uint64_t ringKey, loggerStorePeriodBucket* out);
 
-  //-- Replaces one amount of the open bucket of one ring's period with the
-  //-- given value; the other two amounts keep what they hold (false when the
-  //-- engine holds no bucket for the ring). A correction of an open period
-  //-- the logger rewrites every minute, which no other path can reach.
-  bool (*setPeriodAmount)(loggerMeterRing_t ring, uint64_t ringKey,
-                          loggerStorePeriodAmountKind_t kind, double euro);
+  //-- Takes the amounts the store has written out of the open bucket.
+  void (*consumeOpenPeriod)(loggerMeterRing_t ring, uint64_t ringKey,
+                            const loggerStorePeriodAmounts* written);
+
+  //-- Drops one pending amount after the operator replaced it in the row.
+  void (*discardOpenAmount)(loggerMeterRing_t ring, uint64_t ringKey,
+                            loggerStorePeriodAmountKind_t kind);
 } loggerStorePricingHooks;
 
 //-- Registers (or with NULL, unregisters) the pricing hooks used for every
 //-- snapshot from now on. Called once at boot, before or after the store
 //-- task starts.
 void loggerStoreSetPricingHooks(const loggerStorePricingHooks* hooks);
+
+//-- Wakes the store task to drain the pricing engine; no snapshot by itself.
+void loggerStoreWake(void);
+
+//-- The ring lock of the pricing engine's amendments (false before the store
+//-- started). Take it before the engine's own lock.
+bool loggerStoreAmendLock(void);
+void loggerStoreAmendUnlock(void);
+
+//-- Adds amounts to the row of a finished period (century-stripped key),
+//-- creating the row when the ring has none. The caller holds the amend lock.
+esp_err_t loggerStoreAmendPeriod(loggerMeterRing_t ring, uint64_t ringKey,
+                                 const loggerStorePeriodAmounts* delta);
 
 //-- --------------------------------------------------------------------------
 //-- Operations
@@ -242,20 +248,14 @@ bool loggerStoreRequestSyncAndWait(uint32_t timeoutMs);
 bool loggerStoreSyncRingAndWait(loggerMeterRing_t ring, uint32_t timeoutMs);
 
 //-- Replaces one amount of the open period of one ring with the given value
-//-- (the console's bucketfix command): the pricing engine holds the amounts
-//-- of the period that is accumulating now, and the store mirrors them into
-//-- the ring's newest row every minute, so an amount priced wrongly cannot
-//-- be repaired by editing that row — the next snapshot overwrites it. This
-//-- calls the engine's setPeriodAmount hook and then commits the rings, so
-//-- the corrected amount reaches storage and a reboot inside the period
-//-- continues from it. The period must already be seeded (the engine seeds
-//-- it from the stored row at the first snapshot after a boot); a correction
-//-- that arrives earlier would be added to the seed instead of replacing it,
-//-- so this waits for the seed first. Returns ESP_OK on success,
-//-- ESP_ERR_INVALID_ARG for an invalid ring or amount kind,
+//-- (the console's bucketfix command): the editor locks that row. The value
+//-- replaces the amount in the ring row, the pricing engine drops what it had
+//-- pending for it, and the rings are committed. Returns ESP_OK on success,
+//-- ESP_ERR_INVALID_ARG for an invalid ring, amount kind or value,
 //-- ESP_ERR_NOT_SUPPORTED while no pricing engine is registered,
-//-- ESP_ERR_INVALID_STATE while the clock is not synchronised or the store
-//-- is not running, and ESP_FAIL when the engine refused the correction.
+//-- ESP_ERR_INVALID_STATE while the clock is not synchronised or the store or
+//-- ring is not available, ESP_ERR_NOT_FOUND when the period has no row and
+//-- ESP_FAIL when the commit did not complete.
 esp_err_t loggerStoreSetOpenPeriodAmount(loggerMeterRing_t ring, loggerStorePeriodAmountKind_t kind,
                                          double euro);
 
