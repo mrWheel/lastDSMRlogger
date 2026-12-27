@@ -111,7 +111,8 @@ extern const char contractHelpEnEnd[] asm("_binary_contractHelp_en_md_end");
 extern const char contractHelpNlStart[] asm("_binary_contractHelp_nl_md_start");
 extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 
-#define WEB_BODY_MAX 768
+#define WEB_CONFIG_BODY_MAX (8u * 1024u)
+#define WEB_BODY_MAX WEB_CONFIG_BODY_MAX
 #define WEB_BODY_DEADLINE_MS 10000u
 #define WEB_RECV_WAIT_TIMEOUT_S 5
 #define WEB_STATUS_JSON_BYTES 1024
@@ -121,7 +122,6 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- a whole deviceConfig.ini file (the GET ?ini export, a few kB at most):
 //-- one heap buffer sized for the larger of the two. The ?ini download
 //-- buffer carries the exported ini with the same headroom.
-#define WEB_CONFIG_BODY_MAX (8u * 1024u)
 #define WEB_CONFIG_INI_BYTES (8u * 1024u)
 //-- The power JSON also carries the bar history of the newest 90 accepted
 //-- samples (watts plus their "HH:MM:SS" time text), so it is sized for the
@@ -5132,7 +5132,9 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
 
   if (frame.len >= WEB_BODY_MAX)
   {
-    wsSendReply(req, "{\"type\":\"error\",\"request\":\"\",\"error\":\"command too long\"}");
+    LOGGER_LOGW(tag, "websocket command too long (%u bytes); closing session", (unsigned)frame.len);
+    (void)shutdown(clientFd, SHUT_RDWR);
+    wsClientRemove(clientFd);
     return ESP_OK;
   }
 
