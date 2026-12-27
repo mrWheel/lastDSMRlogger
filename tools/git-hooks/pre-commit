@@ -1,15 +1,11 @@
 #!/bin/sh
 set -e
 #
-#-- Version Date: 10-02-2026 -- (dd-mm-eeyy)
+#-- Version Date: 27-12-2026 -- (dd-mm-eeyy)
 #
+repo_root=$(git rev-parse --show-toplevel) || exit 1
+cd "$repo_root" || exit 1
+python3 tools/git-hooks/hook_guard.py
 python3 tools/git-hooks/lastChanged.py
 python3 tools/git-hooks/bumpProgVersion.py
-
-# Add only staged files (added/copied/modified)
-FILES=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(c|cpp|h)$' || true)
-
-if [ -n "$FILES" ]; then
-  echo "$FILES" | xargs clang-format -i
-  echo "$FILES" | xargs git add
-fi
+python3 tools/git-hooks/format_index.py
