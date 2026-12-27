@@ -204,6 +204,11 @@ static SemaphoreHandle_t storeWriterMutex;
 //-- task runs the whole transaction between two snapshots).
 static QueueHandle_t editorQueue;
 
+//-- Imports run on the store task too: a task of their own took so much
+//-- internal RAM that the ring library could no longer allocate its slot
+//-- directory. Its queue holds pointers to the callers' jobs.
+static QueueHandle_t importQueue;
+
 //-- System file removal (the console's confirmed delete of a live ring
 //-- file): systemRemovePending names a request the store task picks up
 //-- between two snapshots (the wake semaphore pulls the task out of its
@@ -3428,7 +3433,7 @@ static esp_err_t storeImportedRow(uint64_t timeStamp, const loggerMeterRecord* r
   return edited;
 }
 
-//-- The import itself, executed on the dedicated import task with the
+//-- The import itself, executed on the store task with the
 //-- arguments validated by the public wrapper.
 static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath,
                                 loggerPopulateMode_t mode, loggerStoreImportResult* result)
@@ -4532,12 +4537,27 @@ cleanup:
   return outcome;
 }
 
-//-- The import drives ring_file_store (LittleFS writes included), and the
-//-- component asks every driving task for at least 8 KB of stack on top of
-//-- its own locals: the console task (8 KB total) overflowed when it ran
-//-- the import itself, so a one-shot task of its own does the work.
-#define STORE_IMPORT_TASK_STACK_BYTES 12288
-#define STORE_IMPORT_TASK_PRIORITY 4
+//-- The ring library keeps one directory entry per slot in internal RAM and,
+//-- when it cannot allocate them, silently rescans the flash for every slot:
+//-- an import then takes minutes. Refuse it unless there is ample room.
+#define STORE_DIR_ENTRY_BYTES 40u
+
+static bool importMemoryAvailable(const MeterRing* ring, loggerStoreImportResult* result)
+{
+  const size_t need = 2u * STORE_DIR_ENTRY_BYTES * ((size_t)ring->maxRecords + 1u);
+  const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+  if (largest >= need)
+  {
+    return true;
+  }
+
+  snprintf(result->firstError, sizeof result->firstError,
+           "nothing changed: not enough internal memory (%u of %u bytes), try again",
+           (unsigned)largest, (unsigned)need);
+  LOGGER_LOGW(tag, "populate %s ring refused: %s", ring->name, result->firstError);
+  return false;
+}
 
 //-- Runs one import into a candidate ring and publishes it only when the
 //-- whole import is acceptable; the live ring is untouched otherwise. The
@@ -4551,6 +4571,12 @@ static void runImportTransaction(ImportJob* job)
   {
     job->outcome = ESP_ERR_INVALID_STATE;
     snprintf(result->firstError, sizeof result->firstError, "the ring is not available");
+    return;
+  }
+
+  if (!importMemoryAvailable(active, result))
+  {
+    job->outcome = ESP_ERR_NO_MEM;
     return;
   }
 
@@ -4619,43 +4645,21 @@ static void runImportTransaction(ImportJob* job)
   loggerStoreCandidateDiscard(&importCandidate);
 }
 
-static void importRingTask(void* argument)
+//-- One queued import, on the store task between two snapshots. The import
+//-- is a whole-ring writer: it never runs alongside an editor Save (writer
+//-- lock) or a walk of the handle it swaps (access lock).
+static void runImportJob(ImportJob* job)
 {
-  ImportJob* job = (ImportJob*)argument;
-
-  //-- A consumption import needs its cumulative anchor before it takes the
-  //-- store writer locks. Waiting here keeps editor saves and other ring
-  //-- writers available while the next telegram arrives.
-  if (job->consumptionFormat)
-  {
-    job->outcome = consumptionImportWaitAnchor(&job->anchor, job->result);
-
-    if (job->outcome != ESP_OK)
-    {
-      xSemaphoreGive(job->done);
-      vTaskDelete(NULL);
-      return;
-    }
-  }
-
-  //-- The import is a whole-ring writer too: it never runs alongside an
-  //-- editor Save (writer lock) and never against a handle that one is
-  //-- about to close (access lock).
   if (!storeTakeLocks(pdMS_TO_TICKS(60000)))
   {
     job->outcome = ESP_ERR_INVALID_STATE;
     snprintf(job->result->firstError, sizeof job->result->firstError,
-             "the ring is busy (an editor save is publishing); try again");
-    xSemaphoreGive(job->done);
-    vTaskDelete(NULL);
+             "the ring is busy (another writer or a long read); try again");
     return;
   }
 
   runImportTransaction(job);
-
   storeReleaseLocks();
-  xSemaphoreGive(job->done);
-  vTaskDelete(NULL);
 }
 
 //-- Selects JSON import by the .json suffix or by a leading JSON object,
@@ -4742,16 +4746,32 @@ static esp_err_t populateRingCommon(loggerMeterRing_t ring, const char* relative
   job.done = done;
   job.outcome = ESP_FAIL;
 
-  if (xTaskCreate(importRingTask, "ringImport", STORE_IMPORT_TASK_STACK_BYTES, &job,
-                  STORE_IMPORT_TASK_PRIORITY, NULL) != pdPASS)
+  //-- A consumption import needs its cumulative anchor first. Waiting here,
+  //-- on the caller's task, keeps the store task and the locks free while the
+  //-- next telegram arrives.
+  if (job.consumptionFormat)
   {
-    vSemaphoreDelete(done);
-    LOGGER_LOGE(tag, "could not create the ring import task");
-    return ESP_ERR_NO_MEM;
+    job.outcome = consumptionImportWaitAnchor(&job.anchor, result);
+
+    if (job.outcome != ESP_OK)
+    {
+      vSemaphoreDelete(done);
+      return job.outcome;
+    }
   }
 
-  //-- One small csv lands in milliseconds; the wait only ever lasts as long
-  //-- as the LittleFS writes of the imported periods take.
+  ImportJob* queued = &job;
+
+  if ((importQueue == NULL) || (xQueueSend(importQueue, &queued, pdMS_TO_TICKS(5000)) != pdTRUE))
+  {
+    vSemaphoreDelete(done);
+    snprintf(result->firstError, sizeof result->firstError, "the meter store is busy; try again");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  loggerStoreWake();
+
+  //-- The store task owns the job until it answers.
   xSemaphoreTake(done, portMAX_DELAY);
   vSemaphoreDelete(done);
 
@@ -6003,14 +6023,12 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
 //-- failing) has nothing to commit.
 static void syncRing(loggerMeterRing_t ring)
 {
-  //-- An import swaps the ring file from its own task.
-  if (!storeTakeAccess(portMAX_DELAY))
+  if (rings[ring].handle == NULL)
   {
     return;
   }
 
-  esp_err_t result = (rings[ring].handle != NULL) ? ringFileSync(rings[ring].handle) : ESP_OK;
-  storeReleaseAccess();
+  esp_err_t result = ringFileSync(rings[ring].handle);
 
   if (result != ESP_OK)
   {
@@ -6332,7 +6350,8 @@ static void drainPricing(void)
 static bool storeRequestPending(void)
 {
   return systemRemovePending || ringUploadPending || syncRequested || (syncForcedRing >= 0) ||
-         ((editorQueue != NULL) && (uxQueueMessagesWaiting(editorQueue) > 0u));
+         ((editorQueue != NULL) && (uxQueueMessagesWaiting(editorQueue) > 0u)) ||
+         ((importQueue != NULL) && (uxQueueMessagesWaiting(importQueue) > 0u));
 }
 
 //-- Sleeps until the minute tick or a console/web request, pricing the
@@ -6404,6 +6423,14 @@ static void storeTask(void* argument)
     {
       runEditorJob(editorJob);
       xSemaphoreGive(editorJob->done);
+    }
+
+    ImportJob* importJob = NULL;
+
+    while ((importQueue != NULL) && (xQueueReceive(importQueue, &importJob, 0) == pdTRUE))
+    {
+      runImportJob(importJob);
+      xSemaphoreGive(importJob->done);
     }
 
     //-- The confirmed system file removal (the console's delete of a live
@@ -6761,6 +6788,16 @@ esp_err_t loggerStoreInit(void)
     if (storeWriterMutex == NULL)
     {
       LOGGER_LOGE(tag, "could not create the store writer mutex");
+      return ESP_ERR_NO_MEM;
+    }
+  }
+
+  if (importQueue == NULL)
+  {
+    importQueue = xQueueCreate(2, sizeof(ImportJob*));
+
+    if (importQueue == NULL)
+    {
       return ESP_ERR_NO_MEM;
     }
   }
