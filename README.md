@@ -1,10 +1,11 @@
 # lastDSMRlogger
 <!--
-fileVersion: [142] - 26-12-2026 - 01:54
+fileVersion: [144] - 27-12-2026 - 16:20
 
-Buildnumber: 112
+Buildnumber: 114
+ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
-Last update-date: 2026-12-26
+Last update-date: 2026-12-27
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -166,7 +167,7 @@ trusted local network only.
 |parserDSMR                |ESP Component Registry `mrwheel/parserdsmr`, published from `https://github.com/mrWheel/parserDSMR`           |`^0.10.0` — added with `idf.py add-dependency "mrwheel/parserDSMR^0.10.0"` (registry names are lowercase; the `REQUIRES` name and the console `version` command report the lowercase `parserdsmr`) |
 |esp32_s3_piggyback        |`https://github.com/mrWheel/esp32-s3-Piggyback`, component directory `components/esp32_s3_piggyback`       |component version `v1.7.4` (the `PROG_VERSION` string in `esp32_s3_piggyback.c`), vendored under `components/` — the only dependency not taken from the registry (see below); its text engine adds the registry dependency `espressif/freetype ==2.15.0` |
 |esp-idf-wifi-provisioner  |ESP Component Registry `michmich/esp-idf-wifi-provisioner`                                                  |version `0.4.0` (upstream commit `2c7aaa6aa0e319a429186ee470e137b8579f632f`) |
-|ring_file_store           |ESP Component Registry `mrwheel/ring_file_store`                                                            |`^0.1.3` |
+|ring_file_store           |ESP Component Registry `mrwheel/ring_file_store`                                                            |`^0.1.4` |
 |littlefs                  |ESP Component Registry `joltwallet/littlefs`                                                                |`^1.23.1` |
 |smb_server                |ESP Component Registry `mrwheel/smb_server`                                                                 |`^0.3.2` (GPL-3.0, guest-only read/write SMB2/SMB3 file server) |
 |mqtt                      |ESP Component Registry `espressif/mqtt`                                                                     |`^1.1.0` (MQTT client for telegram publication and the tariff subscription) |
@@ -1448,14 +1449,11 @@ python $IDF_PATH/components/partition_table/parttool.py \
   -p PORT write_partition --partition-name storage --input build/storage.bin
 ```
 
-Note: listing a nearly full ring — `showring` or the web pages — makes the
-`ring_file_store` iterator inspect every slot on every step, which costs a
-very large number of flash reads once a ring is full; a listing of the
-73-hour ring can then run for minutes and the task watchdog will report the
-busy task while it walks. The minute store keeps running: its upsert simply
-waits for the listing to release the ring. The cost sits in the component's
-iterator (no slot cache: `rfsRankGreater` re-reads every slot per candidate);
-a maintainer-side fix would make full-ring listings fast again.
+Note: `ring_file_store` 0.1.4 keeps a per-handle slot directory cache. A
+full-ring listing needs one storage scan per disk epoch; subsequent membership
+and ranking queries use RAM. The directory and scan buffer use PSRAM-preferred
+allocation during handle setup and before resize. Handle setup and resize report
+allocation failure with `ESP_ERR_NO_MEM`; query paths do not allocate the directory.
 
 ## 7. RAM limits (documented target configuration)
 
