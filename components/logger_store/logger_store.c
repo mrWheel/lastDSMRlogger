@@ -2782,18 +2782,10 @@ esp_err_t loggerStoreApplyRingEdits(loggerMeterRing_t ring, const loggerStoreRow
     xSemaphoreGive(storeWakeSem);
   }
 
-  const bool answered = (xSemaphoreTake(done, pdMS_TO_TICKS(120000)) == pdTRUE);
+  //-- The store task owns the job until it answers. Waiting without a timeout
+  //-- keeps the caller stack, edits and outReason alive for the whole job.
+  xSemaphoreTake(done, portMAX_DELAY);
   vSemaphoreDelete(done);
-
-  if (!answered)
-  {
-    if ((outReason != NULL) && (reasonSize > 0u))
-    {
-      snprintf(outReason, reasonSize, "the store task did not answer the save in time");
-    }
-
-    return ESP_ERR_TIMEOUT;
-  }
 
   return job.outcome;
 }
