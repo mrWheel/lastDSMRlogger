@@ -402,8 +402,8 @@ typedef enum
 {
   LOGGER_POPULATE_MERGE = 0, //-- keeps stored records and backfills every free
                              //-- slot of the retained window (the default)
-  LOGGER_POPULATE_OVERWRITE, //-- clears the ring before the first data line,
-                             //-- so the file alone names the stored periods
+  LOGGER_POPULATE_OVERWRITE, //-- replaces the ring with the file; any refused
+                             //-- or rejected line fails the whole import
   LOGGER_POPULATE_UPDATE,    //-- only revises periods the ring already stores;
                              //-- keys it does not hold are refused
   LOGGER_POPULATE_COUNT
@@ -434,9 +434,12 @@ typedef struct
 //-- amount rubrics ti, te, tg and nc are unchanged; blank amounts are valued
 //-- from the entered consumption with the stored manual rates, and blank nc
 //-- uses the prorated monthly network amount. Unknown columns are skipped.
-//-- MERGE backfills the retained window, OVERWRITE clears the ring just before
-//-- the first valid data line, and UPDATE only revises stored periods. An
-//-- import that never reaches a valid data line leaves the ring untouched.
+//-- MERGE backfills the retained window, OVERWRITE replaces the ring, and
+//-- UPDATE only revises stored periods. The import is written to a candidate
+//-- ring and published in one swap: a storage failure, a rejected or refused
+//-- row in OVERWRITE, or nothing but refusals leaves the live ring untouched
+//-- and returns an error. So does an import without a valid data line in
+//-- OVERWRITE.
 //-- A ringfile JSON document is validated in full and its cumulative readings
 //-- and stored amounts are written directly, without the CSV telegram anchor.
 //-- The path is relative to the LittleFS mount point and may not climb out of
