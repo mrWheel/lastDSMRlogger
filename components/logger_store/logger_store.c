@@ -34,7 +34,7 @@
 //-- amounts priced with the mean of the manual tariff 1 and tariff 2 prices
 //-- per direction, and the prorated network and transport month amount). A
 //-- mode picks what happens to the records the ring already holds: merge
-//-- (default) backfills, overwrite clears the ring before importing and update
+//-- (default) backfills, overwrite replaces the whole ring and update
 //-- only revises stored periods. The console's ring2csv command writes one
 //-- ring back to the volume root as a re-importable consumption csv through
 //-- loggerStoreRingToCsv().
@@ -55,6 +55,7 @@
 
 #include "logger_store.h"
 #include "logger_store_amend.h"
+#include "logger_store_import.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -202,6 +203,11 @@ static SemaphoreHandle_t storeWriterMutex;
 //-- completion token, so a Save never races the minute snapshot (the store
 //-- task runs the whole transaction between two snapshots).
 static QueueHandle_t editorQueue;
+
+//-- Imports run on the store task too: a task of their own took so much
+//-- internal RAM that the ring library could no longer allocate its slot
+//-- directory. Its queue holds pointers to the callers' jobs.
+static QueueHandle_t importQueue;
 
 //-- System file removal (the console's confirmed delete of a live ring
 //-- file): systemRemovePending names a request the store task picks up
@@ -1293,8 +1299,8 @@ esp_err_t loggerStoreListRecords(loggerMeterRing_t ring, loggerStoreRecordVisito
 //-- ==========================================================================
 
 //-- Volume companions of one ring file during a Save.
-#define EDITOR_JOURNAL_SUFFIX ".edit.tmp"
-#define EDITOR_BACKUP_SUFFIX ".bak"
+#define EDITOR_JOURNAL_SUFFIX LOGGER_STORE_JOURNAL_SUFFIX
+#define EDITOR_BACKUP_SUFFIX LOGGER_STORE_BACKUP_SUFFIX
 #define EDITOR_PATH_BYTES 320
 
 //-- Readable name of a ring_file_store result code, defined with the
@@ -2123,6 +2129,11 @@ static float editorRound2(float value)
   return roundf(value * 100.0f) / 100.0f;
 }
 
+static bool reopenMeterRing(void* context)
+{
+  return openMeterRing((MeterRing*)context);
+}
+
 //-- The whole Save, on the store task between two snapshots.
 static void runEditorJob(EditorJob* job)
 {
@@ -2571,10 +2582,8 @@ static void runEditorJob(EditorJob* job)
   //-- records added oldest to newest (append order keeps the logical
   //-- order), flushed and closed.
   char journalPath[EDITOR_PATH_BYTES];
-  char backupPath[EDITOR_PATH_BYTES];
   char lockPath[EDITOR_PATH_BYTES + 8];
   snprintf(journalPath, sizeof journalPath, "%s%s", active->path, EDITOR_JOURNAL_SUFFIX);
-  snprintf(backupPath, sizeof backupPath, "%s%s", active->path, EDITOR_BACKUP_SUFFIX);
 
   (void)unlink(journalPath);
   snprintf(lockPath, sizeof lockPath, "%s.lck", journalPath);
@@ -2687,48 +2696,15 @@ static void runEditorJob(EditorJob* job)
     goto cleanup;
   }
 
-  //-- The publish, still on the store task between two snapshots: flush
-  //-- and close the live handle, then the two renames. Each crash moment
-  //-- leaves a state startup recovery resolves to the old or the new ring.
-  (void)ringFileSync(active->handle);
-  ringFileClose(active->handle);
-  active->handle = NULL;
+  //-- The publish, still on the store task between two snapshots.
+  const char* problem = "";
 
-  (void)unlink(backupPath);
-  result = rename(active->path, backupPath);
-
-  if (result != 0)
+  if (loggerStoreSwapRing(active->path, journalPath, &active->handle, reopenMeterRing, active,
+                          &problem) != ESP_OK)
   {
-    openMeterRing(active);
-    editorFail(job, ESP_FAIL,
-               "the live ring could not be moved aside (errno %d): the old ring "
-               "stays in place",
-               errno);
+    editorFail(job, ESP_FAIL, "%s", problem);
     goto cleanup;
   }
-
-  result = rename(journalPath, active->path);
-
-  if (result != 0)
-  {
-    (void)rename(backupPath, active->path);
-    openMeterRing(active);
-    editorFail(job, ESP_FAIL,
-               "the new ring could not be published (errno %d): the old ring was restored", errno);
-    goto cleanup;
-  }
-
-  if (!openMeterRing(active))
-  {
-    (void)unlink(active->path);
-    (void)rename(backupPath, active->path);
-    (void)openMeterRing(active);
-    editorFail(job, ESP_FAIL,
-               "the new ring could not be opened after the swap: the old ring was restored");
-    goto cleanup;
-  }
-
-  (void)unlink(backupPath);
 
   LOGGER_LOGI(tag, "editor save published the %s ring: %" PRIu32 " record(s)", active->name, count);
   job->outcome = ESP_OK;
@@ -3429,46 +3405,15 @@ static void zeroPendingImportAmounts(ImportPendingRow* pending)
   }
 }
 
-//-- Writes one parsed and valued import line into the ring (update mode
-//-- revises keys the ring already stores, merge and overwrite modes let
-//-- ringFileEdit backfill historical periods), counts the outcome into the
-//-- result and names the first refusal.
-static esp_err_t storeImportedRow(loggerMeterRing_t ring, uint64_t timeStamp,
-                                  const loggerMeterRecord* record, const char* keyText,
-                                  loggerPopulateMode_t mode, loggerStoreImportResult* result)
+//-- The candidate ring of the running import (one at a time: writer lock).
+static loggerStoreCandidate importCandidate;
+
+//-- Writes one parsed and valued import line into the candidate, counts the
+//-- outcome into the result and names the first refusal.
+static esp_err_t storeImportedRow(uint64_t timeStamp, const loggerMeterRecord* record,
+                                  const char* keyText, loggerStoreImportResult* result)
 {
-  esp_err_t edited;
-
-  if (mode == LOGGER_POPULATE_UPDATE)
-  {
-    //-- Update mode never adds a period: only keys the ring already
-    //-- stores get their values revised, everything else is refused.
-    uint64_t usedKey = 0u;
-    ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
-    MeterRingEntry stored;
-
-    if ((ringFileGranularityFromSchemaId(rings[ring].schemaId, &granularity) != ESP_OK) ||
-        (ringFileTimeStampToUsedKey(timeStamp, granularity, &usedKey) != ESP_OK))
-    {
-      edited = ESP_ERR_INVALID_ARG;
-    }
-    else
-    {
-      edited = ringFileReadByKey(rings[ring].handle, usedKey, &stored);
-
-      if (edited == ESP_OK)
-      {
-        edited = ringFileEdit(rings[ring].handle, timeStamp, record);
-      }
-    }
-  }
-  else
-  {
-    //-- ringFileEdit backfills historical periods (ringFileAdd would refuse
-    //-- anything older than the newest stored bucket) and keeps its
-    //-- position when the period is already active.
-    edited = ringFileEdit(rings[ring].handle, timeStamp, record);
-  }
+  const esp_err_t edited = loggerStoreCandidateWrite(&importCandidate, timeStamp, record);
 
   if (edited == ESP_OK)
   {
@@ -3488,30 +3433,7 @@ static esp_err_t storeImportedRow(loggerMeterRing_t ring, uint64_t timeStamp,
   return edited;
 }
 
-//-- Overwrite mode empties the ring just before the first line lands, so
-//-- an import that never reaches a valid data line leaves the ring
-//-- untouched. One-shot: a later call (the last line's flush) does nothing.
-static esp_err_t ensureImportRingCleared(loggerMeterRing_t ring, loggerPopulateMode_t mode,
-                                         bool* ringCleared, loggerStoreImportResult* result)
-{
-  if ((mode != LOGGER_POPULATE_OVERWRITE) || *ringCleared)
-  {
-    return ESP_OK;
-  }
-
-  *ringCleared = true;
-  esp_err_t cleared = ringFileClear(rings[ring].handle);
-
-  if (cleared != ESP_OK)
-  {
-    snprintf(result->firstError, sizeof result->firstError, "could not clear the ring: %s",
-             importErrName(cleared));
-  }
-
-  return cleared;
-}
-
-//-- The import itself, executed on the dedicated import task with the
+//-- The import itself, executed on the store task with the
 //-- arguments validated by the public wrapper.
 static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath,
                                 loggerPopulateMode_t mode, loggerStoreImportResult* result)
@@ -3550,7 +3472,6 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
   }
 
   bool headerRead = false;
-  bool ringCleared = false;
   esp_err_t outcome = ESP_OK;
   char line[STORE_IMPORT_LINE_BYTES];
 
@@ -3737,16 +3658,7 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
       completeImportPair(ring, &pending, &missingImport, &missingExport, &missingGas, &record,
                          timeStamp, &settings);
       zeroPendingImportAmounts(&pending);
-
-      esp_err_t cleared = ensureImportRingCleared(ring, mode, &ringCleared, result);
-
-      if (cleared != ESP_OK)
-      {
-        outcome = cleared;
-        break;
-      }
-
-      storeImportedRow(ring, pending.timeStamp, &pending.record, pending.keyText, mode, result);
+      storeImportedRow(pending.timeStamp, &pending.record, pending.keyText, result);
     }
 
     pending.valid = true;
@@ -3763,32 +3675,10 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
   if (pending.valid && (outcome == ESP_OK))
   {
     zeroPendingImportAmounts(&pending);
-
-    esp_err_t cleared = ensureImportRingCleared(ring, mode, &ringCleared, result);
-
-    if (cleared != ESP_OK)
-    {
-      outcome = cleared;
-    }
-    else
-    {
-      storeImportedRow(ring, pending.timeStamp, &pending.record, pending.keyText, mode, result);
-    }
+    storeImportedRow(pending.timeStamp, &pending.record, pending.keyText, result);
   }
 
   fclose(file);
-
-  if (headerRead && (outcome == ESP_OK))
-  {
-    esp_err_t synced = ringFileSync(rings[ring].handle);
-
-    if (synced != ESP_OK)
-    {
-      outcome = synced;
-      snprintf(result->firstError, sizeof result->firstError, "could not synchronize: %s",
-               importErrName(synced));
-    }
-  }
 
   if (!headerRead && (outcome == ESP_OK))
   {
@@ -4332,32 +4222,9 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
     }
   }
 
-  bool ringCleared = false;
-
   for (uint32_t index = 0u; index < rowCount; index++)
   {
-    const esp_err_t cleared = ensureImportRingCleared(ring, mode, &ringCleared, result);
-
-    if (cleared != ESP_OK)
-    {
-      outcome = cleared;
-      break;
-    }
-
-    (void)storeImportedRow(ring, rows[index].timeStamp, &rows[index].record, rows[index].keyText,
-                           mode, result);
-  }
-
-  if ((outcome == ESP_OK) && (rowCount > 0u))
-  {
-    const esp_err_t synced = ringFileSync(rings[ring].handle);
-
-    if (synced != ESP_OK)
-    {
-      outcome = synced;
-      snprintf(result->firstError, sizeof result->firstError, "could not synchronize: %s",
-               importErrName(synced));
-    }
+    (void)storeImportedRow(rows[index].timeStamp, &rows[index].record, rows[index].keyText, result);
   }
 
   LOGGER_LOGI(
@@ -4645,30 +4512,10 @@ static esp_err_t importJsonRingFile(loggerMeterRing_t ring, const char* relative
   }
 
   qsort(rows, rowCount, sizeof *rows, jsonImportRowCompare);
-  bool ringCleared = false;
 
   for (uint32_t index = 0u; index < rowCount; index++)
   {
-    const esp_err_t cleared = ensureImportRingCleared(ring, mode, &ringCleared, result);
-
-    if (cleared != ESP_OK)
-    {
-      outcome = cleared;
-      goto cleanup;
-    }
-
-    (void)storeImportedRow(ring, rows[index].timeStamp, &rows[index].record, rows[index].keyText,
-                           mode, result);
-  }
-
-  const esp_err_t synced = ringFileSync(rings[ring].handle);
-
-  if (synced != ESP_OK)
-  {
-    outcome = synced;
-    snprintf(result->firstError, sizeof result->firstError, "could not synchronize: %s",
-             importErrName(synced));
-    goto cleanup;
+    (void)storeImportedRow(rows[index].timeStamp, &rows[index].record, rows[index].keyText, result);
   }
 
   LOGGER_LOGI(tag,
@@ -4690,42 +4537,56 @@ cleanup:
   return outcome;
 }
 
-//-- The import drives ring_file_store (LittleFS writes included), and the
-//-- component asks every driving task for at least 8 KB of stack on top of
-//-- its own locals: the console task (8 KB total) overflowed when it ran
-//-- the import itself, so a one-shot task of its own does the work.
-#define STORE_IMPORT_TASK_STACK_BYTES 10240
-#define STORE_IMPORT_TASK_PRIORITY 4
+//-- The ring library keeps one directory entry per slot in internal RAM and,
+//-- when it cannot allocate them, silently rescans the flash for every slot:
+//-- an import then takes minutes. Refuse it unless there is ample room.
+#define STORE_DIR_ENTRY_BYTES 40u
 
-static void importRingTask(void* argument)
+static bool importMemoryAvailable(const MeterRing* ring, loggerStoreImportResult* result)
 {
-  ImportJob* job = (ImportJob*)argument;
+  const size_t need = 2u * STORE_DIR_ENTRY_BYTES * ((size_t)ring->maxRecords + 1u);
+  const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
-  //-- A consumption import needs its cumulative anchor before it takes the
-  //-- store writer locks. Waiting here keeps editor saves and other ring
-  //-- writers available while the next telegram arrives.
-  if (job->consumptionFormat)
+  if (largest >= need)
   {
-    job->outcome = consumptionImportWaitAnchor(&job->anchor, job->result);
-
-    if (job->outcome != ESP_OK)
-    {
-      xSemaphoreGive(job->done);
-      vTaskDelete(NULL);
-      return;
-    }
+    return true;
   }
 
-  //-- The import is a whole-ring writer too: it never runs alongside an
-  //-- editor Save (writer lock) and never against a handle that one is
-  //-- about to close (access lock).
-  if (!storeTakeLocks(pdMS_TO_TICKS(60000)))
+  snprintf(result->firstError, sizeof result->firstError,
+           "nothing changed: not enough internal memory (%u of %u bytes), try again",
+           (unsigned)largest, (unsigned)need);
+  LOGGER_LOGW(tag, "populate %s ring refused: %s", ring->name, result->firstError);
+  return false;
+}
+
+//-- Runs one import into a candidate ring and publishes it only when the
+//-- whole import is acceptable; the live ring is untouched otherwise. The
+//-- caller holds both store locks.
+static void runImportTransaction(ImportJob* job)
+{
+  MeterRing* active = &rings[job->ring];
+  loggerStoreImportResult* result = job->result;
+
+  if (active->handle == NULL)
   {
     job->outcome = ESP_ERR_INVALID_STATE;
-    snprintf(job->result->firstError, sizeof job->result->firstError,
-             "the ring is busy (an editor save is publishing); try again");
-    xSemaphoreGive(job->done);
-    vTaskDelete(NULL);
+    snprintf(result->firstError, sizeof result->firstError, "the ring is not available");
+    return;
+  }
+
+  if (!importMemoryAvailable(active, result))
+  {
+    job->outcome = ESP_ERR_NO_MEM;
+    return;
+  }
+
+  job->outcome = loggerStoreCandidateBegin(&importCandidate, active->path, active->handle,
+                                           active->schemaId, job->mode);
+
+  if (job->outcome != ESP_OK)
+  {
+    snprintf(result->firstError, sizeof result->firstError,
+             "nothing changed: no candidate ring (%s)", importErrName(job->outcome));
     return;
   }
 
@@ -4743,9 +4604,62 @@ static void importRingTask(void* argument)
     job->outcome = importRingFile(job->ring, job->relativePath, job->mode, job->result);
   }
 
+  const char* problem = "";
+
+  if ((job->outcome == ESP_OK) && !loggerStoreCandidateAcceptable(&importCandidate, result))
+  {
+    job->outcome = (importCandidate.failure != ESP_OK) ? importCandidate.failure : ESP_FAIL;
+    problem = (importCandidate.failure != ESP_OK) ? "a write failed"
+              : (result->bucketsRefused > 0u)     ? "rows were refused"
+                                                  : "lines were rejected";
+  }
+
+  //-- Nothing written: the live ring already is the result.
+  if ((job->outcome == ESP_OK) && (result->bucketsWritten > 0u))
+  {
+    job->outcome = loggerStoreCandidateFinish(&importCandidate);
+    problem = "the candidate ring did not verify";
+
+    if (job->outcome == ESP_OK)
+    {
+      job->outcome = loggerStoreSwapRing(active->path, importCandidate.path, &active->handle,
+                                         reopenMeterRing, active, &problem);
+    }
+  }
+
+  if (job->outcome != ESP_OK)
+  {
+    result->bucketsWritten = 0u;
+
+    if (problem[0] != '\0')
+    {
+      char first[sizeof result->firstError];
+      snprintf(first, sizeof first, "%s", result->firstError);
+      snprintf(result->firstError, sizeof result->firstError, "nothing changed, %s%s%.50s", problem,
+               (first[0] != '\0') ? ": " : "", first);
+    }
+
+    LOGGER_LOGW(tag, "populate %s ring failed: %s", active->name, result->firstError);
+  }
+
+  loggerStoreCandidateDiscard(&importCandidate);
+}
+
+//-- One queued import, on the store task between two snapshots. The import
+//-- is a whole-ring writer: it never runs alongside an editor Save (writer
+//-- lock) or a walk of the handle it swaps (access lock).
+static void runImportJob(ImportJob* job)
+{
+  if (!storeTakeLocks(pdMS_TO_TICKS(60000)))
+  {
+    job->outcome = ESP_ERR_INVALID_STATE;
+    snprintf(job->result->firstError, sizeof job->result->firstError,
+             "the ring is busy (another writer or a long read); try again");
+    return;
+  }
+
+  runImportTransaction(job);
   storeReleaseLocks();
-  xSemaphoreGive(job->done);
-  vTaskDelete(NULL);
 }
 
 //-- Selects JSON import by the .json suffix or by a leading JSON object,
@@ -4832,16 +4746,32 @@ static esp_err_t populateRingCommon(loggerMeterRing_t ring, const char* relative
   job.done = done;
   job.outcome = ESP_FAIL;
 
-  if (xTaskCreate(importRingTask, "ringImport", STORE_IMPORT_TASK_STACK_BYTES, &job,
-                  STORE_IMPORT_TASK_PRIORITY, NULL) != pdPASS)
+  //-- A consumption import needs its cumulative anchor first. Waiting here,
+  //-- on the caller's task, keeps the store task and the locks free while the
+  //-- next telegram arrives.
+  if (job.consumptionFormat)
   {
-    vSemaphoreDelete(done);
-    LOGGER_LOGE(tag, "could not create the ring import task");
-    return ESP_ERR_NO_MEM;
+    job.outcome = consumptionImportWaitAnchor(&job.anchor, result);
+
+    if (job.outcome != ESP_OK)
+    {
+      vSemaphoreDelete(done);
+      return job.outcome;
+    }
   }
 
-  //-- One small csv lands in milliseconds; the wait only ever lasts as long
-  //-- as the LittleFS writes of the imported periods take.
+  ImportJob* queued = &job;
+
+  if ((importQueue == NULL) || (xQueueSend(importQueue, &queued, pdMS_TO_TICKS(5000)) != pdTRUE))
+  {
+    vSemaphoreDelete(done);
+    snprintf(result->firstError, sizeof result->firstError, "the meter store is busy; try again");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  loggerStoreWake();
+
+  //-- The store task owns the job until it answers.
   xSemaphoreTake(done, portMAX_DELAY);
   vSemaphoreDelete(done);
 
@@ -6420,7 +6350,8 @@ static void drainPricing(void)
 static bool storeRequestPending(void)
 {
   return systemRemovePending || ringUploadPending || syncRequested || (syncForcedRing >= 0) ||
-         ((editorQueue != NULL) && (uxQueueMessagesWaiting(editorQueue) > 0u));
+         ((editorQueue != NULL) && (uxQueueMessagesWaiting(editorQueue) > 0u)) ||
+         ((importQueue != NULL) && (uxQueueMessagesWaiting(importQueue) > 0u));
 }
 
 //-- Sleeps until the minute tick or a console/web request, pricing the
@@ -6492,6 +6423,14 @@ static void storeTask(void* argument)
     {
       runEditorJob(editorJob);
       xSemaphoreGive(editorJob->done);
+    }
+
+    ImportJob* importJob = NULL;
+
+    while ((importQueue != NULL) && (xQueueReceive(importQueue, &importJob, 0) == pdTRUE))
+    {
+      runImportJob(importJob);
+      xSemaphoreGive(importJob->done);
     }
 
     //-- The confirmed system file removal (the console's delete of a live
@@ -6849,6 +6788,16 @@ esp_err_t loggerStoreInit(void)
     if (storeWriterMutex == NULL)
     {
       LOGGER_LOGE(tag, "could not create the store writer mutex");
+      return ESP_ERR_NO_MEM;
+    }
+  }
+
+  if (importQueue == NULL)
+  {
+    importQueue = xQueueCreate(2, sizeof(ImportJob*));
+
+    if (importQueue == NULL)
+    {
       return ESP_ERR_NO_MEM;
     }
   }
