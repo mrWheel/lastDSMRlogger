@@ -145,7 +145,8 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- The event log holds fifty records. JSON escaping can expand each fixed-
 //-- width text field sixfold, so the frame needs room for the worst case as
 //-- well as the timestamp and field names.
-#define WEB_EVENTS_JSON_BYTES (24u * 1024u)
+//-- One event is at most about 150 bytes of JSON.
+#define WEB_EVENTS_JSON_BYTES (LOGGER_EVENTS_CAPACITY * 176u + 256u)
 //-- Transfer block of the core dump download.
 #define WEB_COREDUMP_CHUNK_BYTES 2048u
 //-- The editor snapshot lists at most the largest ring capacity (seventy-
@@ -2282,7 +2283,7 @@ static void appendEventsJson(stringBuilder* sb)
 
   sbAppendFmt(sb, "{\"type\":\"events\",\"capacity\":%" PRIu32 ",\"records\":[",
               (uint32_t)LOGGER_EVENTS_CAPACITY);
-  esp_err_t walked = loggerEventsListRecords(appendEventRecord, &emit);
+  esp_err_t walked = loggerEventsListRecords(false, appendEventRecord, &emit);
   sbAppend(sb, "],\"available\":");
   sbAppendFmt(sb, "%s}", ((walked == ESP_OK) && !sb->overflow) ? "true" : "false");
 }

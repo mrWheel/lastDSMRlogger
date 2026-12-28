@@ -3,7 +3,7 @@ lastDSMRlogger — Project Specification
 <!--
 fileVersion: [116] - 28-12-2026 - 11:37
 
-Buildnumber: 146
+Buildnumber: 147
 Last update-date: 2026-12-28
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
@@ -180,6 +180,8 @@ The repository shall ship small host-side Python helpers in `tools/`, each readi
 • OTA firmware upload shall run through the registry component `mrwheel/ota_upload` (`^1.0.0`): the TCP listener opens with the station address through the same idempotent service path as the other network services and advertises `_esp-ota._tcp` under the stored hostname (one mDNS responder owner). A push writes the inactive app slot of the partition table — the two 3 MiB slots carry the current ~1.6 MiB image with ample headroom — the ESP-IDF OTA APIs validate the image before it becomes bootable and the device reboots into it; before the write begins the meter store gets a bounded synchronisation (10 s) so staged records reach the volume. A refused push leaves the running image bootable. The protocol is unencrypted and unauthenticated, so the documentation shall warn to keep the port on a trusted local network only; the `idf.py ota` host tool is supplied by the component repository's `host_tools/` package.
 
 • Crash dumps (issue #167): a panic shall write an ELF core dump into a 64 KiB `coredump` partition that is taken from the second app slot, so `nvs`, the first app slot and the storage partition keep their place. A newly seen dump shall be summarised in the persistent event log: task, system panic text or exception cause, program counter, backtrace and ELF hash, never memory contents or credentials; a crash that left no new dump shall be recorded as such. The status report shall show whether a dump is stored and `GET /api/v3/coredump` shall serve the raw image; it may contain credentials and is, like OTA and SMB, unauthenticated for a trusted local network. Firmware on a device without the partition (updated over the air only) shall keep working. The ELF of every release shall be kept.
+
+• Event log size: `events.rfs` shall keep the 100 newest events. The size is bounded by write time, not by flash: `ring_file_store` searches grow with the third power of the capacity (about 0.35 s per event at 100 on the target, 2.5 s at 200). The events task loads the ring once after boot into PSRAM; the SPA, API and console read that copy. The ring is never resized with `ringFileResize()`; the 50-record ring of earlier firmware is copied over, and its record layout differs so that earlier firmware rebuilds a newer ring instead of resizing it. The console command `showring events` shall list the event log newest first.
 
 17. Acceptance criteria
 

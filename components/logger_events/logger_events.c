@@ -25,6 +25,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "logger_board.h"
 #include "logger_control.h"
@@ -37,8 +38,8 @@ static const char* tag = "events";
 //-- The ring file on the storage volume (the store mounts LittleFS at /rfs).
 #define EVENTS_RING_PATH "/rfs/events.rfs"
 
-//-- The ring holds the 50 newest events; the oldest falls off as new ones
-//-- arrive. The schema is the second-granularity ring type so every record
+//-- The ring holds the LOGGER_EVENTS_CAPACITY newest events; the oldest falls
+//-- off as new ones arrive. The schema is the second-granularity ring type so every record
 //-- carries its own date/time.
 #define EVENTS_RING_CAPACITY LOGGER_EVENTS_CAPACITY
 #define EVENTS_RING_SCHEMA RING_FILE_SCHEMA_YYMMDDHHMMSS
@@ -77,14 +78,36 @@ typedef struct
   uint32_t flushGeneration;
 } loggerEventItem;
 
-//-- The stored record payload (the ring prepends its two key fields). Both
-//-- fields are fixed-width character arrays, so the payload needs no
+//-- The stored record payload (the ring prepends its two key fields). The
+//-- text fields are fixed-width character arrays, so the payload needs no
 //-- initialisation beyond zeroing before the copy.
+//--
+//-- The reserved bytes set this layout apart from the 50-record ring of
+//-- earlier firmware. Such firmware, installed again over a larger ring, then
+//-- sees another layout and rebuilds the file empty; with the same layout it
+//-- would resize it, which ring_file_store cannot finish for a ring this size.
 typedef struct
 {
   char subsystem[12];
   char reason[48];
+  char reserved[4];
 } loggerEventRecord;
+
+//-- The layout of earlier firmware, read once to carry its events over.
+typedef struct
+{
+  char subsystem[12];
+  char reason[48];
+} loggerEventRecordV1;
+
+typedef struct
+{
+  ringFileKeyFields_t keys;
+  loggerEventRecordV1 event;
+} loggerEventFullRecordV1;
+
+//-- The new ring is built here and renamed over events.rfs when complete.
+#define EVENTS_MIGRATE_PATH "/rfs/events.mig"
 
 //-- The component's full on-disk record for reading the newest timestamp
 //-- when a retained ring is reopened.
@@ -105,6 +128,107 @@ static esp_err_t s_lastOpenError = ESP_OK;
 static uint64_t s_lastEventTimestamp;
 static bool s_lastReceiverStale; //-- absence edge detection
 static TickType_t s_lastAbsenceTick;
+
+//-- The ring's records, oldest first, mirrored in PSRAM. Walking the ring
+//-- file costs far more than linearly with its size, so it is read once after
+//-- boot; the writer then keeps the copy in step and readers only use it.
+static loggerEventFullRecord* s_mirror;
+static uint32_t s_mirrorCount;
+static bool s_mirrorReady;
+static SemaphoreHandle_t s_mirrorMutex;
+
+//-- Yield this often during the one load walk.
+#define EVENTS_LOAD_YIELD_RECORDS 4u
+
+static void* allocateRecords(size_t count)
+{
+  void* memory = heap_caps_malloc(count * sizeof(loggerEventFullRecord), MALLOC_CAP_SPIRAM);
+
+  return (memory != NULL) ? memory : malloc(count * sizeof(loggerEventFullRecord));
+}
+
+//-- Places one written record: a rewritten timestamp replaces its row, a new
+//-- one goes to the end and pushes the oldest out at capacity.
+static void mirrorStore(uint64_t timeStamp, const loggerEventRecord* record)
+{
+  xSemaphoreTake(s_mirrorMutex, portMAX_DELAY);
+
+  uint32_t index = s_mirrorCount;
+
+  while ((index > 0u) && (s_mirror[index - 1u].keys.timeStamp > timeStamp))
+  {
+    index--;
+  }
+
+  if ((index > 0u) && (s_mirror[index - 1u].keys.timeStamp == timeStamp))
+  {
+    s_mirror[index - 1u].event = *record;
+  }
+  else
+  {
+    if (s_mirrorCount == EVENTS_RING_CAPACITY)
+    {
+      if (index == 0u)
+      {
+        xSemaphoreGive(s_mirrorMutex);
+        return;
+      }
+
+      memmove(&s_mirror[0], &s_mirror[1], (size_t)(index - 1u) * sizeof s_mirror[0]);
+      index--;
+    }
+    else
+    {
+      memmove(&s_mirror[index + 1u], &s_mirror[index],
+              (size_t)(s_mirrorCount - index) * sizeof s_mirror[0]);
+      s_mirrorCount++;
+    }
+
+    memset(&s_mirror[index], 0, sizeof s_mirror[index]);
+    s_mirror[index].keys.timeStamp = timeStamp;
+    s_mirror[index].event = *record;
+  }
+
+  xSemaphoreGive(s_mirrorMutex);
+}
+
+//-- Reads the whole ring into the mirror, through the writer's own handle.
+static void loadMirror(void)
+{
+  loggerEventFullRecord entry;
+  ringFileIterator_t iterator;
+  memset(&entry, 0, sizeof entry);
+  memset(&iterator, 0, sizeof iterator);
+
+  s_mirrorCount = 0u;
+
+  esp_err_t result =
+      ringFileIteratorBegin(s_handle, &iterator, RING_FILE_ITER_OLDEST, NULL, &entry);
+
+  while ((result == ESP_OK) && (s_mirrorCount < EVENTS_RING_CAPACITY))
+  {
+    //-- A damaged fixed-width field must not run past its storage boundary
+    //-- when a reader treats it as a C string.
+    entry.event.subsystem[sizeof entry.event.subsystem - 1u] = '\0';
+    entry.event.reason[sizeof entry.event.reason - 1u] = '\0';
+    s_mirror[s_mirrorCount++] = entry;
+
+    if ((s_mirrorCount % EVENTS_LOAD_YIELD_RECORDS) == 0u)
+    {
+      vTaskDelay(1);
+    }
+
+    result = ringFileIteratorNext(s_handle, &iterator, &entry);
+  }
+
+  if ((result != ESP_OK) && (result != RING_FILE_STORE_ERR_ITER_END) &&
+      (result != RING_FILE_STORE_ERR_RING_EMPTY))
+  {
+    LOGGER_LOGW(tag, "could not read all events: %s", esp_err_to_name(result));
+  }
+
+  s_mirrorReady = true;
+}
 
 //-- Builds the 14-digit EEYYMMDDhhmmss timestamp ring_file_store expects
 //-- from a wall-clock second. False while the clock has not been set by
@@ -191,6 +315,79 @@ static bool readNewestEventTimestamp(void)
   return true;
 }
 
+static void ringConfig(ringFileConfig_t* config)
+{
+  memset(config, 0, sizeof *config);
+  config->maxRecords = EVENTS_RING_CAPACITY;
+  config->schemaId = EVENTS_RING_SCHEMA;
+  config->recordSize = sizeof(loggerEventRecord);
+  config->persistMode = RING_FILE_PERSIST_IMMEDIATE;
+}
+
+//-- Copies the newest events of a ring in the earlier layout into a ring of
+//-- the current one. A copy instead of ringFileResize(), whose cost grows far
+//-- too fast with the size. The old file stays until the new one is complete.
+static esp_err_t migrateEventsRing(void)
+{
+  ringFileOpenConfig_t openConfig;
+  memset(&openConfig, 0, sizeof openConfig);
+  openConfig.expectedSchemaId = EVENTS_RING_SCHEMA;
+  openConfig.expectedRecordSize = sizeof(loggerEventRecordV1);
+  openConfig.readOnly = true;
+  openConfig.persistMode = RING_FILE_PERSIST_IMMEDIATE;
+
+  ringFileHandle_t* source = NULL;
+  esp_err_t result = ringFileOpen(EVENTS_RING_PATH, &openConfig, &source);
+
+  if (result != ESP_OK)
+  {
+    return result;
+  }
+
+  (void)unlink(EVENTS_MIGRATE_PATH);
+  (void)ringFileBreakStaleLock(EVENTS_MIGRATE_PATH);
+
+  ringFileConfig_t config;
+  ringConfig(&config);
+
+  ringFileHandle_t* target = NULL;
+  result = ringFileCreate(EVENTS_MIGRATE_PATH, &config, &target);
+
+  if (result == ESP_OK)
+  {
+    loggerEventFullRecordV1 entry;
+    ringFileIterator_t iterator;
+    memset(&entry, 0, sizeof entry);
+    memset(&iterator, 0, sizeof iterator);
+
+    esp_err_t walked =
+        ringFileIteratorBegin(source, &iterator, RING_FILE_ITER_OLDEST, NULL, &entry);
+
+    while ((walked == ESP_OK) && (result == ESP_OK))
+    {
+      loggerEventRecord record;
+      memset(&record, 0, sizeof record);
+      memcpy(record.subsystem, entry.event.subsystem, sizeof record.subsystem);
+      memcpy(record.reason, entry.event.reason, sizeof record.reason);
+      result = ringFileAdd(target, entry.keys.timeStamp, &record);
+      vTaskDelay(1);
+      walked = ringFileIteratorNext(source, &iterator, &entry);
+    }
+
+    ringFileClose(target);
+  }
+
+  ringFileClose(source);
+
+  if ((result == ESP_OK) && (rename(EVENTS_MIGRATE_PATH, EVENTS_RING_PATH) != 0))
+  {
+    result = ESP_FAIL;
+  }
+
+  (void)unlink(EVENTS_MIGRATE_PATH ".lck");
+  return result;
+}
+
 //-- Opens (or creates) events.rfs. A leftover file of another record layout
 //-- is rebuilt empty once, like a meter ring whose capacity changed. False
 //-- when the volume is not ready yet or the file could not be opened; the
@@ -212,11 +409,7 @@ static bool openEventsRing(void)
   }
 
   ringFileConfig_t config;
-  memset(&config, 0, sizeof config);
-  config.maxRecords = EVENTS_RING_CAPACITY;
-  config.schemaId = EVENTS_RING_SCHEMA;
-  config.recordSize = sizeof(loggerEventRecord);
-  config.persistMode = RING_FILE_PERSIST_IMMEDIATE;
+  ringConfig(&config);
 
   ringFileHandle_t* handle = NULL;
   esp_err_t result = ringFileCreate(EVENTS_RING_PATH, &config, &handle);
@@ -231,6 +424,15 @@ static bool openEventsRing(void)
     openConfig.persistMode = RING_FILE_PERSIST_IMMEDIATE;
 
     result = ringFileOpen(EVENTS_RING_PATH, &openConfig, &handle);
+  }
+
+  if (result == RING_FILE_STORE_ERR_SCHEMA_MISMATCH)
+  {
+    //-- The ring of earlier firmware: carry its events over.
+    if (migrateEventsRing() == ESP_OK)
+    {
+      return false; //-- the caller retries and opens the new ring
+    }
   }
 
   if (result == RING_FILE_STORE_ERR_SCHEMA_MISMATCH)
@@ -278,40 +480,16 @@ static bool openEventsRing(void)
     return false;
   }
 
-  //-- The file header owns its capacity. Resize an older events ring rather
-  //-- than silently keeping a different number of records.
-  if (info.capacity != EVENTS_RING_CAPACITY)
-  {
-    result = ringFileResize(s_handle, EVENTS_RING_CAPACITY);
-
-    if (result != ESP_OK)
-    {
-      LOGGER_LOGE(tag, "could not resize events.rfs to 50 records: %s", esp_err_to_name(result));
-      ringFileClose(s_handle);
-      s_handle = NULL;
-      return false;
-    }
-  }
-
-  if (info.capacity != EVENTS_RING_CAPACITY)
-  {
-    result = ringFileGetInfo(s_handle, &info);
-
-    if (result != ESP_OK)
-    {
-      LOGGER_LOGE(tag, "could not reinspect events.rfs: %s", esp_err_to_name(result));
-      ringFileClose(s_handle);
-      s_handle = NULL;
-      return false;
-    }
-  }
-
+  //-- A ring of this layout with another capacity is used as it stands: it is
+  //-- never resized (see loggerEventRecord).
   if (!readNewestEventTimestamp())
   {
     ringFileClose(s_handle);
     s_handle = NULL;
     return false;
   }
+
+  loadMirror();
 
   s_lastOpenError = ESP_OK;
   LOGGER_LOGI(tag, "event ring ready: %" PRIu32 " of %" PRIu32 " records retained", info.count,
@@ -370,7 +548,8 @@ static bool persistEvent(const loggerEventItem* item)
     return false;
   }
 
-  s_lastEventTimestamp = timeStamp;
+  mirrorStore(timeStamp, &record);
+  s_lastEventTimestamp = (timeStamp > s_lastEventTimestamp) ? timeStamp : s_lastEventTimestamp;
   return true;
 }
 
@@ -461,6 +640,9 @@ static void eventsTask(void* argument)
       else
       {
         (void)persistEvent(&item);
+        //-- A write is CPU bound on a full ring: let the idle task run between
+        //-- the events of a burst.
+        vTaskDelay(1);
       }
     }
 
@@ -482,8 +664,11 @@ esp_err_t loggerEventsStart(void)
   s_queue = xQueueCreate(EVENTS_QUEUE_DEPTH, sizeof(loggerEventItem));
   s_flushDone = xSemaphoreCreateBinary();
   s_flushMutex = xSemaphoreCreateMutex();
+  s_mirrorMutex = xSemaphoreCreateMutex();
+  s_mirror = allocateRecords(EVENTS_RING_CAPACITY);
 
-  if ((s_queue == NULL) || (s_flushDone == NULL) || (s_flushMutex == NULL))
+  if ((s_queue == NULL) || (s_flushDone == NULL) || (s_flushMutex == NULL) ||
+      (s_mirrorMutex == NULL) || (s_mirror == NULL))
   {
     if (s_queue != NULL)
     {
@@ -593,71 +778,45 @@ bool loggerEventsFlushAndWait(uint32_t timeoutMs)
   return completed;
 }
 
-//-- Reads the retained ring without taking the writer's lock. A short-lived
-//-- read-only handle lets the HTTP task inspect the committed records while
-//-- the events task remains the only writer. The iterator starts at the
-//-- oldest record so the SPA does not have to reverse the array.
-esp_err_t loggerEventsListRecords(loggerEventsRecordVisitor visitor, void* userData)
+//-- Hands the mirrored events to the visitor; see logger_events.h.
+esp_err_t loggerEventsListRecords(bool newestFirst, loggerEventsRecordVisitor visitor,
+                                  void* userData)
 {
   if (visitor == NULL)
   {
     return ESP_ERR_INVALID_ARG;
   }
 
-  ringFileOpenConfig_t openConfig;
-  memset(&openConfig, 0, sizeof openConfig);
-  openConfig.expectedSchemaId = EVENTS_RING_SCHEMA;
-  openConfig.expectedRecordSize = sizeof(loggerEventRecord);
-  openConfig.readOnly = true;
-  openConfig.persistMode = RING_FILE_PERSIST_IMMEDIATE;
-
-  ringFileHandle_t* handle = NULL;
-  esp_err_t result = ringFileOpen(EVENTS_RING_PATH, &openConfig, &handle);
-
-  if (result != ESP_OK)
+  if (!s_mirrorReady)
   {
-    return result;
+    return ESP_ERR_INVALID_STATE;
   }
 
-  loggerEventFullRecord entry;
-  ringFileIterator_t iterator;
-  memset(&entry, 0, sizeof entry);
-  memset(&iterator, 0, sizeof iterator);
+  //-- Visitors may be slow; they work on a private copy.
+  loggerEventFullRecord* copy = allocateRecords(EVENTS_RING_CAPACITY);
 
-  result = ringFileIteratorBegin(handle, &iterator, RING_FILE_ITER_OLDEST, NULL, &entry);
-  bool stopped = false;
-
-  while (result == ESP_OK)
+  if (copy == NULL)
   {
-    //-- A damaged fixed-width field must not run past its storage boundary
-    //-- when the JSON builder treats it as a C string.
-    entry.event.subsystem[sizeof entry.event.subsystem - 1u] = '\0';
-    entry.event.reason[sizeof entry.event.reason - 1u] = '\0';
+    return ESP_ERR_NO_MEM;
+  }
 
-    if (!visitor(entry.keys.timeStamp, entry.event.subsystem, entry.event.reason, userData))
+  xSemaphoreTake(s_mirrorMutex, portMAX_DELAY);
+  uint32_t count = s_mirrorCount;
+  memcpy(copy, s_mirror, (size_t)count * sizeof copy[0]);
+  xSemaphoreGive(s_mirrorMutex);
+
+  for (uint32_t index = 0u; index < count; index++)
+  {
+    const loggerEventFullRecord* entry = &copy[newestFirst ? (count - 1u - index) : index];
+
+    if (!visitor(entry->keys.timeStamp, entry->event.subsystem, entry->event.reason, userData))
     {
-      stopped = true;
       break;
     }
-
-    //-- Keep the HTTP task watchdog-friendly during a full 50-record walk.
-    vTaskDelay(1);
-    result = ringFileIteratorNext(handle, &iterator, &entry);
   }
 
-  ringFileClose(handle);
-
-  if (stopped)
-  {
-    return ESP_OK;
-  }
-
-  if ((result == RING_FILE_STORE_ERR_ITER_END) || (result == RING_FILE_STORE_ERR_RING_EMPTY))
-  {
-    return ESP_OK;
-  }
-
-  return result;
+  free(copy);
+  return ESP_OK;
 }
 
 void loggerEventsLog(const char* subsystem, const char* format, ...)
