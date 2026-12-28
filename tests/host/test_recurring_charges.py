@@ -29,8 +29,12 @@ functions = "".join(
         "daysFromCivil",
         "civilToUnix",
         "findChargeIndex",
+        "loggerContractActiveRevisionAt",
         "civilPeriodStart",
         "recurringFraction",
+        "nextRevisionStart",
+        "revisionHasCharge",
+        "chargeFraction",
         "loggerContractResolveCharges",
     )
 )
@@ -44,13 +48,6 @@ harness = r"""
 #include "logger_contract.h"
 #include "logger_store.h"
 
-static const loggerContractRevision* activeRevision;
-const loggerContractRevision* loggerContractActiveRevisionAt(const loggerContract* contract,
-                                                             time_t when)
-{
-  (void)contract, (void)when;
-  return activeRevision;
-}
 """ + functions + period_start + r"""
 static loggerContract contract;
 static int failures;
@@ -98,7 +95,7 @@ int main(void)
   charge->amount = 10.0;
   revision->chargeCount = 1;
   strcpy(revision->chargeIds[0], "fee");
-  activeRevision = revision;
+  contract.revisionCount = 1;
 
   const int modes[] = {LOGGER_CONTRACT_PRORATE_ELAPSED, LOGGER_CONTRACT_PRORATE_DAYS};
 
@@ -129,6 +126,36 @@ int main(void)
   expect("incomplete period", accrue(at(2026, 1, 1, 0), at(2026, 2, 1, 0)), 0.0);
   expect("complete period", accrue(at(2026, 2, 1, 0), at(2026, 3, 1, 0)), 10.0);
   expect("open period", accrue(at(2026, 2, 1, 0), at(2026, 2, 20, 0)), 0.0);
+
+  //-- A first revision that starts on 15 January.
+  charge->hasEffectiveFrom = false;
+  charge->proration = LOGGER_CONTRACT_PRORATE_DAYS;
+  revision->hasEffectiveFrom = true;
+  revision->effectiveFromUnix = at(2026, 1, 15, 0);
+  expect("mid-month start", accrue(at(2026, 1, 1, 0), at(2026, 2, 1, 0)), 10.0 * 17 / 31);
+  expect("year of start", accrue(at(2026, 1, 16, 0), at(2026, 1, 17, 0)), 10.0 / 31);
+
+  //-- A fee that changes mid-month: the second revision lists another charge.
+  loggerContractCharge* raised = &contract.charges[1];
+  *raised = *charge;
+  strcpy(raised->id, "fee2");
+  raised->amount = 31.0;
+  contract.chargeCount = 2;
+  contract.revisions[1] = *revision;
+  contract.revisions[1].effectiveFromUnix = at(2026, 1, 21, 0);
+  strcpy(contract.revisions[1].chargeIds[0], "fee2");
+  contract.revisionCount = 2;
+  loggerContractChargeAccrual both[2];
+  expect("two charges", loggerContractResolveCharges(&contract, at(2026, 1, 1, 0),
+                                                     at(2026, 2, 1, 0), both, 2), 2);
+  expect("old fee", both[0].amount, 10.0 * 6 / 31);
+  expect("new fee", both[1].amount, 11.0);
+
+  //-- A revision that keeps the charge does not split its period.
+  strcpy(contract.revisions[1].chargeIds[0], "fee");
+  charge->proration = LOGGER_CONTRACT_PRORATE_PERIODS;
+  revision->effectiveFromUnix = at(2025, 1, 1, 0);
+  expect("kept charge", accrue(at(2026, 1, 1, 0), at(2026, 2, 1, 0)), 10.0);
 
   uint64_t start = 0;
   expect("hour key", periodStartFor(LOGGER_RING_HOURS, 26122809, &start) ? (double)start : 0,

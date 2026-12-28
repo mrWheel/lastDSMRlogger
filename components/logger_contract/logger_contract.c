@@ -3891,6 +3891,79 @@ static double recurringFraction(loggerContractChargePeriod_t period,
   return fraction;
 }
 
+//-- The first revision start after instant, INT64_MAX when there is none. A
+//-- revision without effectiveFrom starts at the epoch, as in
+//-- loggerContractActiveRevisionAt.
+static int64_t nextRevisionStart(const loggerContract* contract, int64_t instant)
+{
+  int64_t next = INT64_MAX;
+
+  for (uint8_t index = 0; index < contract->revisionCount; index++)
+  {
+    const loggerContractRevision* revision = &contract->revisions[index];
+    int64_t from = revision->hasEffectiveFrom ? revision->effectiveFromUnix : 0;
+
+    if ((from > instant) && (from < next))
+    {
+      next = from;
+    }
+  }
+
+  return next;
+}
+
+static bool revisionHasCharge(const loggerContract* contract,
+                              const loggerContractRevision* revision, int chargeIndex)
+{
+  for (uint8_t position = 0; position < revision->chargeCount; position++)
+  {
+    if (findChargeIndex(contract, revision->chargeIds[position]) == chargeIndex)
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+//-- The periods of one recurring charge inside [from, to): it runs while the
+//-- revision in effect lists it, within its own effective dates. Consecutive
+//-- revisions that keep the charge form one run.
+static double chargeFraction(const loggerContract* contract, int chargeIndex, int64_t from,
+                             int64_t to)
+{
+  const loggerContractCharge* charge = &contract->charges[chargeIndex];
+  int64_t chargeFrom = charge->hasEffectiveFrom ? charge->effectiveFromUnix : INT64_MIN;
+  int64_t chargeUntil = charge->hasEffectiveUntil ? charge->effectiveUntilUnix : INT64_MAX;
+  int64_t runFrom = INT64_MAX;
+  double fraction = 0.0;
+
+  for (int64_t at = nextRevisionStart(contract, INT64_MIN); at != INT64_MAX;)
+  {
+    const loggerContractRevision* revision = loggerContractActiveRevisionAt(contract, (time_t)at);
+    int64_t next = nextRevisionStart(contract, at);
+    bool listed = (revision != NULL) && revisionHasCharge(contract, revision, chargeIndex);
+
+    if (listed && (runFrom == INT64_MAX))
+    {
+      runFrom = at;
+    }
+
+    if ((runFrom != INT64_MAX) && (!listed || (next == INT64_MAX)))
+    {
+      int64_t runUntil = listed ? INT64_MAX : at;
+      fraction += recurringFraction(charge->period, charge->proration, from, to,
+                                    (runFrom > chargeFrom) ? runFrom : chargeFrom,
+                                    (runUntil < chargeUntil) ? runUntil : chargeUntil);
+      runFrom = INT64_MAX;
+    }
+
+    at = next;
+  }
+
+  return fraction;
+}
+
 uint8_t loggerContractResolveCharges(const loggerContract* contract, int64_t fromUnix,
                                      int64_t toUnix, loggerContractChargeAccrual* out,
                                      uint8_t maxOut)
@@ -3902,22 +3975,9 @@ uint8_t loggerContractResolveCharges(const loggerContract* contract, int64_t fro
     return 0u;
   }
 
-  const loggerContractRevision* revision = loggerContractActiveRevisionAt(contract, fromUnix);
-
-  if (revision == NULL)
+  for (uint8_t chargeIndex = 0; (chargeIndex < contract->chargeCount) && (count < maxOut);
+       chargeIndex++)
   {
-    return 0u;
-  }
-
-  for (uint8_t position = 0; position < revision->chargeCount; position++)
-  {
-    int chargeIndex = findChargeIndex(contract, revision->chargeIds[position]);
-
-    if (chargeIndex < 0)
-    {
-      continue;
-    }
-
     const loggerContractCharge* charge = &contract->charges[chargeIndex];
 
     if ((charge->basis != LOGGER_CONTRACT_CHARGE_RECURRING) || (!charge->hasAmount) ||
@@ -3926,10 +3986,7 @@ uint8_t loggerContractResolveCharges(const loggerContract* contract, int64_t fro
       continue;
     }
 
-    double fraction =
-        recurringFraction(charge->period, charge->proration, fromUnix, toUnix,
-                          charge->hasEffectiveFrom ? charge->effectiveFromUnix : INT64_MIN,
-                          charge->hasEffectiveUntil ? charge->effectiveUntilUnix : INT64_MAX);
+    double fraction = chargeFraction(contract, chargeIndex, fromUnix, toUnix);
 
     if (fraction <= 0.0)
     {
@@ -3944,11 +4001,6 @@ uint8_t loggerContractResolveCharges(const loggerContract* contract, int64_t fro
     accrual->channel = charge->channel;
     accrual->amount = charge->amount * fraction;
     count++;
-
-    if (count >= maxOut)
-    {
-      break;
-    }
   }
 
   return count;
