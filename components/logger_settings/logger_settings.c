@@ -23,6 +23,7 @@
 
 #include "esp_log.h"
 #include "logger_control.h"
+#include "logger_settings_migrate.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -30,305 +31,6 @@ static const char* tag = "loggerSettings";
 
 #define NVS_NAMESPACE "dsmrlog"
 #define NVS_KEY_CONFIG "cfg"
-
-//-- Layout of the stored blob before the MQTT and network fields were
-//-- appended at version 5. A stored blob of exactly this size is migrated:
-//-- its fields land in the identical prefix of the current struct and the
-//-- appended fields get their defaults.
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-} loggerSettingsConfigV5;
-
-//-- Layout of the stored blob before the rfs synchronisation interval and
-//-- the manual tariff prices were appended. A stored blob of exactly this
-//-- size migrates like the one above: its fields land in the identical
-//-- prefix of the current struct and the appended fields get their
-//-- defaults.
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
-  uint16_t mqttPort;
-  char mqttUser[LOGGER_MQTT_USER_MAX];
-  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
-  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
-  uint32_t mqttIntervalSeconds;
-  char hostname[LOGGER_HOSTNAME_MAX];
-  uint8_t fixedIpLastOctet;
-} loggerSettingsConfigPreTariff;
-
-//-- Layout of the stored blob before the MQTT client id and the tariff
-//-- topic sub topic were appended. A stored blob of exactly this size
-//-- migrates like the two above: its fields land in the identical prefix
-//-- of the current struct and the appended fields get their defaults.
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
-  uint16_t mqttPort;
-  char mqttUser[LOGGER_MQTT_USER_MAX];
-  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
-  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
-  uint32_t mqttIntervalSeconds;
-  char hostname[LOGGER_HOSTNAME_MAX];
-  uint8_t fixedIpLastOctet;
-  uint16_t rfsSyncIntervalMinutes;
-  float tariff1PricePerKwh;
-  float tariff2PricePerKwh;
-  float tariffGasPricePerM3;
-  bool dynamicTariffsEnabled;
-} loggerSettingsConfigPreTopic;
-
-//-- Layout of the stored blob before the fixed monthly network and
-//-- transport costs were appended. A stored blob of exactly this size
-//-- migrates like the three above: its fields land in the identical prefix
-//-- of the current struct and the appended field gets its default.
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
-  uint16_t mqttPort;
-  char mqttUser[LOGGER_MQTT_USER_MAX];
-  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
-  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
-  uint32_t mqttIntervalSeconds;
-  char hostname[LOGGER_HOSTNAME_MAX];
-  uint8_t fixedIpLastOctet;
-  uint16_t rfsSyncIntervalMinutes;
-  float tariff1PricePerKwh;
-  float tariff2PricePerKwh;
-  float tariffGasPricePerM3;
-  bool dynamicTariffsEnabled;
-  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
-  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
-} loggerSettingsConfigPreNetworkCosts;
-
-//-- Layout of the stored blob before the export (delivered-back) tariff
-//-- prices were appended (the manual import prices carry their old names
-//-- here: this is exactly the layout that was stored at the time). A stored
-//-- blob of exactly this size migrates like the four above: its fields land
-//-- in the identical prefix of the current struct and the appended prices
-//-- get their default.
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
-  uint16_t mqttPort;
-  char mqttUser[LOGGER_MQTT_USER_MAX];
-  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
-  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
-  uint32_t mqttIntervalSeconds;
-  char hostname[LOGGER_HOSTNAME_MAX];
-  uint8_t fixedIpLastOctet;
-  uint16_t rfsSyncIntervalMinutes;
-  float tariff1PricePerKwh;
-  float tariff2PricePerKwh;
-  float tariffGasPricePerM3;
-  bool dynamicTariffsEnabled;
-  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
-  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
-  float networkCostsPerMonthEuro;
-} loggerSettingsConfigPreExportTariffs;
-
-//-- Layout of the stored blob before the TFT display time-out was appended.
-//-- A stored blob of exactly this size migrates like the five above: its
-//-- fields land in the identical prefix of the current struct and the
-//-- appended time-out gets its default.
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
-  uint16_t mqttPort;
-  char mqttUser[LOGGER_MQTT_USER_MAX];
-  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
-  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
-  uint32_t mqttIntervalSeconds;
-  char hostname[LOGGER_HOSTNAME_MAX];
-  uint8_t fixedIpLastOctet;
-  uint16_t rfsSyncIntervalMinutes;
-  float tariff1PricePerKwh;
-  float tariff2PricePerKwh;
-  float tariffGasPricePerM3;
-  bool dynamicTariffsEnabled;
-  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
-  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
-  float networkCostsPerMonthEuro;
-  float tariff1ExportPricePerKwh;
-  float tariff2ExportPricePerKwh;
-} loggerSettingsConfigPreDisplayTimeout;
-
-//-- Layout of the stored blob before the board display mode was appended.
-//-- A stored blob of exactly this size migrates like the six above: its
-//-- fields land in the identical prefix of the current struct and the
-//-- appended mode gets its default (the piggyback board).
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
-  uint16_t mqttPort;
-  char mqttUser[LOGGER_MQTT_USER_MAX];
-  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
-  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
-  uint32_t mqttIntervalSeconds;
-  char hostname[LOGGER_HOSTNAME_MAX];
-  uint8_t fixedIpLastOctet;
-  uint16_t rfsSyncIntervalMinutes;
-  float tariff1PricePerKwh;
-  float tariff2PricePerKwh;
-  float tariffGasPricePerM3;
-  bool dynamicTariffsEnabled;
-  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
-  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
-  float networkCostsPerMonthEuro;
-  float tariff1ExportPricePerKwh;
-  float tariff2ExportPricePerKwh;
-  uint16_t displayTimeoutMinutes;
-} loggerSettingsConfigPreDisplayMode;
-
-//-- Layout of the stored blob before the scheduled tariff price changes
-//-- were appended. A stored blob of exactly this size migrates like the
-//-- seven above: its fields land in the identical prefix of the current
-//-- struct and the appended schedules get their defaults (none scheduled).
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
-  uint16_t mqttPort;
-  char mqttUser[LOGGER_MQTT_USER_MAX];
-  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
-  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
-  uint32_t mqttIntervalSeconds;
-  char hostname[LOGGER_HOSTNAME_MAX];
-  uint8_t fixedIpLastOctet;
-  uint16_t rfsSyncIntervalMinutes;
-  float tariff1PricePerKwh;
-  float tariff2PricePerKwh;
-  float tariffGasPricePerM3;
-  bool dynamicTariffsEnabled;
-  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
-  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
-  float networkCostsPerMonthEuro;
-  float tariff1ExportPricePerKwh;
-  float tariff2ExportPricePerKwh;
-  uint16_t displayTimeoutMinutes;
-  bool displayEnabled;
-  uint8_t displayModePadding[3];
-} loggerSettingsConfigPreTariffSchedules;
-
-//-- Layout of the stored blob before the per-ring rfs sync intervals were
-//-- appended. A stored blob of exactly this size migrates like the eight
-//-- above: its fields land in the identical prefix of the current struct,
-//-- and the three appended intervals take the stored single interval (the
-//-- migration fixup below seeds them from it), so the configured cadence
-//-- survives the update without a save.
-typedef struct
-{
-  uint32_t structVersion;
-  int rxGpio;
-  bool rxInverted;
-  bool txInverted;
-  uint32_t intervalSeconds;
-  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
-  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
-  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
-  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
-  bool displayFlipped;
-  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
-  uint16_t mqttPort;
-  char mqttUser[LOGGER_MQTT_USER_MAX];
-  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
-  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
-  uint32_t mqttIntervalSeconds;
-  char hostname[LOGGER_HOSTNAME_MAX];
-  uint8_t fixedIpLastOctet;
-  uint16_t rfsSyncIntervalMinutes;
-  float tariff1PricePerKwh;
-  float tariff2PricePerKwh;
-  float tariffGasPricePerM3;
-  bool dynamicTariffsEnabled;
-  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
-  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
-  float networkCostsPerMonthEuro;
-  float tariff1ExportPricePerKwh;
-  float tariff2ExportPricePerKwh;
-  uint16_t displayTimeoutMinutes;
-  bool displayEnabled;
-  uint8_t displayModePadding[3];
-  loggerTariffSchedule tariffSchedules[LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT];
-} loggerSettingsConfigPreRingSync;
 
 //-- Human readable protocol version labels for the built-in profiles. The
 //-- stable profile identifier is what gets persisted.
@@ -711,116 +413,36 @@ esp_err_t loggerSettingsLoad(loggerSettingsConfig* config)
     return ESP_ERR_NOT_FOUND;
   }
 
-  size_t blobSize = 0u;
-  result = nvs_get_blob(handle, NVS_KEY_CONFIG, NULL, &blobSize);
-
-  //-- A blob of the current size is read as-is; a blob of any earlier
-  //-- size migrates (the appended fields get their defaults below). Anything
-  //-- else cannot be trusted.
-  bool migrated = (blobSize == sizeof(loggerSettingsConfigV5));
-  bool migratedTariff = (blobSize == sizeof(loggerSettingsConfigPreTariff));
-  bool migratedTopic = (blobSize == sizeof(loggerSettingsConfigPreTopic));
-  bool migratedCosts = (blobSize == sizeof(loggerSettingsConfigPreNetworkCosts));
-  bool migratedExport = (blobSize == sizeof(loggerSettingsConfigPreExportTariffs));
-  bool migratedTimeout = (blobSize == sizeof(loggerSettingsConfigPreDisplayTimeout));
-  bool migratedDisplayMode = (blobSize == sizeof(loggerSettingsConfigPreDisplayMode));
-  bool migratedSchedules = (blobSize == sizeof(loggerSettingsConfigPreTariffSchedules));
-  bool migratedRingSync = (blobSize == sizeof(loggerSettingsConfigPreRingSync));
-
-  if ((result != ESP_OK) ||
-      ((blobSize != sizeof(loggerSettingsConfig)) && !migrated && !migratedTariff &&
-       !migratedTopic && !migratedCosts && !migratedExport && !migratedTimeout &&
-       !migratedDisplayMode && !migratedSchedules && !migratedRingSync))
-  {
-    nvs_close(handle);
-
-    if (result == ESP_ERR_NVS_NOT_FOUND)
-    {
-      LOGGER_LOGI(tag, "no stored settings yet, awaiting configuration");
-      return ESP_ERR_NOT_FOUND;
-    }
-
-    LOGGER_LOGW(tag, "stored settings have the wrong size %u, awaiting configuration",
-                (unsigned)blobSize);
-    return ESP_ERR_NOT_FOUND;
-  }
-
+  //-- Room for the current layout; a larger stored blob (newer firmware)
+  //-- makes nvs_get_blob fail and is not trusted.
+  size_t blobSize = sizeof *config;
   memset(config, 0, sizeof *config);
   result = nvs_get_blob(handle, NVS_KEY_CONFIG, config, &blobSize);
   nvs_close(handle);
 
-  if ((migrated || migratedTariff) && (result == ESP_OK))
+  if (result == ESP_ERR_NVS_NOT_FOUND)
   {
-    if (migrated)
-    {
-      config->mqttPort = LOGGER_SETTINGS_MQTT_PORT_DEFAULT;
-      LOGGER_LOGI(
-          tag,
-          "stored settings migrated: MQTT, network, store and tariff fields take their defaults");
-    }
-    else
-    {
-      LOGGER_LOGI(tag, "stored settings migrated: store and tariff fields take their defaults");
-    }
-  }
-  else if (migratedTopic && (result == ESP_OK))
-  {
-    LOGGER_LOGI(tag, "stored settings migrated: the tariff topic fields take their defaults");
-  }
-  else if (migratedCosts && (result == ESP_OK))
-  {
-    config->networkCostsPerMonthEuro = 0.0f;
-    LOGGER_LOGI(tag, "stored settings migrated: the network costs field takes its default");
-  }
-  else if (migratedExport && (result == ESP_OK))
-  {
-    //-- The stored blob stopped before the export prices: both zero, which
-    //-- simply earns nothing for delivered-back energy until they are saved.
-    config->tariff1ExportPricePerKwh = 0.0f;
-    config->tariff2ExportPricePerKwh = 0.0f;
-    LOGGER_LOGI(tag, "stored settings migrated: the export tariff prices take their default");
-  }
-  else if (migratedTimeout && (result == ESP_OK))
-  {
-    //-- The stored blob stopped before the display time-out: the documented
-    //-- default keeps the panel on for a sensible while after the last push.
-    config->displayTimeoutMinutes = LOGGER_SETTINGS_DISPLAY_TIMEOUT_DEFAULT_MINUTES;
-    LOGGER_LOGI(tag, "stored settings migrated: the display time-out takes its default");
-  }
-  else if (migratedDisplayMode && (result == ESP_OK))
-  {
-    //-- The stored blob stopped before the board display mode: the default
-    //-- keeps today's behaviour, the piggyback board driving the panel.
-    config->displayEnabled = true;
-    LOGGER_LOGI(tag, "stored settings migrated: the board display mode takes its default");
-  }
-  else if (migratedSchedules && (result == ESP_OK))
-  {
-    //-- The stored blob stopped before the scheduled tariff changes: none is
-    //-- pending (the appended array stays zeroed), so no save is needed.
-    LOGGER_LOGI(tag, "stored settings migrated: the tariff schedules take their defaults");
-  }
-
-  //-- The per-ring rfs sync intervals were appended last: any blob that ended
-  //-- before them seeds all three with their documented per-ring defaults, so
-  //-- no save is required after the update.
-  if ((result == ESP_OK) && (blobSize < sizeof *config))
-  {
-    config->rfsSyncHoursMinutes = LOGGER_SETTINGS_RFS_SYNC_HOURS_DEFAULT_MINUTES;
-    config->rfsSyncDaysMinutes = LOGGER_SETTINGS_RFS_SYNC_DAYS_DEFAULT_MINUTES;
-    config->rfsSyncMonthsMinutes = LOGGER_SETTINGS_RFS_SYNC_MONTHS_DEFAULT_MINUTES;
-
-    LOGGER_LOGI(tag,
-                "stored settings migrated: the per-ring sync intervals take their defaults "
-                "(%" PRIu16 "/%" PRIu16 "/%" PRIu16 " min)",
-                config->rfsSyncHoursMinutes, config->rfsSyncDaysMinutes,
-                config->rfsSyncMonthsMinutes);
+    LOGGER_LOGI(tag, "no stored settings yet, awaiting configuration");
+    return ESP_ERR_NOT_FOUND;
   }
 
   if (result != ESP_OK)
   {
     LOGGER_LOGW(tag, "reading stored settings failed: %s", esp_err_to_name(result));
     return ESP_ERR_NOT_FOUND;
+  }
+
+  if (!loggerSettingsMigrateBlob(config, blobSize))
+  {
+    LOGGER_LOGW(tag, "stored settings have the wrong size %u, awaiting configuration",
+                (unsigned)blobSize);
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  if (blobSize < sizeof *config)
+  {
+    LOGGER_LOGI(tag, "stored settings migrated from %u bytes: new fields take their defaults",
+                (unsigned)blobSize);
   }
 
   if (!loggerSettingsValidate(config))
