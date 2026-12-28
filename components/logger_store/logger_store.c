@@ -134,10 +134,11 @@ static void* storeAllocateZeroed(size_t count, size_t itemSize)
 #define STORE_LAYOUT_MARKER_PATH STORE_MOUNT_POINT "/ringlayout.ver"
 #define STORE_RECORD_LAYOUT_VERSION 3u
 
-//-- Buffered persistence with a one-record staging buffer: the newest
-//-- record of every ring lives in RAM until the staging buffer flushes
-//-- (a new period opens, an hourly synchronization or a clean close).
-#define STORE_PENDING_RECORDS 1u
+//-- Buffered persistence: the minute snapshots of a period coalesce in RAM
+//-- until the ring synchronises (its interval, a new period, a console or
+//-- restart sync, or a clean close). The library writes through immediately
+//-- with one staging slot, so there are two: the open and the closing period.
+#define STORE_PENDING_RECORDS 2u
 
 //-- One snapshot per minute: it refreshes the current record of all three
 //-- rings with the latest counters of the newest accepted telegram.
@@ -6333,8 +6334,8 @@ esp_err_t loggerStoreRingToJsonText(loggerMeterRing_t ring, char** outText, uint
 
 //-- Reads the latest counters once and upserts the same snapshot into the
 //-- current record of all three rings. In buffered mode the records stay in
-//-- the one-record staging buffers until a new period opens or the hourly
-//-- synchronization commits them. Reports the wall-clock timestamp it used.
+//-- the staging buffers until the ring synchronises (see ringSyncDue). Reports the wall-clock
+// timestamp it used.
 static bool storeSnapshot(uint64_t* outTimeStamp)
 {
   uint64_t timeStamp = 0u;
@@ -6464,6 +6465,14 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
 
   *outTimeStamp = timeStamp;
   return true;
+}
+
+//-- A ring is committed at its first snapshot, when a new period opens (the
+//-- closed period must not wait) and once per configured interval.
+static bool ringSyncDue(bool syncedOnce, uint64_t periodKey, uint64_t syncedKey, uint64_t elapsedMs,
+                        uint64_t intervalMs)
+{
+  return !syncedOnce || (periodKey != syncedKey) || (elapsedMs >= intervalMs);
 }
 
 //-- Commits the staged records of one ring to storage. A clean handle
@@ -6858,6 +6867,7 @@ static void storeTask(void* argument)
   //-- once per that ring's configured rfs synchronisation interval.
   uint64_t lastSyncMs[LOGGER_RING_COUNT] = {0u};
   bool syncedOnce[LOGGER_RING_COUNT] = {false};
+  uint64_t syncedKey[LOGGER_RING_COUNT] = {0u};
 
   for (;;)
   {
@@ -7014,13 +7024,18 @@ static void storeTask(void* argument)
 
       bool ringForced = (forcedRing == (int8_t)ring);
 
-      if (syncedOnce[ring] && !forcedSync && !ringForced &&
-          ((nowMs - lastSyncMs[ring]) < syncPeriodMs[ring]))
+      uint64_t periodKey = 0u;
+      (void)meterRingKey(&rings[ring], timeStamp, &periodKey);
+
+      if (!forcedSync && !ringForced &&
+          !ringSyncDue(syncedOnce[ring], periodKey, syncedKey[ring], nowMs - lastSyncMs[ring],
+                       syncPeriodMs[ring]))
       {
         continue;
       }
 
       syncRing(ring);
+      syncedKey[ring] = periodKey;
       lastSyncMs[ring] = nowMs;
       syncedOnce[ring] = true;
       syncedCount++;

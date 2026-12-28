@@ -2584,9 +2584,9 @@ function clampRfsSync(input)
 function rfsSyncFields()
 {
   return [
-    { input: el.inpRfsSyncHours, estimate: el.rfsWearEstimateHours },
-    { input: el.inpRfsSyncDays, estimate: el.rfsWearEstimateDays },
-    { input: el.inpRfsSyncMonths, estimate: el.rfsWearEstimateMonths }
+    { input: el.inpRfsSyncHours, estimate: el.rfsWearEstimateHours, periodMinutes: 60 },
+    { input: el.inpRfsSyncDays, estimate: el.rfsWearEstimateDays, periodMinutes: 1440 },
+    { input: el.inpRfsSyncMonths, estimate: el.rfsWearEstimateMonths, periodMinutes: 44640 }
   ];
 }
 
@@ -2623,7 +2623,8 @@ function updateRfsWearEstimate()
 
   fields.forEach((entry) =>
   {
-    const minutes = clampRfsSync(entry.input);
+    // A ring is also written when a new period opens.
+    const minutes = Math.min(clampRfsSync(entry.input), entry.periodMinutes);
     const syncsPerYear = (365 * 24 * 60) / minutes;
     cyclesPerBlockPerYear += (syncsPerYear * wear.blockWritesPerSync) / wear.totalBlocks;
   });
