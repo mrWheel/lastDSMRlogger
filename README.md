@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [148] - 28-12-2026 - 09:48
+fileVersion: [149] - 28-12-2026 - 11:13
 
-Buildnumber: 118
+Buildnumber: 119
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-28
@@ -394,9 +394,11 @@ restart, with the popup saying so.
   group sets three **rfs Sync Interval** fields (minutes, 1–1440) — one per
   ring file: **hours.rfs** (default 10), **days.rfs** (default 60) and
   **months.rfs** (default 360) — the store task commits each ring's staged
-  records at least this often, and the three spans behind the fields carry
+  records at least this often and also when a new period opens (until then
+  the newest values live in RAM, so a power loss can lose up to one interval
+  of them), and the three spans behind the fields carry
   one system-wide LittleFS wear estimate: the sum of the three ring files'
-  write rates at their entered intervals over the volume's blocks, against
+  write rates (interval capped at the ring's period) over the volume's blocks, against
   the flash cycle rating (uniform wear assumed). The shortest interval
   dominates the wear of the whole system, so changing any interval moves
   all three estimates (a little);
