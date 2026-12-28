@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 123
+Buildnumber: 124
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-28
@@ -74,7 +74,7 @@ What the logger offers, in short — every topic is covered in its own section:
   events, boots/restarts and real storage errors; panel and web navigation
   and button events are not logged). The newest line stays at the bottom
   row, older ones shift up one row per new line, and each serious
-  notification is drawn on one truncated line. The 50 newest events also
+  notification is drawn on one truncated line. The 100 newest events also
   persist in `events.rfs` across reboots; a per-telegram line is not logged,
   and the accepted counter rides the status row of every screen. Browsed
   with the rotary encoder; piggyback-board mode only (section 6);
@@ -86,7 +86,7 @@ What the logger offers, in short — every topic is covered in its own section:
 Configuration lives in NVS and survives a power cycle; the recent telegram
 history sits in RAM and the long-term meter history in three LittleFS ring
 files on the device. Serious events are retained separately in `events.rfs`
-(50 records with timestamp, subsystem and reason). Boot events include the reset
+(100 records with timestamp, subsystem and reason). Boot events include the reset
 cause for each CPU where the ROM exposes it. The current SMB component
 exposes no file-action callback, so SMB uploads, downloads, deletes and
 renames are not yet included in that persistent event set.
@@ -99,7 +99,7 @@ renames are not yet included in that persistent event set.
 |`components/logger_settings/`     |Versioned NVS settings service, validation against parser profiles, data source and interval rules, telnet ini export/import |
 |`components/logger_receiver/`     |Receive task ownership of UART adapter + parser, diagnostics, RAM telegram history, power history, UART0 TX forwarding, test-data generator |
 |`components/logger_store/`        |Meter store: three LittleFS ring files (hours, days, months), snapshot task, ring2csv/ring2json/populate, ring editor transactions |
-|`components/logger_events/`       |Persistent serious-event ring (`events.rfs`, 50 records), single writer task and panel notifications |
+|`components/logger_events/`       |Persistent serious-event ring (`events.rfs`, 100 records), single writer task and panel notifications |
 |`components/logger_web/`          |esp_http_server: SPA assets, JSON API under `/api/v3/` and the WebSocket transport     |
 |`components/logger_tariffs/`      |Dynamic electricity tariffs: JSON validation, atomic merge, LittleFS persistence (`tariffs.dat`), aggregation, per-minute tariff calculator |
 |`components/logger_mqtt/`         |MQTT client: telegram publication and the retained tariff subscription                 |
@@ -1026,8 +1026,8 @@ synchronises the ring files and reboots into the setup portal):
 |`telegram`       |decoded fields of the most recently accepted telegram (there is no `[seq]` argument any more) |
 |`raw`            |exact accepted bytes of the most recently accepted telegram, same newest-only rule |
 |`power`          |the realtime power frame of the newest accepted telegram         |
-|`events`         |complete persistent serious-event log from `events.rfs`, oldest first (up to 50 records), with date/time, subsystem and reason; read-only |
-|`showring <ring>`|stored records of one meter ring: `month`, `days` or `hours` (hours by default; `ringfile` stays as the old synonym) |
+|`events`         |complete persistent serious-event log from `events.rfs`, oldest first (up to 100 records), with date/time, subsystem and reason; read-only |
+|`showring <ring>`|stored records of one meter ring: `month`, `days` or `hours` (hours by default; `ringfile` stays as the old synonym), or `events` for the event log, newest first |
 |`ring2csv <ring> [csv]`|writes one meter ring to the volume; the ring selector is required (exporting is a write), the csv file name is asked unless it follows the command (empty = `YYMMDDhhmm-<ring>.csv`, newest period first) (see below) |
 |`ring2json <ring> [json]`|writes the exact `GET /api/v3/ringfile` JSON document to a `.json` file on the volume; the ring selector is required and the filename rules match `ring2csv` (empty = `YYMMDDhhmm-<ring>.json`) |
 |`populate <ring> [mode] [file]`|imports a LittleFS CSV or ringfile JSON file into one meter ring: `hours`, `days` or `months`, mode `merge` (the default), `overwrite` or `update`; the file may follow the command directly (see below) |

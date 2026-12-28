@@ -133,7 +133,7 @@ static const char* tag = "loggerTelnet";
 #define TELNET_OUT_BUFFER_BYTES 4096
 //-- Fifty event rows with a formatted timestamp and both bounded text fields
 //-- need more than the generic 4 KiB staging buffer.
-#define TELNET_EVENTS_OUT_BUFFER_BYTES 8192
+#define TELNET_EVENTS_OUT_BUFFER_BYTES (LOGGER_EVENTS_CAPACITY * 112u + 256u)
 //-- Mount point plus a full d_name (NAME_MAX) plus separator and terminator.
 #define TELNET_PATH_BYTES 320
 #define TELNET_PROMPT "logger> "
@@ -250,6 +250,7 @@ static const char* const settingsActions[] = {"save", "load"};
 static const char* const contractActions[] = {"load"};
 static const char* const wifiActions[] = {"erase", "show"};
 static const char* const ringSelections[] = {"hours", "days", "months"};
+static const char* const showRingSelections[] = {"hours", "days", "months", "events"};
 static const char* const populateModeNames[] = {"overwrite", "update"};
 static const char* const verboseLevelNames[] = {"0", "1", "2", "3"};
 static const char* const statusForms[] = {"short", "long"};
@@ -620,7 +621,7 @@ static void printCommandList(int fd)
                      "  raw\r\n"
                      "  power\r\n"
                      "  events\r\n"
-                     "  showring {month|days|hours}\r\n"
+                     "  showring {month|days|hours|events}\r\n"
                      "  ring2csv {month|days|hours} [csv]\r\n"
                      "  ring2json {month|days|hours} [json]\r\n"
                      "  populate {hours|days|months} [overwrite|update] [file]\r\n"
@@ -656,7 +657,7 @@ static void printHelp(int fd)
       "  raw                exact bytes of the last accepted telegram\r\n"
       "  power              the realtime power frame of the newest telegram\r\n"
       "  events             persistent serious-event log, oldest first (read-only)\r\n"
-      "  showring {month|days|hours}\r\n"
+      "  showring {month|days|hours|events}\r\n"
       "                     the stored records of one meter ring (default hours)\r\n"
       "  ring2csv {month|days|hours} [csv]\r\n"
       "                     write one meter ring as csv to the volume (asks the csv\r\n"
@@ -1555,6 +1556,7 @@ static void printRingFile(int fd, const char* periodText)
   if ((periodText != NULL) && (periodText[0] != '\0') && !resolveRing(fd, periodText, &ring))
   {
     //-- resolveRing reported the unknown or ambiguous ring.
+    telnetPrintf(fd, "showring also takes: events\r\n");
     return;
   }
 
@@ -1636,7 +1638,7 @@ static bool appendTelnetEventRecord(uint64_t timeStamp, const char* subsystem, c
   return appended;
 }
 
-static void printEvents(int fd)
+static void printEvents(int fd, bool newestFirst)
 {
   TelnetOut out;
   char* buffer = telnetAllocate(TELNET_EVENTS_OUT_BUFFER_BYTES);
@@ -1651,12 +1653,12 @@ static void printEvents(int fd)
   out.capacity = TELNET_EVENTS_OUT_BUFFER_BYTES;
   out.length = 0u;
   out.overflow = false;
-  outAppendFmt(&out, "\r\nevents.rfs records (oldest first):\r\n");
+  outAppendFmt(&out, "\r\nevents.rfs records (%s first):\r\n", newestFirst ? "newest" : "oldest");
 
   TelnetEventsPrint print;
   memset(&print, 0, sizeof print);
   print.out = &out;
-  esp_err_t walked = loggerEventsListRecords(appendTelnetEventRecord, &print);
+  esp_err_t walked = loggerEventsListRecords(newestFirst, appendTelnetEventRecord, &print);
 
   if (out.overflow)
   {
@@ -2716,8 +2718,8 @@ static void handleTab(int fd, char* line, size_t* linePos)
       {
         if (wordIndex == 1u)
         {
-          tableNames = ringSelections;
-          tableNameCount = sizeof ringSelections / sizeof ringSelections[0];
+          tableNames = showRingSelections;
+          tableNameCount = sizeof showRingSelections / sizeof showRingSelections[0];
         }
         else
         {
@@ -3406,7 +3408,7 @@ static bool handleLine(int fd, char* line)
   }
   else if (strcmp(command, "events") == 0)
   {
-    printEvents(fd);
+    printEvents(fd, false);
   }
   else if ((strcmp(command, "showring") == 0) || (strcmp(command, "ringfile") == 0))
   {
@@ -3420,7 +3422,18 @@ static bool handleLine(int fd, char* line)
       }
     }
 
-    printRingFile(fd, arguments);
+    //-- "events" (or a leading part of it) names the event ring; like the
+    //-- meter rings it is listed newest first.
+    size_t length = (arguments != NULL) ? strcspn(arguments, " \t") : 0u;
+
+    if ((length > 0u) && (length <= 6u) && (strncasecmp(arguments, "events", length) == 0))
+    {
+      printEvents(fd, true);
+    }
+    else
+    {
+      printRingFile(fd, arguments);
+    }
   }
   else if ((strcmp(command, "ring2csv") == 0) || (strcmp(command, "ring2json") == 0))
   {

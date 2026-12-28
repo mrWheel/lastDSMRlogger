@@ -30,8 +30,10 @@
 #include "esp_err.h"
 
 //-- The persistent ring retains this many events; the oldest record falls
-//-- out when a new one arrives at capacity.
-#define LOGGER_EVENTS_CAPACITY 50u
+//-- out when a new one arrives at capacity. Flash would take far more, but a
+//-- write costs about the cube of this number: some 0.35 s at 100 and 2.5 s
+//-- at 200 on the target.
+#define LOGGER_EVENTS_CAPACITY 100u
 
 //-- Creates the event queue and the events writer task. Call once from
 //-- app_main before any subsystem can report an event; reporting before the
@@ -60,12 +62,12 @@ bool loggerEventsFlushAndWait(uint32_t timeoutMs);
 typedef bool (*loggerEventsRecordVisitor)(uint64_t timeStamp, const char* subsystem,
                                           const char* reason, void* userData);
 
-//-- Walks the retained events oldest first through a short-lived read-only
-//-- handle. This never writes the ring or takes the writer's lock. A
-//-- not-yet-created or unreadable ring reports its storage error to the
-//-- caller, who can present that as an unavailable log rather than an HTTP
-//-- failure. An empty ring is a successful walk with no visitor calls.
-esp_err_t loggerEventsListRecords(loggerEventsRecordVisitor visitor, void* userData);
+//-- Visits the retained events, oldest or newest first, from the copy the
+//-- events task keeps in PSRAM: no file access and no waiting on the writer
+//-- beyond that copy. ESP_ERR_INVALID_STATE until the ring has been loaded
+//-- after boot. An empty ring is a successful walk with no visitor calls.
+esp_err_t loggerEventsListRecords(bool newestFirst, loggerEventsRecordVisitor visitor,
+                                  void* userData);
 
 //-- Records one serious event. The subsystem names where it took place
 //-- (at most 11 characters plus the terminator, e.g. "wifi", "mqtt", "web",
