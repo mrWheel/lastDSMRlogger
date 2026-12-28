@@ -1,11 +1,100 @@
 # Code review: lastDSMRlogger
 
-Buildnumber: 1
-Last update-date: 2026-12-26
+Buildnumber: 3
+Last update-date: 2026-12-28
 
-Reviewed: branch `issue130-csv-export`, commit `9b53328`. Audience: senior software engineers.
+Audience: senior software engineers.
+
+- **Verification of the fixes:** `main`, commit `0cdddcb`, issues #132-#147 except #136 (reverted, closed as not planned). #148 was not re-checked.
+- **Original review:** branch `issue130-csv-export`, commit `9b53328`, kept below under "Original review".
 
 ## Verdict
+
+Eleven of the fifteen issues are correctly implemented; #144, #139 and #147 were repaired after the verification (PR #168 and #169, v1.4.20). Four are still only partly solved.
+
+Still to fix, in this order:
+
+1. **#143:** a plain `GET /ws` and an ini upload bypass the new protection.
+2. **#135, #145, #140:** wrong contract totals, a web server that can still be blocked, and no ring sync while no telegram is retained.
+
+| Issue | Subject | Result | Worst remaining item |
+|---|---|---|---|
+| #132 | Late gas rotates price buckets | Correct | Low |
+| #133 | JSON nesting depth | Correct | None |
+| #134 | Settings migration | Correct | Low |
+| #135 | Recurring contract charges | **Partly** | High |
+| #137 | Wi-Fi backoff and adapter restart | Correct | Low |
+| #138 | Empty profile id, version, notes | Correct | Low to medium |
+| #139 | Ring sync intervals | Correct (repaired) | None |
+| #140 | Snapshot without telegram | **Partly** (issue solved, regression) | Medium |
+| #141 | CSV populate validation | Correct | Medium (spec behaviour) |
+| #142 | Transactional imports | Correct | None blocking |
+| #143 | Origin/Host validation | **Partly** | High |
+| #144 | WebSocket body limit | Correct (repaired) | Low |
+| #145 | Slow or idle web clients | **Partly** | High |
+| #146 | Editor job lifetime | Correct | None blocking |
+| #147 | Duplicate rows in exports | Correct (repaired) | None |
+
+## Verification method and limits
+
+- The firmware builds with ESP-IDF 6.0.2 without compiler warnings (32 % of the app slot free).
+- All tests in `tests/host` pass. They did not catch any of the defects below. Several Python tests only search the source for strings.
+- "Reproduced" means confirmed with an additional host program; "read" means source analysis only.
+- During the verification nothing was flashed or run on a device; the stack overflow in #144 followed from frame sizes in the ELF; its runtime symptom was not observed. The line numbers below refer to commit `0cdddcb`.
+
+## Needs attention
+
+### #143 - High: two bypasses
+
+1. **Plain `GET /ws` (read).** The guard is only the pre-handshake callback (`logger_web.c:6006-6012`), which ESP-IDF calls for upgrade requests only. `handleWebSocket` registers the client and claims control before checking the method (`:5033-5077`), so an `<img src=".../ws">` on any page evicts the user's session. **Fix:** reject `HTTP_GET` before `wsClientAdd`.
+2. **Ini upload (read).** `applySettingsFromIni` starts from the stored settings, password included (near `:1812`). Posting only a new `brokerUrl` to `/api/v3/config` sends the stored password to the new broker. **Fix:** move the changed-broker check into `applySettingsCandidate`; clear the password unless the ini supplies one.
+3. **Medium (reproduced):** only the IP, `hostname` and `hostname.local` are accepted. `dsmrlogger.lan`, `dsmrlogger.fritz.box`, `dsmrlogger.local.`, a reverse proxy name and an mDNS conflict name get 403. Consider a configurable alias.
+4. Low: when the broker changes, the password is cleared but the save only reports success.
+
+### #135 - High: contract totals (period arithmetic itself is correct)
+
+1. **High (reproduced):** closed accruals disappear after about 6 days. `pricing.aux` holds 160 records, first in first out (`logger_pricing.c:476-479`), at about 25 a day; the web then falls back to the legacy network amount (`logger_web.c:2506-2508`). **Fix:** evict per ring, matching each ring's capacity.
+2. **High (read):** without a contract an aux record with accrual 0 is still written and replaces `networkCostsEuro` (`logger_web.c:2504-2508`), so network costs drop out of the all-in total, contrary to `contractHelp_en.md`. **Fix:** flag records whose accrual comes from a contract.
+3. **Medium (reproduced):** only the revision active at the period start counts (`logger_contract.c:3904`). A first revision effective 15 January gives January 0.0000. **Fix:** split the period at revision boundaries.
+4. **Medium (reproduced):** a reboot across a period end leaves the accrual partial (January 9.8253 instead of 10.00). **Fix:** recompute ended periods on load or on read.
+
+### #145 - High: the httpd task can still be blocked (read, IDF 6.0.2 sources)
+
+- Unread request bodies are drained without an overall deadline (403 replies, "exceeds the bound" replies, contract POST without `generation`, GET with a body). `Content-Length: 1000000` followed by one byte every 4 s blocks the web interface. **Fix:** `shutdown()` the socket or drain with the same deadline on every early return.
+- WebSocket frame header and payload reads have no deadline.
+- Medium: trickled request headers are limited only by the 5 s per-read timeout.
+
+### #140 - Medium: no ring sync without a retained telegram (read)
+
+The issue itself is solved (`logger_store.c:6352-6360`). But `storeTask` now skips all `syncRing` calls and the `syncDoneSem` signal when the snapshot is refused (`:6962-6965`). After a reboot with a silent meter, SPA [Sync] and [Restart] report failure after a timeout. `loggerStoreSetOpenPeriodAmount` can also update a row and return `ESP_FAIL` without committing it (`:7615-7622`). **Fix:** always run due and forced syncs and give the semaphore; skip only upsert and backfill.
+
+## Repaired after the verification
+
+- **#144 (PR #168):** `formGet` decodes straight from the body and the view report has a 128 byte buffer; `logger_web` rejects frames above 4096 bytes at compile time. Frames now: `formGet` 32, `handleViewReport` 192. On the device one settings save from the SPA and one view report passed without a reboot; the save reply was not captured.
+- **#139 / #147 (PR #169):** the walk no longer de-duplicates; a walk that a write invalidates starts over. The old walk also dropped rows older than the ring period after a gap, because their reported slot number repeats. On the device the hours export now lists three such rows. An editor save was not run on the device.
+- **Still open (low):** binary, fragmented and ping WebSocket frames are allocated at the length the client claims.
+
+## Remarks on the correctly solved issues
+
+| Issue | Remark | Suggested change |
+|---|---|---|
+| #132 | Gas and electricity slices both add `coveredSec` (`logger_pricing.c:789`), so an hour can report 7200 s (older than the fix) | Count electricity slices only |
+| #134 | A custom single sync interval loads as 10/60/360, as before; header comments contradict each other | Correct the comments or copy the value |
+| #134 | `test_settings_migration.c` takes its sizes from the loader's own table | Assert the literal historical sizes |
+| #137 | Associated without an address and without a seen `STA_CONNECTED` never retries (reproduced, older gap) | In resync, arm the IP deadline |
+| #137 | Results of `esp_wifi_stop()` / `esp_wifi_start()` are ignored (`app_main.c:1233-1234`) | Log failures |
+| #138 | Skipped frames keep appending M-Bus mismatch notes to the previous record (`logger_receiver.c:1637-1645`) | Append only for stored frames, once |
+| #138 | Notes are truncated with four untyped channels | Larger buffer or one combined note |
+| #141 | Default merge on the months ring can write nothing after the synthetic backfill (read) | Let merge replace backfill rows, or document overwrite |
+| #141 | JSON import accepts duplicate timestamps (`logger_store.c:4938`, read) | Reject equal keys after sorting |
+
+Also: `projectPrompt.md` section 14 and `README.md` refer to `recoveryWiFi.md`, which was not found in the repository or its history.
+
+# Original review
+
+Review of commit `9b53328`. Line numbers and statements below refer to that commit.
+
+## Original verdict
 
 The architecture is sound: clear component boundaries, mostly one owner per shared resource, a careful journal-and-rename path for editor saves and all-or-nothing tariff ingestion. The weak points are at the edges: period rollover in pricing, settings migration, import paths that bypass the transactional machinery, and input limits.
 
@@ -45,6 +134,8 @@ Paths below are relative to the repository root.
 Each issue describes the failure and the proposed fix. #144 and #147 were derived from the code and not executed.
 
 ## Other medium findings (no issue yet)
+
+Not re-checked during the verification. Since then, imports run on the store task (commit `18a66ca`) and host tests exist in `tests/host`, so the rows on import serialisation and missing tests may be outdated.
 
 | Where | Finding | Suggested change |
 |---|---|---|
