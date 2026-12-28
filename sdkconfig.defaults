@@ -67,3 +67,7 @@ CONFIG_UART_ISR_IN_IRAM=y
 # rejects deeper documents before parsing; valid tariff and ringfile documents
 # need at most four levels.
 CONFIG_CJSON_NESTING_LIMIT=6
+
+# A TLS session (mqtts://) needs about 40 KB; the internal heap has less than
+# that free, so mbedTLS allocates from PSRAM.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
