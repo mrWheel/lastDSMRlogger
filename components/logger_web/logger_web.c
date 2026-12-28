@@ -29,6 +29,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -118,6 +119,9 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- Body of the view report; small enough for the stack.
 #define WEB_VIEW_BODY_MAX 128u
 #define WEB_BODY_DEADLINE_MS 10000u
+//-- How long one socket may keep the server task waiting, see webRecv().
+#define WEB_STALL_BUDGET_MS 10000u
+#define WEB_STALL_GAP_MS 1000u
 #define WEB_RECV_WAIT_TIMEOUT_S 5
 #define WEB_STATUS_JSON_BYTES 1024
 #define WEB_LIST_JSON_BYTES 2048
@@ -5282,6 +5286,66 @@ static void wsPushTaskLoop(void* argument)
   }
 }
 
+//-- Every byte the server reads passes here: request headers, bodies (also the
+//-- ones it drains after a refusal) and WebSocket frames, all on the single
+//-- server task. A socket may keep that task waiting for WEB_STALL_BUDGET_MS
+//-- in one stretch of reading; a pause between two reads of at least
+//-- WEB_STALL_GAP_MS starts a new stretch, which a client cannot cause while
+//-- the server is waiting on it (issue #145).
+typedef struct
+{
+  uint64_t lastReadEndMs;
+  uint32_t waitedMs;
+} webStall;
+
+static webStall webStalls[FD_SETSIZE];
+
+static int webRecv(httpd_handle_t handle, int sockfd, char* buffer, size_t size, int flags)
+{
+  (void)handle;
+
+  if ((buffer == NULL) || (sockfd < 0) || (sockfd >= FD_SETSIZE))
+  {
+    return HTTPD_SOCK_ERR_INVALID;
+  }
+
+  webStall* stall = &webStalls[sockfd];
+  uint64_t startMs = webNowMs();
+
+  if ((startMs - stall->lastReadEndMs) >= WEB_STALL_GAP_MS)
+  {
+    stall->waitedMs = 0u;
+  }
+
+  if (stall->waitedMs >= WEB_STALL_BUDGET_MS)
+  {
+    (void)shutdown(sockfd, SHUT_RDWR);
+    return HTTPD_SOCK_ERR_FAIL;
+  }
+
+  int received = recv(sockfd, buffer, size, flags);
+  int error = errno;
+  stall->lastReadEndMs = webNowMs();
+  stall->waitedMs += (uint32_t)(stall->lastReadEndMs - startMs);
+
+  if (received < 0)
+  {
+    return ((error == EAGAIN) || (error == EINTR)) ? HTTPD_SOCK_ERR_TIMEOUT : HTTPD_SOCK_ERR_FAIL;
+  }
+
+  return received;
+}
+
+static esp_err_t webOpenFn(httpd_handle_t handle, int sockfd)
+{
+  if ((sockfd >= 0) && (sockfd < FD_SETSIZE))
+  {
+    memset(&webStalls[sockfd], 0, sizeof webStalls[sockfd]);
+  }
+
+  return httpd_sess_set_recv_override(handle, sockfd, webRecv);
+}
+
 //-- Clears the /ws registration and the web control slot when a socket really
 //-- closes, so a reconnect after an ordinary disconnect is never locked out
 //-- by a stale owner entry (only an actual close clears it — the reference
@@ -6112,6 +6176,7 @@ esp_err_t loggerWebStart(void)
   config.lru_purge_enable = true;
 
   //-- Clears the web control slot and the /ws table when a socket closes.
+  config.open_fn = webOpenFn;
   config.close_fn = webCloseFn;
 
   esp_err_t result = httpd_start(&server, &config);
