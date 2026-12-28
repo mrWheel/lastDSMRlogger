@@ -1,8 +1,8 @@
 # lastDSMRlogger
 <!--
-fileVersion: [149] - 28-12-2026 - 11:13
+fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 119
+Buildnumber: 120
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-28
@@ -1068,13 +1068,13 @@ Import files can also land on the volume through the storage partition image
 
 The **MQTT** group in the Settings view publishes the meter data to a broker
 on the local network (the broker may be any IP, host name or full
-`mqtt://`/`mqtts://` URI; an empty broker keeps publication off; `mqtts://` needs a
-certificate from a public CA, self-signed brokers are refused):
+`mqtt://` URI; an empty broker keeps publication off; TLS (`mqtts://`) is not
+supported):
 
 |Setting                |Effect                                                                                     |
 |-----------------------|-------------------------------------------------------------------------------------------|
 |Broker IP or URL       |the broker to connect to; empty disables MQTT                                              |
-|Broker port            |used when the broker text carries no port; left at 1883, `mqtts://` uses 8883              |
+|Broker port            |used when the broker text carries no port (default 1883)                                   |
 |User / Password        |broker credentials; both empty for an anonymous broker. The stored password is never sent to the browser: an empty password field keeps it, typing a new value replaces it |
 |Top topic              |every broadcast goes to `<top topic>/telegram` (empty selects `lastdsmrlogger`)            |
 |Client id              |the MQTT client id (empty lets the broker assign one); also names the middle level of the tariff subscription topic |
