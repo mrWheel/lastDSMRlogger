@@ -148,4 +148,4 @@ with tempfile.TemporaryDirectory(prefix="lastdsmr-wifi-") as directory:
     out.write_text(harness)
     binary = Path(directory) / "wifi"
     subprocess.run(["cc", "-fsanitize=address,undefined", str(out), "-o", str(binary)], check=True)
-    raise SystemExit(subprocess.run([str(binary)]).returncode)
+    subprocess.run([str(binary)], check=True)
