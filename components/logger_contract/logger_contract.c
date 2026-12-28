@@ -3788,6 +3788,109 @@ bool loggerContractResolveChannel(const loggerContract* contract, loggerContract
   }
 }
 
+//-- Local midnight starting the civil day, month or year that holds instant,
+//-- moved by the given number of such periods.
+static int64_t civilPeriodStart(int64_t instant, loggerContractChargePeriod_t period, int offset)
+{
+  time_t seconds = (time_t)instant;
+  struct tm parts;
+  localtime_r(&seconds, &parts);
+  parts.tm_hour = 0;
+  parts.tm_min = 0;
+  parts.tm_sec = 0;
+  parts.tm_isdst = -1;
+
+  if (period == LOGGER_CONTRACT_PERIOD_DAY)
+  {
+    parts.tm_mday += offset;
+  }
+  else if (period == LOGGER_CONTRACT_PERIOD_MONTH)
+  {
+    parts.tm_mday = 1;
+    parts.tm_mon += offset;
+  }
+  else
+  {
+    parts.tm_mday = 1;
+    parts.tm_mon = 0;
+    parts.tm_year += offset;
+  }
+
+  return (int64_t)mktime(&parts);
+}
+
+//-- How many charge periods of the recurring charge fall into [from, to),
+//-- the charge running over [activeFrom, activeUntil). Elapsed prorates by
+//-- time, calendarDays gives every active day an equal share of its period (a
+//-- window inside a day takes its part of that day, so hour rows add up to the
+//-- day) and completePeriods counts only whole periods.
+static double recurringFraction(loggerContractChargePeriod_t period,
+                                loggerContractProration_t proration, int64_t from, int64_t to,
+                                int64_t activeFrom, int64_t activeUntil)
+{
+  int64_t start = (from > activeFrom) ? from : activeFrom;
+  int64_t end = (to < activeUntil) ? to : activeUntil;
+  double fraction = 0.0;
+
+  if (end <= start)
+  {
+    return 0.0;
+  }
+
+  for (int64_t periodStart = civilPeriodStart(start, period, 0); periodStart < end;)
+  {
+    int64_t periodEnd = civilPeriodStart(periodStart, period, 1);
+
+    if (periodEnd <= periodStart)
+    {
+      break;
+    }
+
+    int64_t sliceStart = (start > periodStart) ? start : periodStart;
+    int64_t sliceEnd = (end < periodEnd) ? end : periodEnd;
+
+    if (proration == LOGGER_CONTRACT_PRORATE_ELAPSED)
+    {
+      fraction += (double)(sliceEnd - sliceStart) / (double)(periodEnd - periodStart);
+    }
+    else if (proration == LOGGER_CONTRACT_PRORATE_PERIODS)
+    {
+      if ((sliceStart == periodStart) && (sliceEnd == periodEnd))
+      {
+        fraction += 1.0;
+      }
+    }
+    else
+    {
+      //-- Rounded: a DST change makes a day 23 or 25 hours long.
+      int64_t periodDays = (periodEnd - periodStart + 43200) / 86400;
+
+      for (int64_t day = civilPeriodStart(sliceStart, LOGGER_CONTRACT_PERIOD_DAY, 0);
+           day < sliceEnd;)
+      {
+        int64_t nextDay = civilPeriodStart(day, LOGGER_CONTRACT_PERIOD_DAY, 1);
+        int64_t dayFrom = (activeFrom > day) ? activeFrom : day;
+        int64_t dayUntil = (activeUntil < nextDay) ? activeUntil : nextDay;
+        int64_t partFrom = (sliceStart > day) ? sliceStart : day;
+        int64_t partUntil = (sliceEnd < nextDay) ? sliceEnd : nextDay;
+
+        if ((nextDay <= day) || (dayUntil <= dayFrom))
+        {
+          break;
+        }
+
+        fraction +=
+            (double)(partUntil - partFrom) / (double)(dayUntil - dayFrom) / (double)periodDays;
+        day = nextDay;
+      }
+    }
+
+    periodStart = periodEnd;
+  }
+
+  return fraction;
+}
+
 uint8_t loggerContractResolveCharges(const loggerContract* contract, int64_t fromUnix,
                                      int64_t toUnix, loggerContractChargeAccrual* out,
                                      uint8_t maxOut)
@@ -3823,104 +3926,10 @@ uint8_t loggerContractResolveCharges(const loggerContract* contract, int64_t fro
       continue;
     }
 
-    if (charge->hasEffectiveFrom && (charge->effectiveFromUnix >= toUnix))
-    {
-      continue;
-    }
-
-    if (charge->hasEffectiveUntil && (charge->effectiveUntilUnix <= fromUnix))
-    {
-      continue;
-    }
-
-    int64_t overlapStart = fromUnix;
-    int64_t overlapEnd = toUnix;
-
-    if (charge->hasEffectiveFrom && (charge->effectiveFromUnix > overlapStart))
-    {
-      overlapStart = charge->effectiveFromUnix;
-    }
-
-    if (charge->hasEffectiveUntil && (charge->effectiveUntilUnix < overlapEnd))
-    {
-      overlapEnd = charge->effectiveUntilUnix;
-    }
-
-    if (overlapEnd <= overlapStart)
-    {
-      continue;
-    }
-
-    //-- The UTC civil period that holds the interval's start.
-    time_t seconds = (time_t)fromUnix;
-    struct tm parts;
-    gmtime_r(&seconds, &parts);
-    int64_t periodStart = civilToUnix(parts.tm_year + 1900, (unsigned)(parts.tm_mon + 1),
-                                      (unsigned)parts.tm_mday, 0u, 0u);
-    int64_t periodEnd;
-
-    switch (charge->period)
-    {
-    case LOGGER_CONTRACT_PERIOD_DAY:
-      periodEnd = periodStart + 86400;
-      break;
-
-    case LOGGER_CONTRACT_PERIOD_MONTH:
-    {
-      int year = parts.tm_year + 1900;
-      unsigned month = (unsigned)(parts.tm_mon + 1) + 1u;
-
-      if (month > 12u)
-      {
-        month = 1u;
-        year++;
-      }
-
-      periodEnd = civilToUnix(year, month, 1u, 0u, 0u);
-      break;
-    }
-
-    case LOGGER_CONTRACT_PERIOD_YEAR:
-    default:
-      periodEnd = civilToUnix(parts.tm_year + 1901, 1u, 1u, 0u, 0u);
-      break;
-    }
-
-    if (periodEnd <= periodStart)
-    {
-      periodEnd = periodStart + 86400;
-    }
-
-    int64_t periodSec = periodEnd - periodStart;
-    double fraction = 0.0;
-
-    switch (charge->proration)
-    {
-    case LOGGER_CONTRACT_PRORATE_ELAPSED:
-      fraction = (double)(overlapEnd - overlapStart) / (double)periodSec;
-      break;
-
-    case LOGGER_CONTRACT_PRORATE_DAYS:
-    {
-      int64_t periodDays = periodSec / 86400;
-      int64_t overlapDays = (overlapEnd - overlapStart + 86399) / 86400;
-
-      if (periodDays > 0)
-      {
-        fraction = (double)overlapDays / (double)periodDays;
-      }
-
-      break;
-    }
-
-    case LOGGER_CONTRACT_PRORATE_PERIODS:
-      if ((fromUnix <= periodStart) && (toUnix >= periodEnd))
-      {
-        fraction = 1.0;
-      }
-
-      break;
-    }
+    double fraction =
+        recurringFraction(charge->period, charge->proration, fromUnix, toUnix,
+                          charge->hasEffectiveFrom ? charge->effectiveFromUnix : INT64_MIN,
+                          charge->hasEffectiveUntil ? charge->effectiveUntilUnix : INT64_MAX);
 
     if (fraction <= 0.0)
     {

@@ -483,7 +483,8 @@ typedef struct
 
 //-- The recurring charges of the revision active at the interval's start
 //-- that overlap it, prorated (elapsed/calendarDays/completePeriods over
-//-- UTC civil day/month/year periods; invoice-period charges are invoice
+//-- local civil day/month/year periods; an interval spanning several periods
+//-- accrues each of them; invoice-period charges are invoice
 //-- lines and stay out). Unit and levy charges ride with the quantities in
 //-- ResolveChannel; adjustments belong to the invoice. Returns the count.
 uint8_t loggerContractResolveCharges(const loggerContract* contract, int64_t fromUnix,
