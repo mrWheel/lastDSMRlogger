@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 120
+Buildnumber: 121
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-28
@@ -798,7 +798,14 @@ own syntax.
 The MQTT password never leaves the device: no settings frame (HTTP or
 WebSocket) carries `mqttPassword`, the SPA's password field starts empty,
 and a save that omits the `mqttPassword` field keeps the stored password
-(a present empty value clears it explicitly).
+(a present empty value clears it explicitly). A save that changes the broker
+or its port without supplying a password clears the stored one.
+
+HTTP requests and the WebSocket upgrade are only accepted when `Host` (and
+`Origin`, when present) names the device: its IP address, its hostname, or the
+hostname followed by `.local`, `.lan`, `.home`, `.home.arpa`, `.fritz.box`,
+`.localdomain` or `.internal`. Other names, such as a public name on a reverse
+proxy, are refused.
 
 |Method |Path                                    |Purpose                                                       |
 |-------|----------------------------------------|--------------------------------------------------------------|
