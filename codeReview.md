@@ -1,6 +1,6 @@
 # Code review: lastDSMRlogger
 
-Buildnumber: 3
+Buildnumber: 4
 Last update-date: 2026-12-28
 
 Audience: senior software engineers.
@@ -10,28 +10,23 @@ Audience: senior software engineers.
 
 ## Verdict
 
-Eleven of the fifteen issues are correctly implemented; #144, #139 and #147 were repaired after the verification (PR #168 and #169, v1.4.20). Four are still only partly solved.
-
-Still to fix, in this order:
-
-1. **#143:** a plain `GET /ws` and an ini upload bypass the new protection.
-2. **#135, #145, #140:** wrong contract totals, a web server that can still be blocked, and no ring sync while no telegram is retained.
+All fifteen issues are now implemented. The verification found #144 not solved and #135, #139, #140, #143, #145 and #147 partly solved; all seven were repaired (PR #168, #169 and #171-#174, v1.4.24). Low remarks remain, listed below.
 
 | Issue | Subject | Result | Worst remaining item |
 |---|---|---|---|
 | #132 | Late gas rotates price buckets | Correct | Low |
 | #133 | JSON nesting depth | Correct | None |
 | #134 | Settings migration | Correct | Low |
-| #135 | Recurring contract charges | **Partly** | High |
+| #135 | Recurring contract charges | Correct (repaired) | Low |
 | #137 | Wi-Fi backoff and adapter restart | Correct | Low |
 | #138 | Empty profile id, version, notes | Correct | Low to medium |
 | #139 | Ring sync intervals | Correct (repaired) | None |
-| #140 | Snapshot without telegram | **Partly** (issue solved, regression) | Medium |
+| #140 | Snapshot without telegram | Correct (repaired) | Low |
 | #141 | CSV populate validation | Correct | Medium (spec behaviour) |
 | #142 | Transactional imports | Correct | None blocking |
-| #143 | Origin/Host validation | **Partly** | High |
+| #143 | Origin/Host validation | Correct (repaired) | Low |
 | #144 | WebSocket body limit | Correct (repaired) | Low |
-| #145 | Slow or idle web clients | **Partly** | High |
+| #145 | Slow or idle web clients | Correct (repaired) | Low |
 | #146 | Editor job lifetime | Correct | None blocking |
 | #147 | Duplicate rows in exports | Correct (repaired) | None |
 
@@ -40,39 +35,24 @@ Still to fix, in this order:
 - The firmware builds with ESP-IDF 6.0.2 without compiler warnings (32 % of the app slot free).
 - All tests in `tests/host` pass. They did not catch any of the defects below. Several Python tests only search the source for strings.
 - "Reproduced" means confirmed with an additional host program; "read" means source analysis only.
-- During the verification nothing was flashed or run on a device; the stack overflow in #144 followed from frame sizes in the ELF; its runtime symptom was not observed. The line numbers below refer to commit `0cdddcb`.
-
-## Needs attention
-
-### #143 - High: two bypasses
-
-1. **Plain `GET /ws` (read).** The guard is only the pre-handshake callback (`logger_web.c:6006-6012`), which ESP-IDF calls for upgrade requests only. `handleWebSocket` registers the client and claims control before checking the method (`:5033-5077`), so an `<img src=".../ws">` on any page evicts the user's session. **Fix:** reject `HTTP_GET` before `wsClientAdd`.
-2. **Ini upload (read).** `applySettingsFromIni` starts from the stored settings, password included (near `:1812`). Posting only a new `brokerUrl` to `/api/v3/config` sends the stored password to the new broker. **Fix:** move the changed-broker check into `applySettingsCandidate`; clear the password unless the ini supplies one.
-3. **Medium (reproduced):** only the IP, `hostname` and `hostname.local` are accepted. `dsmrlogger.lan`, `dsmrlogger.fritz.box`, `dsmrlogger.local.`, a reverse proxy name and an mDNS conflict name get 403. Consider a configurable alias.
-4. Low: when the broker changes, the password is cleared but the save only reports success.
-
-### #135 - High: contract totals (period arithmetic itself is correct)
-
-1. **High (reproduced):** closed accruals disappear after about 6 days. `pricing.aux` holds 160 records, first in first out (`logger_pricing.c:476-479`), at about 25 a day; the web then falls back to the legacy network amount (`logger_web.c:2506-2508`). **Fix:** evict per ring, matching each ring's capacity.
-2. **High (read):** without a contract an aux record with accrual 0 is still written and replaces `networkCostsEuro` (`logger_web.c:2504-2508`), so network costs drop out of the all-in total, contrary to `contractHelp_en.md`. **Fix:** flag records whose accrual comes from a contract.
-3. **Medium (reproduced):** only the revision active at the period start counts (`logger_contract.c:3904`). A first revision effective 15 January gives January 0.0000. **Fix:** split the period at revision boundaries.
-4. **Medium (reproduced):** a reboot across a period end leaves the accrual partial (January 9.8253 instead of 10.00). **Fix:** recompute ended periods on load or on read.
-
-### #145 - High: the httpd task can still be blocked (read, IDF 6.0.2 sources)
-
-- Unread request bodies are drained without an overall deadline (403 replies, "exceeds the bound" replies, contract POST without `generation`, GET with a body). `Content-Length: 1000000` followed by one byte every 4 s blocks the web interface. **Fix:** `shutdown()` the socket or drain with the same deadline on every early return.
-- WebSocket frame header and payload reads have no deadline.
-- Medium: trickled request headers are limited only by the 5 s per-read timeout.
-
-### #140 - Medium: no ring sync without a retained telegram (read)
-
-The issue itself is solved (`logger_store.c:6352-6360`). But `storeTask` now skips all `syncRing` calls and the `syncDoneSem` signal when the snapshot is refused (`:6962-6965`). After a reboot with a silent meter, SPA [Sync] and [Restart] report failure after a timeout. `loggerStoreSetOpenPeriodAmount` can also update a row and return `ESP_FAIL` without committing it (`:7615-7622`). **Fix:** always run due and forced syncs and give the semaphore; skip only upsert and backfill.
+- During the verification nothing was flashed or run on a device; the stack overflow in #144 followed from frame sizes in the ELF; its runtime symptom was not observed. Line numbers in the remarks below refer to commit `0cdddcb`.
 
 ## Repaired after the verification
 
 - **#144 (PR #168):** `formGet` decodes straight from the body and the view report has a 128 byte buffer; `logger_web` rejects frames above 4096 bytes at compile time. Frames now: `formGet` 32, `handleViewReport` 192. On the device one settings save from the SPA and one view report passed without a reboot; the save reply was not captured.
 - **#139 / #147 (PR #169):** the walk no longer de-duplicates; a walk that a write invalidates starts over. The old walk also dropped rows older than the ring period after a gap, because their reported slot number repeats. On the device the hours export now lists three such rows. An editor save was not run on the device.
-- **Still open (low):** binary, fragmented and ping WebSocket frames are allocated at the length the client claims.
+- **#143 (PR #171):** a `GET /ws` without upgrade headers is refused before it registers a client; an ini upload that changes broker or port without a password line clears the password; the hostname is accepted under local-only suffixes. On the device: 400 for the plain `GET /ws`, 403 for foreign `Host` and `Origin`. The ini upload was tested on the host only.
+- **#135 (PR #172):** accrual records are limited per ring, carry a flag when a contract produced them, follow every revision in their period and are completed after a reboot across a period end. Accruals the old firmware dropped or left partial are not rebuilt. No contract scenario was run on the device.
+- **#145 (PR #173):** every socket read of the web server passes one function that closes a socket keeping the server task waiting for 10 s in one stretch. On the device a byte-per-second client delayed another request by 42 s before and 7 s after.
+- **#140 (PR #174):** the sync pass runs also when no snapshot can be taken. The case without telegrams was tested on the host only.
+
+Still open, all low:
+
+- Binary, fragmented and ping WebSocket frames are allocated at the length the client claims.
+- A public name on a reverse proxy or an mDNS conflict name is refused by the `Host` check.
+- A client that reconnects and stalls again can still occupy the server for 10 to 15 s at a time.
+- A fee that changes during a day with `calendarDays` proration can count that day for both fees.
+- When the broker changes, the cleared password is not reported to the user.
 
 ## Remarks on the correctly solved issues
 
