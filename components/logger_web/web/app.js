@@ -8067,6 +8067,7 @@ function renderStatusView(status, device)
                 ", sent " + status.sentCount + ", data loss " + status.dataLossCount);
   addStatusRow(tbody, "boot count", status.bootCount + " (since zerocounters)");
   addStatusRow(tbody, "last reset", status.lastResetReasonText);
+  addStatusRow(tbody, "core dump", status.coredumpText);
 
   addStatusRow(tbody, "last accept",
                 status.hasLastAccepted ? status.lastAcceptedAgeMs + " ms ago" : "none yet");

@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.5.1";
+static const char* PROG_VERSION = "v1.5.2";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -56,6 +56,7 @@ static const char* PROG_VERSION = "v1.5.1";
 #include "logger_board.h"
 #include "logger_contract.h"
 #include "logger_control.h"
+#include "logger_coredump.h"
 #include "logger_events.h"
 #include "logger_mqtt.h"
 #include "logger_pricing.h"
@@ -1919,6 +1920,9 @@ void app_main(void)
   {
     loggerEventsLog("system", "boot CPU%" PRIu32 " (%s)", cpu, bootCpuResetShortName(cpu));
   }
+
+  //-- A stored crash dump is summarised into the event log (issue #167).
+  loggerCoredumpStart();
 
   //-- The AUX button carries the physical restart gesture (issue #23): the
   //-- board task completes the gesture and calls the callback above.

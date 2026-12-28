@@ -14,7 +14,7 @@ import os
 import urllib.request
 from pathlib import Path
 
-scriptVersion = "v2.10 (2026-12-10)"
+scriptVersion = "v2.11 (2026-12-28)"
 configFilePath = Path("~/.ssh/createProjectStructure.json").expanduser()
 defaultsMarkerName = ".createProjectStructure-defaults.json"
 
@@ -1134,6 +1134,22 @@ def addOptionalEspIdfFilesystem(
         return
 
 
+def archiveEspIdfElf(projectPath: Path, buildDir: Path, version: str) -> None:
+    """Keep the ELF of every released version: a core dump only decodes with it.
+
+    The archive stays outside projects/, so it is never synced to the web site.
+    """
+    elfFiles = sorted(buildDir.glob("*.elf"))
+    if not elfFiles:
+        print(f"WARN: no ELF file in {buildDir}; core dumps of {version} cannot be decoded")
+        return
+    archiveDir = projectPath / "elfArchive" / version
+    archiveDir.mkdir(parents=True, exist_ok=True)
+    for elfFile in elfFiles:
+        shutil.copy2(elfFile, archiveDir / elfFile.name)
+    print(f"Archived ELF: {archiveDir}")
+
+
 def buildEspIdfProject(projectPath: Path, targetProjectDir: Path, version: str) -> None:
     buildDir = projectPath / "build"
     logLines: list[str] = []
@@ -1199,6 +1215,7 @@ def buildEspIdfProject(projectPath: Path, targetProjectDir: Path, version: str) 
     logBody = ["# Build log for ESP-IDF", "", f"Generated: {now}", ""] + logLines
     logBody.extend(["", f"Source manifest: {buildDir / 'flasher_args.json'}", ""])
     (targetVersionDir / "build_log.md").write_text("\n".join(logBody), encoding="utf-8")
+    archiveEspIdfElf(projectPath, buildDir, version)
     print(f"Completed ESP-IDF target '{boardName}': {targetVersionDir}")
 
 

@@ -1,5 +1,5 @@
 # lastDSMRlogger - default SDK configuration
-# Date: 2026-12-06 · Build: 5
+# Date: 2026-12-28 · Build: 6
 
 # Hardware target: ESP32-S3 on the TFT LCD Display EC11 Piggyback Board v3.
 CONFIG_IDF_TARGET="esp32s3"
@@ -67,3 +67,15 @@ CONFIG_UART_ISR_IN_IRAM=y
 # rejects deeper documents before parsing; valid tariff and ringfile documents
 # need at most four levels.
 CONFIG_CJSON_NESTING_LIMIT=6
+
+# A panic writes an ELF core dump into the coredump partition, so a crash can
+# be traced afterwards (see README). The longer ELF hash ties a dump to the
+# build that produced it.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+CONFIG_APP_RETRIEVE_LEN_ELF_SHA=16
+
+# A stack overflow must stop at its first write past the stack: with only the
+# canary check it runs on into other memory and the dump is lost.
+CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y

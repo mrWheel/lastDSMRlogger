@@ -1,5 +1,5 @@
 # lastDSMRlogger partition table — 8 MB SPI flash
-# Date: 2026-12-07 · Build: 4
+# Date: 2026-12-28 · Build: 5
 #
 # The nvs partition keeps the address it had on the default single app
 # table, so stored settings survive the switch to this table. The two OTA
@@ -11,10 +11,15 @@
 # The storage partition carries the LittleFS volume with the meter ring
 # file of the logger_store component; the 256 KiB size follows the
 # ring_file_store example and leaves the volume far from full.
+# The coredump partition holds the dump of the last crash. Its 64 KiB were
+# taken from the second app slot, so nvs, storage and the first slot keep
+# their place. Devices updated over the air keep the old table (no dumps)
+# until they are flashed over USB once.
 # Name,     Type, SubType, Offset,   Size,     Flags
 nvs,        data, nvs,     0x9000,   0x6000,
 otadata,    data, ota,     ,         0x2000,
 phy_init,   data, phy,     ,         0x1000,
 ota_0,      app,  ota_0,   ,         0x3D0000,
-ota_1,      app,  ota_1,   ,         0x3D0000,
+ota_1,      app,  ota_1,   ,         0x3C0000,
+coredump,   data, coredump,0x7B0000, 0x10000,
 storage,    data, littlefs, 0x7C0000, 0x40000,

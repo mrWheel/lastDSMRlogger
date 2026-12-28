@@ -55,6 +55,7 @@
 #include "logger_board.h"
 #include "logger_control.h"
 #include "logger_contract.h"
+#include "logger_coredump.h"
 #include "logger_events.h"
 #include "logger_json_guard.h"
 #include "logger_mqtt.h"
@@ -145,6 +146,8 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- width text field sixfold, so the frame needs room for the worst case as
 //-- well as the timestamp and field names.
 #define WEB_EVENTS_JSON_BYTES (24u * 1024u)
+//-- Transfer block of the core dump download.
+#define WEB_COREDUMP_CHUNK_BYTES 2048u
 //-- The editor snapshot lists at most the largest ring capacity (seventy-
 //-- three rows: key, five readings, three amounts, the row pin and the key
 //-- repair preview each), and the Save request is bounded by the store's
@@ -612,6 +615,10 @@ static esp_err_t sendError(httpd_req_t* req, httpd_err_code_t code, const char* 
   if (code >= 500)
   {
     httpd_resp_set_status(req, "500 Internal Server Error");
+  }
+  else if (code == 404)
+  {
+    httpd_resp_set_status(req, "404 Not Found");
   }
   else if (code == 403)
   {
@@ -2986,6 +2993,58 @@ static esp_err_t handleEventsGet(httpd_req_t* req)
   return result;
 }
 
+//-- The stored crash dump as ESP-IDF wrote it, for `idf.py coredump-info`.
+//-- It holds RAM, so it can contain credentials: the port belongs on a
+//-- trusted local network, like the OTA listener and the SMB share.
+static esp_err_t handleApiV3CoredumpGet(httpd_req_t* req)
+{
+  loggerCoredumpInfo info;
+  loggerCoredumpGetInfo(&info);
+
+  if (!info.present)
+  {
+    return sendError(req, 404,
+                     info.partitionPresent ? "no core dump stored" : "no coredump partition");
+  }
+
+  char* chunk = webAllocate(WEB_COREDUMP_CHUNK_BYTES);
+
+  if (chunk == NULL)
+  {
+    return sendError(req, 500, "out of memory");
+  }
+
+  httpd_resp_set_type(req, "application/octet-stream");
+  httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"coredump.bin\"");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+  esp_err_t result = ESP_OK;
+
+  for (uint32_t offset = 0u; (result == ESP_OK) && (offset < info.sizeBytes);)
+  {
+    uint32_t length = info.sizeBytes - offset;
+
+    if (length > WEB_COREDUMP_CHUNK_BYTES)
+    {
+      length = WEB_COREDUMP_CHUNK_BYTES;
+    }
+
+    result = loggerCoredumpRead(offset, chunk, length);
+
+    if (result == ESP_OK)
+    {
+      result = httpd_resp_send_chunk(req, chunk, (ssize_t)length);
+    }
+
+    offset += length;
+  }
+
+  free(chunk);
+
+  //-- A failed transfer must not be terminated as if it were complete.
+  return (result == ESP_OK) ? httpd_resp_send_chunk(req, NULL, 0) : result;
+}
+
 //-- ------------------------------------------------------------------------
 //-- v3 API: RFS history editor (the SPA's Edit view)
 //--
@@ -4063,6 +4122,8 @@ static const ApiV3Entry apiV3Entries[] = {
      "an uploaded raw .rfs body; ?ring=<hours|days|months> selects a raw upload"},
     {"GET", "/api/v3/events",
      "persistent serious-event log, oldest first, with timestamp, subsystem and reason"},
+    {"GET", "/api/v3/coredump",
+     "raw core dump of the last crash (404 when none); it holds RAM, credentials included"},
     {"GET", "/api/v3/graph?ring=<hours|days|months>",
      "per-period used/returned kWh and gas m3 of one ring, oldest first"},
     {"GET", "/api/v3/actualgraph", "five-minute energy windows of the Actual view (Wh per phase)"},
@@ -4201,6 +4262,24 @@ static esp_err_t handleApiV3StatusGet(httpd_req_t* req)
   sbAppendFmt(&sb, ",\"lastResetReason\":%u", (unsigned)resetReason);
   sbAppend(&sb, ",\"lastResetReasonText\":");
   sbAppendJsonString(&sb, loggerTelnetResetReasonName(resetReason));
+
+  loggerCoredumpInfo dump;
+  loggerCoredumpGetInfo(&dump);
+
+  sbAppend(&sb, ",\"coredumpText\":");
+  sbAppendJsonString(&sb, !dump.partitionPresent ? "no partition (flash once over USB)"
+                          : dump.present         ? "stored, see Events and /api/v3/coredump"
+                                                 : "none");
+  sbAppendFmt(&sb, ",\"coredumpPresent\":%s", dump.present ? "true" : "false");
+  sbAppendFmt(&sb, ",\"coredumpBytes\":%" PRIu32, dump.sizeBytes);
+
+  if (dump.present)
+  {
+    sbAppend(&sb, ",\"coredumpTask\":");
+    sbAppendJsonString(&sb, dump.task);
+    sbAppend(&sb, ",\"coredumpElfSha\":");
+    sbAppendJsonString(&sb, dump.elfSha);
+  }
 
   loggerMqttStatus mqttStatus;
   loggerMqttGetStatus(&mqttStatus);
@@ -6148,7 +6227,7 @@ esp_err_t loggerWebStart(void)
 
   //-- Room for every URI below with headroom: the assets, the v2 API, the
   //-- /api/v3 data endpoints and the single /ws handler.
-  config.max_uri_handlers = 36;
+  config.max_uri_handlers = 38;
 
   //-- A single page load opens roughly five concurrent sockets; the default
   //-- of four was already too tight for one browser (see the sizing note in
@@ -6214,6 +6293,7 @@ esp_err_t loggerWebStart(void)
   registerUri(server, "/api/v3/power", HTTP_GET, false, handlePowerGet);
   registerUri(server, "/api/v3/ringfile", HTTP_GET, false, handleRingFileGet);
   registerUri(server, "/api/v3/events", HTTP_GET, false, handleEventsGet);
+  registerUri(server, "/api/v3/coredump", HTTP_GET, false, handleApiV3CoredumpGet);
   //-- The ring file upload (issue #93): the POST replaces one ring file with
   // an uploaded complete copy (the raw body is the whole .rfs file).
   registerUri(server, "/api/v3/ringfile", HTTP_POST, false, handleRingUploadPost);
