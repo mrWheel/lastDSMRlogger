@@ -115,6 +115,8 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 
 #define WEB_CONFIG_BODY_MAX (8u * 1024u)
 #define WEB_BODY_MAX WEB_CONFIG_BODY_MAX
+//-- Body of the view report; small enough for the stack.
+#define WEB_VIEW_BODY_MAX 128u
 #define WEB_BODY_DEADLINE_MS 10000u
 #define WEB_RECV_WAIT_TIMEOUT_S 5
 #define WEB_STATUS_JSON_BYTES 1024
@@ -773,19 +775,20 @@ static bool hexDigit(char character, unsigned* out)
   return false;
 }
 
-//-- Decodes an application/x-www-form-urlencoded token.
-static void urlDecode(const char* source, char* out, size_t outSize)
+//-- Decodes an application/x-www-form-urlencoded token of sourceLength bytes.
+static void urlDecode(const char* source, size_t sourceLength, char* out, size_t outSize)
 {
+  const char* end = source + sourceLength;
   size_t position = 0u;
 
-  while ((*source != '\0') && ((position + 1u) < outSize))
+  while ((source < end) && ((position + 1u) < outSize))
   {
     if (*source == '+')
     {
       out[position++] = ' ';
       source++;
     }
-    else if ((*source == '%') && isxdigit((unsigned char)source[1]) &&
+    else if ((*source == '%') && ((end - source) > 2) && isxdigit((unsigned char)source[1]) &&
              isxdigit((unsigned char)source[2]))
     {
       unsigned high = 0u;
@@ -830,16 +833,9 @@ static bool formGet(const char* body, const char* key, char* out, size_t outSize
       size_t valueLength =
           (valueEnd != NULL) ? (size_t)(valueEnd - valueStart) : strlen(valueStart);
 
-      char raw[WEB_BODY_MAX];
-
-      if (valueLength >= sizeof raw)
-      {
-        valueLength = sizeof raw - 1u;
-      }
-
-      memcpy(raw, valueStart, valueLength);
-      raw[valueLength] = '\0';
-      urlDecode(raw, out, outSize);
+      //-- Decode in place from the body: a body-sized copy does not fit the
+      //-- server task stack (issue #144).
+      urlDecode(valueStart, valueLength, out, outSize);
       return true;
     }
 
@@ -3571,7 +3567,8 @@ static esp_err_t handleActualGraphGet(httpd_req_t* req)
 
 static esp_err_t handleViewReport(httpd_req_t* req)
 {
-  char body[WEB_BODY_MAX];
+  //-- Only "screen=<name>": keep the server task stack small (issue #144).
+  char body[WEB_VIEW_BODY_MAX];
 
   if (readBody(req, body, sizeof body) < 0)
   {
