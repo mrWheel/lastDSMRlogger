@@ -6809,6 +6809,123 @@ static void storeWaitForRound(void)
   }
 }
 
+//-- Time of the last synchronisation of each ring and whether one has
+//-- happened yet.
+typedef struct
+{
+  uint64_t lastSyncMs[LOGGER_RING_COUNT];
+  uint64_t syncedKey[LOGGER_RING_COUNT];
+  bool syncedOnce[LOGGER_RING_COUNT];
+} RingSyncState;
+
+//-- Commits the rings that are due or requested and releases a waiting
+//-- caller. timeStamp is the one of this round's snapshot, 0 when none could
+//-- be taken: staged rows and amendments must reach storage all the same
+//-- (issue #140).
+static void runSyncPass(RingSyncState* state, uint64_t timeStamp)
+{
+  //-- The intervals are re-read with every round so a saved change takes
+  //-- effect within one minute; an unusable stored value falls back to the
+  //-- documented default. Each ring synchronises at its own interval.
+  loggerSettingsConfig settings;
+
+  if (loggerSettingsLoad(&settings) != ESP_OK)
+  {
+    memset(&settings, 0, sizeof settings);
+  }
+
+  const uint16_t storedIntervals[LOGGER_RING_COUNT] = {
+      settings.rfsSyncHoursMinutes, settings.rfsSyncDaysMinutes, settings.rfsSyncMonthsMinutes};
+  const uint16_t defaultIntervals[LOGGER_RING_COUNT] = {
+      LOGGER_SETTINGS_RFS_SYNC_HOURS_DEFAULT_MINUTES, LOGGER_SETTINGS_RFS_SYNC_DAYS_DEFAULT_MINUTES,
+      LOGGER_SETTINGS_RFS_SYNC_MONTHS_DEFAULT_MINUTES};
+
+  uint64_t syncPeriodMs[LOGGER_RING_COUNT];
+
+  for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+  {
+    uint16_t minutes = storedIntervals[ring];
+
+    if ((minutes < LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES) ||
+        (minutes > LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES))
+    {
+      minutes = defaultIntervals[ring];
+    }
+
+    syncPeriodMs[ring] = (uint64_t)minutes * 60000u;
+  }
+
+  uint64_t nowMs = (uint64_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+  //-- A console sync overrides the interval timers; the commits below then
+  //-- restart every ring's interval from this moment (lastSyncMs is
+  //-- re-stamped per ring). A ring-scoped request forces only its ring.
+  bool forcedSync = syncRequested;
+  syncRequested = false;
+  int8_t forcedRing = syncForcedRing;
+  syncForcedRing = -1;
+
+  uint32_t syncedCount = 0u;
+
+  for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+  {
+    if (rings[ring].handle == NULL)
+    {
+      continue;
+    }
+
+    bool ringForced = (forcedRing == (int8_t)ring);
+
+    //-- Without a snapshot no new period opened: only the interval and a
+    //-- request make a ring due.
+    uint64_t periodKey = state->syncedKey[ring];
+
+    if (timeStamp != 0u)
+    {
+      (void)meterRingKey(&rings[ring], timeStamp, &periodKey);
+    }
+
+    if (!forcedSync && !ringForced &&
+        !ringSyncDue(state->syncedOnce[ring], periodKey, state->syncedKey[ring],
+                     nowMs - state->lastSyncMs[ring], syncPeriodMs[ring]))
+    {
+      continue;
+    }
+
+    syncRing(ring);
+    state->syncedKey[ring] = periodKey;
+    state->lastSyncMs[ring] = nowMs;
+    state->syncedOnce[ring] = true;
+    syncedCount++;
+  }
+
+  if (syncedCount > 0u)
+  {
+    uint64_t hourKey = 0u;
+
+    if (timeStamp != 0u)
+    {
+      (void)meterRingKey(&rings[LOGGER_RING_HOURS], timeStamp, &hourKey);
+    }
+
+    LOGGER_LOGI(tag, "hour %08" PRIu64 ": %" PRIu32 " ring file(s) synchronized", hourKey,
+                syncedCount);
+
+    //-- The verbose console hears the same news the serial log gets.
+    loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
+                              "store: %" PRIu32 " ring file(s) synchronized (hour %08" PRIu64 ")",
+                              syncedCount, hourKey);
+  }
+
+  //-- The staged records have reached storage: release a waiter of the
+  //-- console's restart (loggerStoreRequestSyncAndWait) or of the
+  //-- ring-scoped sync (loggerStoreSyncRingAndWait).
+  if ((syncDoneSem != NULL) && ((syncedCount > 0u) || forcedSync || (forcedRing >= 0)))
+  {
+    xSemaphoreGive(syncDoneSem);
+  }
+}
+
 static void storeTask(void* argument)
 {
   (void)argument;
@@ -6832,13 +6949,9 @@ static void storeTask(void* argument)
     }
   }
 
-  //-- Time of the last synchronization of each ring and whether one has
-  //-- happened yet: the very first snapshot is synchronized immediately
-  //-- (the behaviour the old hour-change trigger gave), later ones at most
+  //-- The very first snapshot is synchronised at once, later ones at most
   //-- once per that ring's configured rfs synchronisation interval.
-  uint64_t lastSyncMs[LOGGER_RING_COUNT] = {0u};
-  bool syncedOnce[LOGGER_RING_COUNT] = {false};
-  uint64_t syncedKey[LOGGER_RING_COUNT] = {0u};
+  RingSyncState syncState = {0};
 
   for (;;)
   {
@@ -6928,108 +7041,15 @@ static void storeTask(void* argument)
       }
     }
 
+    //-- 0 when no snapshot could be taken (no telegram, no clock, busy).
     uint64_t timeStamp = 0u;
 
     if (!storeSnapshot(&timeStamp))
     {
-      continue;
+      timeStamp = 0u;
     }
 
-    uint64_t hourKey = 0u;
-
-    if (!meterRingKey(&rings[LOGGER_RING_HOURS], timeStamp, &hourKey))
-    {
-      continue;
-    }
-
-    //-- The intervals are re-read with every snapshot so a saved change takes
-    //-- effect within one minute; an unusable stored value falls back to the
-    //-- documented default. Each ring synchronises at its own interval.
-    loggerSettingsConfig settings;
-
-    if (loggerSettingsLoad(&settings) != ESP_OK)
-    {
-      memset(&settings, 0, sizeof settings);
-    }
-
-    const uint16_t storedIntervals[LOGGER_RING_COUNT] = {
-        settings.rfsSyncHoursMinutes, settings.rfsSyncDaysMinutes, settings.rfsSyncMonthsMinutes};
-    const uint16_t defaultIntervals[LOGGER_RING_COUNT] = {
-        LOGGER_SETTINGS_RFS_SYNC_HOURS_DEFAULT_MINUTES,
-        LOGGER_SETTINGS_RFS_SYNC_DAYS_DEFAULT_MINUTES,
-        LOGGER_SETTINGS_RFS_SYNC_MONTHS_DEFAULT_MINUTES};
-
-    uint64_t syncPeriodMs[LOGGER_RING_COUNT];
-
-    for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
-    {
-      uint16_t minutes = storedIntervals[ring];
-
-      if ((minutes < LOGGER_SETTINGS_RFS_SYNC_MIN_MINUTES) ||
-          (minutes > LOGGER_SETTINGS_RFS_SYNC_MAX_MINUTES))
-      {
-        minutes = defaultIntervals[ring];
-      }
-
-      syncPeriodMs[ring] = (uint64_t)minutes * 60000u;
-    }
-
-    uint64_t nowMs = (uint64_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
-
-    //-- A console sync overrides the interval timers; the commits below then
-    //-- restart every ring's interval from this moment (lastSyncMs is
-    //-- re-stamped per ring). A ring-scoped request forces only its ring.
-    bool forcedSync = syncRequested;
-    syncRequested = false;
-    int8_t forcedRing = syncForcedRing;
-    syncForcedRing = -1;
-
-    uint32_t syncedCount = 0u;
-
-    for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
-    {
-      if (rings[ring].handle == NULL)
-      {
-        continue;
-      }
-
-      bool ringForced = (forcedRing == (int8_t)ring);
-
-      uint64_t periodKey = 0u;
-      (void)meterRingKey(&rings[ring], timeStamp, &periodKey);
-
-      if (!forcedSync && !ringForced &&
-          !ringSyncDue(syncedOnce[ring], periodKey, syncedKey[ring], nowMs - lastSyncMs[ring],
-                       syncPeriodMs[ring]))
-      {
-        continue;
-      }
-
-      syncRing(ring);
-      syncedKey[ring] = periodKey;
-      lastSyncMs[ring] = nowMs;
-      syncedOnce[ring] = true;
-      syncedCount++;
-    }
-
-    if (syncedCount > 0u)
-    {
-      LOGGER_LOGI(tag, "hour %08" PRIu64 ": %" PRIu32 " ring file(s) synchronized", hourKey,
-                  syncedCount);
-
-      //-- The verbose console hears the same news the serial log gets.
-      loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
-                                "store: %" PRIu32 " ring file(s) synchronized (hour %08" PRIu64 ")",
-                                syncedCount, hourKey);
-    }
-
-    //-- The staged records have reached storage: release a waiter of the
-    //-- console's restart (loggerStoreRequestSyncAndWait) or of the
-    //-- ring-scoped sync (loggerStoreSyncRingAndWait).
-    if ((syncDoneSem != NULL) && ((syncedCount > 0u) || forcedSync || (forcedRing >= 0)))
-    {
-      xSemaphoreGive(syncDoneSem);
-    }
+    runSyncPass(&syncState, timeStamp);
   }
 }
 
