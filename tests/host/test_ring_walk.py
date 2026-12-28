@@ -114,6 +114,25 @@ int main(void)
   expectHours(11, 1);
   duringWalk = NULL;
   ringFileClose(rings[0].handle);
+
+  //-- After a gap the ring keeps rows that are more than capacity periods
+  //-- old; they report the same slot number as newer rows and must stay.
+  config.maxRecords = 8;
+  assert(ringFileCreate("gap.rfs", &config, &rings[0].handle) == ESP_OK);
+  rings[0].maxRecords = 8;
+  const uint32_t hours[] = {1, 2, 3, 9, 10};
+
+  for (uint32_t index = 0; index < 5; index++)
+  {
+    put(hours[index], hours[index]);
+    syncNow();
+  }
+
+  MeterRingEntry entries[EDITOR_MAX_ENTRIES];
+  uint32_t count = 0, capacity = 0;
+  assert(editorWalkRing(0, entries, NULL, EDITOR_MAX_ENTRIES, &count, &capacity) == ESP_OK);
+  assert(count == 5u);
+  ringFileClose(rings[0].handle);
   puts("ring walk tests passed");
   return 0;
 }
