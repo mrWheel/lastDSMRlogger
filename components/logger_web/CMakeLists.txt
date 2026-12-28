@@ -22,3 +22,6 @@ idf_component_register(
            logger_telnet logger_tariffs logger_contract logger_mqtt espressif__cjson
            esp_http_server esp_wifi esp_netif esp_system esp-idf-wifi-provisioner
 )
+
+#-- The server task has a 10240 byte stack: refuse large frames (issue #144).
+target_compile_options(${COMPONENT_LIB} PRIVATE -Werror=frame-larger-than=4096)
