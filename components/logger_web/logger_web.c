@@ -1442,6 +1442,30 @@ static const char* applySettingsCandidate(loggerSettingsConfig* candidate,
   return NULL;
 }
 
+//-- True when the broker text (scheme included) or port differs: the stored
+//-- password belongs to the old endpoint and must not travel to a new one.
+static bool mqttEndpointChanged(const loggerSettingsConfig* from, const loggerSettingsConfig* to)
+{
+  return (strcmp(from->mqttBroker, to->mqttBroker) != 0) || (from->mqttPort != to->mqttPort);
+}
+
+//-- Set in place of the password while an ini is parsed, to tell an ini
+//-- without a password line from one that carries a value.
+#define WEB_INI_NO_PASSWORD "\x01"
+
+//-- The password of an ini import: the file's own value when it has one,
+//-- else the stored one, but only for the same broker.
+static void resolveIniPassword(const loggerSettingsConfig* stored, loggerSettingsConfig* candidate)
+{
+  if (strcmp(candidate->mqttPassword, WEB_INI_NO_PASSWORD) != 0)
+  {
+    return;
+  }
+
+  snprintf(candidate->mqttPassword, sizeof candidate->mqttPassword, "%s",
+           mqttEndpointChanged(stored, candidate) ? "" : stored->mqttPassword);
+}
+
 //-- The caller owns errText: a scheduled-tariff rejection writes its detailed
 //-- reason there (the other failure paths return static literals), so the
 //-- returned pointer always outlives the call.
@@ -1606,10 +1630,7 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
 
   candidate.mqttPort = (uint16_t)((mqttPort < 0) ? 0 : mqttPort);
 
-  //-- The broker text includes any mqtt:// or mqtts:// scheme, so comparing it
-  //-- also covers a scheme change. Never carry the old password to a new endpoint.
-  bool brokerChanged = haveCarried && ((strcmp(candidate.mqttBroker, carried.mqttBroker) != 0) ||
-                                       (candidate.mqttPort != carried.mqttPort));
+  bool brokerChanged = haveCarried && mqttEndpointChanged(&carried, &candidate);
 
   if (brokerChanged && !passwordSupplied)
   {
@@ -1801,7 +1822,8 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
 //-- The settings POST fed a deviceConfig.ini file (the GET ?ini export or
 //-- the telnet "settings save" file): the stored configuration seeds the
 //-- candidate — keys the file omits keep their stored value, the mqtt
-//-- password included, which the HTTP export never carries — and the
+//-- password included (for the same broker only), which the HTTP export
+//-- never carries — and the
 //-- complete candidate is then validated, activated and persisted like any
 //-- form save. The text is parsed in place (the parse splits it line by
 //-- line), so the body buffer must stay writable for the whole call.
@@ -1828,10 +1850,10 @@ static const char* applySettingsFromIni(char* body, char* errText, size_t errSiz
     candidate.mbusType[1] = DSMR_MBUS_DEVICE_GAS;
   }
 
-  //-- The password outcome: "kept" when the file carried no password of its
-  //-- own (the HTTP export never does), "updated" when it did.
-  char storedPassword[LOGGER_MQTT_PASSWORD_MAX];
-  snprintf(storedPassword, sizeof storedPassword, "%s", candidate.mqttPassword);
+  //-- What the file is compared against (the HTTP export never carries the
+  //-- password).
+  const loggerSettingsConfig stored = candidate;
+  snprintf(candidate.mqttPassword, sizeof candidate.mqttPassword, "%s", WEB_INI_NO_PASSWORD);
 
   uint32_t fields = 0u;
   uint32_t line = 0u;
@@ -1845,6 +1867,7 @@ static const char* applySettingsFromIni(char* body, char* errText, size_t errSiz
   }
 
   candidate.structVersion = LOGGER_SETTINGS_VERSION;
+  resolveIniPassword(&stored, &candidate);
 
   if (!loggerSettingsValidate(&candidate))
   {
@@ -1852,8 +1875,9 @@ static const char* applySettingsFromIni(char* body, char* errText, size_t errSiz
     return errText;
   }
 
-  const char* passwordOutcome =
-      (strcmp(storedPassword, candidate.mqttPassword) == 0) ? "kept" : "updated";
+  const char* passwordOutcome = (strcmp(stored.mqttPassword, candidate.mqttPassword) == 0) ? "kept"
+                                : (candidate.mqttPassword[0] == '\0') ? "cleared"
+                                                                      : "updated";
 
   LOGGER_LOGI(tag, "settings ini import parsed %" PRIu32 " field(s) from the POST body", fields);
   return applySettingsCandidate(&candidate, passwordOutcome);
@@ -5022,9 +5046,15 @@ static void wsHandleCommand(httpd_req_t* req, const char* body)
 
 static esp_err_t handleWebSocket(httpd_req_t* req)
 {
-  //-- ESP-IDF 6.0 answers the handshake inside httpd (httpd_uri.c returns
-  //-- without calling the handler), so this handler is only ever entered for
-  //-- data frames: that is where a client must be registered for pushes.
+  //-- ESP-IDF 6.0 answers the handshake inside httpd, after the origin guard,
+  //-- and only enters this handler for data frames. A GET that arrives here
+  //-- carries no upgrade header and skipped that guard: refuse it before it
+  //-- can register a client or take the control slot (issue #143).
+  if (req->method == HTTP_GET)
+  {
+    return sendError(req, 400, "websocket upgrade required");
+  }
+
   //-- wsClientAdd ignores sockets it already knows, so calling it on every
   //-- frame is cheap and cannot miss a client.
   int clientFd = httpd_req_to_sockfd(req);
@@ -5068,11 +5098,6 @@ static esp_err_t handleWebSocket(httpd_req_t* req)
     }
 
     loggerEventsLog("web", "browser took control from %s", peerIp);
-  }
-
-  if (req->method == HTTP_GET)
-  {
-    return ESP_OK;
   }
 
   httpd_ws_frame_t frame;
@@ -5882,7 +5907,40 @@ static bool hostValueMatches(const char* value, const char* expected)
     }
   }
 
+  //-- "name.local." is the fully qualified spelling of "name.local".
+  if ((length > 1u) && (start[length - 1u] == '.'))
+  {
+    length--;
+  }
+
   return (strlen(expected) == length) && (strncasecmp(start, expected, length) == 0);
+}
+
+//-- True when a Host or Origin value names this device: its address, its
+//-- hostname, or the hostname under a suffix that only a local network can
+//-- resolve. A public domain never matches, which keeps DNS rebinding out.
+static bool hostNamesDevice(const char* value, const char* deviceIp, const char* hostname)
+{
+  static const char* const localSuffixes[] = {
+      ".local", ".lan", ".home", ".home.arpa", ".fritz.box", ".localdomain", ".internal"};
+
+  if (hostValueMatches(value, deviceIp) || hostValueMatches(value, hostname))
+  {
+    return true;
+  }
+
+  for (size_t index = 0u; index < (sizeof localSuffixes / sizeof localSuffixes[0]); index++)
+  {
+    char name[LOGGER_HOSTNAME_MAX + 16];
+    snprintf(name, sizeof name, "%s%s", hostname, localSuffixes[index]);
+
+    if (hostValueMatches(value, name))
+    {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 //-- A request is allowed only when Host names this device and, when present,
@@ -5926,15 +5984,7 @@ static bool webRequestAllowed(httpd_req_t* req)
     snprintf(deviceHostname, sizeof deviceHostname, "dsmrlogger");
   }
 
-  char deviceLocalHostname[LOGGER_HOSTNAME_MAX + 7] = "";
-
-  if (strstr(deviceHostname, ".local") == NULL)
-  {
-    snprintf(deviceLocalHostname, sizeof deviceLocalHostname, "%s.local", deviceHostname);
-  }
-
-  bool hostOk = hostValueMatches(host, deviceIp) || hostValueMatches(host, deviceHostname) ||
-                hostValueMatches(host, deviceLocalHostname);
+  bool hostOk = hostNamesDevice(host, deviceIp, deviceHostname);
 
   if (!hostOk)
   {
@@ -5947,9 +5997,7 @@ static bool webRequestAllowed(httpd_req_t* req)
 
   if (originResult == ESP_OK)
   {
-    bool originOk = hostValueMatches(origin, deviceIp) ||
-                    hostValueMatches(origin, deviceHostname) ||
-                    hostValueMatches(origin, deviceLocalHostname);
+    bool originOk = hostNamesDevice(origin, deviceIp, deviceHostname);
 
     if (!originOk)
     {
