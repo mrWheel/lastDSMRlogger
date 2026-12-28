@@ -113,7 +113,14 @@ static SemaphoreHandle_t pricingMutex;
 //-- The array lives in PSRAM-preferred memory (7.5 KiB of internal RAM is
 //-- too scarce for it next to the radio stacks); every access runs under
 //-- the pricing mutex (the store task writes, the store and web tasks read).
-#define PRICING_AUX_MAX_RECORDS 160u
+//-- Records kept per ring: its row capacity plus one for the period that is
+//-- just opening. A shared first-in-first-out array would let the hour records
+//-- push out month records within days.
+#define PRICING_AUX_HOUR_RECORDS 74u
+#define PRICING_AUX_DAY_RECORDS 48u
+#define PRICING_AUX_MONTH_RECORDS 38u
+#define PRICING_AUX_MAX_RECORDS                                                                    \
+  (PRICING_AUX_HOUR_RECORDS + PRICING_AUX_DAY_RECORDS + PRICING_AUX_MONTH_RECORDS)
 #define PRICING_AUX_FILE_NAME "pricing.aux"
 #define PRICING_AUX_FILE_TMP_NAME "pricing.aux.tmp"
 #define PRICING_AUX_MAGIC "PAUX"
@@ -460,9 +467,45 @@ static loggerPricingAuxRecord* auxFind(loggerMeterRing_t ring, uint64_t key)
   return NULL;
 }
 
-//-- Adds or replaces one period's record; a full array evicts its oldest
-//-- record for the new one (the ring retention is shorter than the
-//-- auxiliary horizon, so the oldest aux record outlives its ring row).
+static const uint32_t auxRingLimit[LOGGER_RING_COUNT] = {
+    PRICING_AUX_HOUR_RECORDS, PRICING_AUX_DAY_RECORDS, PRICING_AUX_MONTH_RECORDS};
+
+static uint32_t auxRingCount(uint8_t ring)
+{
+  uint32_t count = 0u;
+
+  for (uint32_t index = 0u; index < auxCount; index++)
+  {
+    count += (auxRecords[index].ring == ring) ? 1u : 0u;
+  }
+
+  return count;
+}
+
+//-- Drops the record with the oldest period of one ring.
+static void auxEvictOldest(uint8_t ring)
+{
+  uint32_t oldest = auxCount;
+
+  for (uint32_t index = 0u; index < auxCount; index++)
+  {
+    if ((auxRecords[index].ring == ring) &&
+        ((oldest == auxCount) || (auxRecords[index].key < auxRecords[oldest].key)))
+    {
+      oldest = index;
+    }
+  }
+
+  if (oldest < auxCount)
+  {
+    memmove(&auxRecords[oldest], &auxRecords[oldest + 1u],
+            (auxCount - oldest - 1u) * sizeof *auxRecords);
+    auxCount--;
+  }
+}
+
+//-- Adds or replaces one period's record; a ring at its limit gives up its
+//-- oldest period for the new one.
 static void auxUpsert(const loggerPricingAuxRecord* record)
 {
   loggerPricingAuxRecord* slot = auxFind(record->ring, record->key);
@@ -473,10 +516,20 @@ static void auxUpsert(const loggerPricingAuxRecord* record)
     return;
   }
 
-  if (auxCount >= PRICING_AUX_MAX_RECORDS)
+  while (auxRingCount(record->ring) >= auxRingLimit[record->ring])
   {
-    memmove(&auxRecords[0], &auxRecords[1], (PRICING_AUX_MAX_RECORDS - 1u) * sizeof *auxRecords);
-    auxCount = PRICING_AUX_MAX_RECORDS - 1u;
+    auxEvictOldest(record->ring);
+  }
+
+  //-- A file written before the per-ring limits can be full with another
+  //-- ring over its share.
+  for (uint8_t ring = 0u; (ring < LOGGER_RING_COUNT) && (auxCount >= PRICING_AUX_MAX_RECORDS);
+       ring++)
+  {
+    while ((auxCount >= PRICING_AUX_MAX_RECORDS) && (auxRingCount(ring) > auxRingLimit[ring]))
+    {
+      auxEvictOldest(ring);
+    }
   }
 
   auxRecords[auxCount++] = *record;
@@ -489,10 +542,16 @@ static void auxUpsert(const loggerPricingAuxRecord* record)
 //-- count). toUnix below the clock floor means the period is closed and
 //-- its end derives from the key; otherwise the query runs up to toUnix
 //-- (the open period so far). The installed contract's currency rides out
-//-- through outCurrency (empty when no contract is installed).
+//-- through outCurrency (empty when no contract is installed), and
+//-- outContract tells whether a contract revision ran in the queried time.
 static double chargeAccrualFor(loggerMeterRing_t ring, uint64_t key, uint64_t toUnix,
-                               char* outCurrency)
+                               char* outCurrency, bool* outContract)
 {
+  if (outContract != NULL)
+  {
+    *outContract = false;
+  }
+
   if (outCurrency != NULL)
   {
     outCurrency[0] = '\0';
@@ -537,6 +596,11 @@ static double chargeAccrualFor(loggerMeterRing_t ring, uint64_t key, uint64_t to
     {
       accrual += accrualScratch[index].amount;
     }
+
+    if (outContract != NULL)
+    {
+      *outContract = loggerContractActiveRevisionAt(contract, (time_t)(endUnix - 1u)) != NULL;
+    }
   }
 
   loggerContractUnlock();
@@ -556,11 +620,26 @@ static void auxBuildRecord(loggerMeterRing_t ring, const loggerStorePeriodBucket
   out->coveredSec = (uint32_t)bucket->coveredSec;
   out->firstUnix = (uint32_t)bucket->firstUnix;
   out->lastUnix = (uint32_t)bucket->lastUnix;
-  out->chargeAccrualEuro = (float)chargeAccrualFor(ring, bucket->key, toUnix, out->currency);
+  bool contract = false;
+  out->chargeAccrualEuro =
+      (float)chargeAccrualFor(ring, bucket->key, toUnix, out->currency, &contract);
+
+  if (contract)
+  {
+    out->flags |= LOGGER_PRICING_AUX_CONTRACT;
+  }
+
+  uint64_t startUnix = 0u;
+
+  if ((toUnix >= PRICING_CLOCK_FLOOR) && periodStartFor(ring, bucket->key, &startUnix) &&
+      (toUnix < periodEndFor(ring, startUnix)))
+  {
+    out->flags |= LOGGER_PRICING_AUX_PARTIAL;
+  }
 
   if (bucket->estimated)
   {
-    out->flags |= 1u;
+    out->flags |= LOGGER_PRICING_AUX_ESTIMATED;
   }
 
   if (ring == LOGGER_RING_HOURS)
@@ -573,7 +652,7 @@ static void auxBuildRecord(loggerMeterRing_t ring, const loggerStorePeriodBucket
 
     if (out->dupSecondStartUnix != 0u)
     {
-      out->flags |= 2u;
+      out->flags |= LOGGER_PRICING_AUX_REPEATED_HOUR;
     }
   }
 }
@@ -607,6 +686,38 @@ static void auxUpdateOpen(loggerMeterRing_t ring, const loggerStorePeriodBucket*
   loggerPricingAuxRecord record;
   auxBuildRecord(ring, bucket, nowUnix, &record);
   auxUpsert(&record);
+}
+
+//-- A period that ended while the logger was off still holds the accrual up
+//-- to its last refresh: complete it. Without a contract for it the record
+//-- waits.
+static void auxFinaliseEnded(uint64_t nowUnix)
+{
+  for (uint32_t index = 0u; (auxRecords != NULL) && (index < auxCount); index++)
+  {
+    loggerPricingAuxRecord* record = &auxRecords[index];
+    loggerMeterRing_t ring = (loggerMeterRing_t)record->ring;
+    uint64_t startUnix = 0u;
+
+    if (((record->flags & LOGGER_PRICING_AUX_PARTIAL) == 0u) ||
+        !periodStartFor(ring, record->key, &startUnix) || (periodEndFor(ring, startUnix) > nowUnix))
+    {
+      continue;
+    }
+
+    char currency[4] = "";
+    bool contract = false;
+    double accrual = chargeAccrualFor(ring, record->key, 0u, currency, &contract);
+
+    if (contract)
+    {
+      record->chargeAccrualEuro = (float)accrual;
+      memcpy(record->currency, currency, sizeof record->currency);
+      record->flags &= (uint8_t)~LOGGER_PRICING_AUX_PARTIAL;
+      record->flags |= LOGGER_PRICING_AUX_CONTRACT;
+      auxDirty = true;
+    }
+  }
 }
 
 //-- The auxiliary record of one ring period for the web layer (false when
@@ -680,7 +791,7 @@ static void bucketMergeAux(loggerMeterRing_t ring, loggerStorePeriodBucket* buck
     bucket->lastUnix = slot->lastUnix;
   }
 
-  bucket->estimated = bucket->estimated || ((slot->flags & 1u) != 0u);
+  bucket->estimated = bucket->estimated || ((slot->flags & LOGGER_PRICING_AUX_ESTIMATED) != 0u);
 
   if (ring == LOGGER_RING_HOURS)
   {
@@ -1275,6 +1386,8 @@ static void processReading(const loggerTelegramReading* reading)
     finishReading();
     return;
   }
+
+  auxFinaliseEnded(reading->timeUnix);
 
   int64_t deltaEdT1 = 0;
   int64_t deltaEdT2 = 0;

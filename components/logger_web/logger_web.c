@@ -2523,9 +2523,15 @@ static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, co
     loggerPricingAuxRecord aux;
     bool haveAux = loggerTariffsPricingGetAux(ring, collect->keys[index - 1u], &aux);
 
-    double allInEuro = (double)newer->tariffAmountImportEuro -
-                       (double)newer->tariffAmountExportEuro + (double)newer->tariffAmountGasEuro +
-                       (haveAux ? (double)aux.chargeAccrualEuro : (double)newer->networkCostsEuro);
+    //-- Records written before the contract flag existed show a contract by
+    //-- a non-zero accrual.
+    bool fromContract = haveAux && (((aux.flags & LOGGER_PRICING_AUX_CONTRACT) != 0u) ||
+                                    (aux.chargeAccrualEuro != 0.0f));
+
+    double allInEuro =
+        (double)newer->tariffAmountImportEuro - (double)newer->tariffAmountExportEuro +
+        (double)newer->tariffAmountGasEuro +
+        (fromContract ? (double)aux.chargeAccrualEuro : (double)newer->networkCostsEuro);
 
     //-- The all-in amount and the derived rates: the effective import rate
     //-- (Import ÷ gross import kWh) and the all-in electricity rate (the

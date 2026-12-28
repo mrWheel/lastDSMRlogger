@@ -98,10 +98,17 @@ void loggerTariffsPricingDiscardOpenAmount(loggerMeterRing_t ring, uint64_t key,
 //-- invoice reconciliation independently of the short ring retention. The
 //-- web layer reads them through loggerTariffsPricingGetAux to extend the
 //-- period graphs with rates and coverage metadata.
+#define LOGGER_PRICING_AUX_ESTIMATED 1u
+#define LOGGER_PRICING_AUX_REPEATED_HOUR 2u
+//-- The accrual comes from a contract and replaces the network amount.
+#define LOGGER_PRICING_AUX_CONTRACT 4u
+//-- The period was still open when the accrual was computed.
+#define LOGGER_PRICING_AUX_PARTIAL 8u
+
 typedef struct
 {
   uint8_t ring;                 //-- 0 hours, 1 days, 2 months
-  uint8_t flags;                //-- bit 0: estimated, bit 1: repeated-hour breakdown
+  uint8_t flags;                //-- LOGGER_PRICING_AUX_* bits
   char currency[4];             //-- ISO 4217 code as written, empty when unknown
   uint32_t key;                 //-- century-stripped period key
   uint32_t coveredSec;          //-- seconds inside the period with a reading
