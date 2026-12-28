@@ -2870,6 +2870,7 @@ static void recoverPendingRingEdits(void)
 //-- a longer line is reported as rejected instead of half-imported.
 #define STORE_IMPORT_LINE_BYTES 256
 #define STORE_IMPORT_MAX_COLUMNS 40
+#define STORE_IMPORT_MAX_ROWS 80u
 #define STORE_IMPORT_PATH_BYTES 320
 #define STORE_IMPORT_TEXT_MAX_BYTES (20u * 1024u)
 
@@ -2937,11 +2938,13 @@ static char* trimText(char* text)
 
 //-- Splits a line on ';' into at most STORE_IMPORT_MAX_COLUMNS fields (the
 //-- separators become terminators). Empty fields are kept: a missing value
-//-- is a blank field, not a missing separator. Columns beyond the maximum
-//-- are consumed but not captured. Returns the captured field count.
-static uint8_t splitCsvLine(char* line, char** fields, uint8_t maxFields)
+//-- is a blank field, not a missing separator. When more fields are present,
+//-- outOverflow is set and the caller refuses the line instead of silently
+//-- dropping the tail. Returns the captured field count.
+static uint8_t splitCsvLine(char* line, char** fields, uint8_t maxFields, bool* outOverflow)
 {
   uint8_t count = 1u;
+  *outOverflow = false;
   fields[0] = line;
   char* separator = strchr(line, ';');
 
@@ -2953,6 +2956,10 @@ static uint8_t splitCsvLine(char* line, char** fields, uint8_t maxFields)
     {
       fields[count++] = separator;
     }
+    else
+    {
+      *outOverflow = true;
+    }
 
     separator = strchr(separator, ';');
   }
@@ -2960,16 +2967,72 @@ static uint8_t splitCsvLine(char* line, char** fields, uint8_t maxFields)
   return count;
 }
 
-//-- Builds the 14-digit ring timestamp from a period key text: 8 digits
-//-- "YYMMDDhh", 6 digits "YYMMDD" (hour 00) or 4 digits "YYMM" (day 01,
-//-- hour 00); minutes and seconds are always zero padding. False for any
-//-- other spelling, non-digits or plainly out-of-range date parts (the
-//-- component refuses such timestamps at the edit anyway).
-static bool importKeyToTimeStamp(const char* keyText, uint64_t* outTimeStamp)
+//-- The calendar helper is defined below the key parser; the forward
+//-- declaration lets the parser reject impossible dates before any write.
+static uint8_t importDaysInMonth(uint8_t year2, uint8_t month);
+
+//-- Reads one bounded CSV line without hiding bytes after an embedded NUL.
+//-- The whole physical line is consumed, while truncated and hasNul report why
+//-- the caller must reject it. ESP_ERR_NOT_FOUND means clean EOF; ESP_FAIL
+//-- means the underlying stream reported a read error.
+static esp_err_t readCsvLine(FILE* file, char* buffer, size_t capacity, bool* outTruncated,
+                             bool* outHasNul)
 {
+  size_t length = 0u;
+  bool truncated = false;
+  bool hasNul = false;
+  int character = 0;
+
+  while ((character = fgetc(file)) != EOF)
+  {
+    if (character == '\n')
+    {
+      break;
+    }
+
+    if (character == 0)
+    {
+      hasNul = true;
+    }
+
+    if ((length + 1u) < capacity)
+    {
+      buffer[length++] = (char)character;
+    }
+    else
+    {
+      truncated = true;
+    }
+  }
+
+  if ((character == EOF) && (ferror(file) != 0))
+  {
+    return ESP_FAIL;
+  }
+
+  if ((character == EOF) && (length == 0u) && !truncated && !hasNul)
+  {
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  buffer[length] = '\0';
+  *outTruncated = truncated;
+  *outHasNul = hasNul;
+  return ESP_OK;
+}
+
+//-- Builds the 14-digit ring timestamp from one period key. The key width and
+//-- calendar fields must belong to the selected ring; accepting an hours file
+//-- for the months ring would silently associate readings with another period.
+static bool importKeyToTimeStamp(loggerMeterRing_t ring, const char* keyText,
+                                 uint64_t* outTimeStamp)
+{
+  const size_t expectedLength = (ring == LOGGER_RING_HOURS)  ? 8u
+                                : (ring == LOGGER_RING_DAYS) ? 6u
+                                                             : 4u;
   size_t length = strlen(keyText);
 
-  if ((length != 4u) && (length != 6u) && (length != 8u))
+  if (length != expectedLength)
   {
     return false;
   }
@@ -3001,7 +3064,8 @@ static bool importKeyToTimeStamp(const char* keyText, uint64_t* outTimeStamp)
   unsigned month = (unsigned)(digits % 100u);
   unsigned year2 = (unsigned)(digits / 100u);
 
-  if ((month < 1u) || (month > 12u) || (day < 1u) || (day > 31u) || (hour > 23u))
+  if ((month < 1u) || (month > 12u) || (day < 1u) ||
+      (day > importDaysInMonth((uint8_t)year2, (uint8_t)month)) || (hour > 23u))
   {
     return false;
   }
@@ -3090,6 +3154,235 @@ static bool isImportKeyName(const char* text)
   }
 
   return false;
+}
+
+//-- The key rubric is part of the file format, not just a label. A file for a
+//-- different ring must never be accepted because its data happens to parse.
+static const char* importKeyRubricForRing(loggerMeterRing_t ring)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT))
+  {
+    return "unknown";
+  }
+
+  return importKeyNames[ring];
+}
+
+//-- Maps and validates one CSV header. Unknown columns are not silently
+//-- discarded: they make the mapping ambiguous. All five quantity columns are
+//-- required so a partial header cannot turn missing measurements into zeros.
+//-- byColumn is the telnet operator's explicit positional override; it still
+//-- requires the five quantity columns and the ring's key rubric.
+static esp_err_t importMapHeader(loggerMeterRing_t ring, char** fields, uint8_t columnCount,
+                                 bool byColumn, ImportField* fieldOfColumn, bool* outConsumption,
+                                 loggerStoreImportResult* result)
+{
+  memset(fieldOfColumn, 0xFF, STORE_IMPORT_MAX_COLUMNS * sizeof *fieldOfColumn);
+  *outConsumption = false;
+
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (columnCount < 2u) ||
+      !isImportKeyName(fields[0]))
+  {
+    snprintf(result->firstError, sizeof result->firstError, "header must start with the %s rubric",
+             importKeyRubricForRing(ring));
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (strcasecmp(fields[0], importKeyRubricForRing(ring)) != 0)
+  {
+    snprintf(result->firstError, sizeof result->firstError,
+             "header rubric '%s' does not match the %s ring (expected %s)", fields[0],
+             loggerStoreRingName(ring), importKeyRubricForRing(ring));
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  bool seen[IMPORT_FIELD_AMOUNT_NETWORK + 1u] = {false};
+  uint32_t quantityMask = 0u;
+  bool legacyQuantity = false;
+  bool consumptionQuantity = false;
+
+  if (byColumn)
+  {
+    if (columnCount < 6u)
+    {
+      snprintf(result->firstError, sizeof result->firstError,
+               "positional import needs the key and all five quantity columns");
+      return ESP_ERR_INVALID_ARG;
+    }
+
+    for (uint8_t index = 1u; (index < columnCount) && (index <= 9u); index++)
+    {
+      const ImportField field = (ImportField)(index - 1u);
+      fieldOfColumn[index] = field;
+      seen[field] = true;
+
+      if (field <= IMPORT_FIELD_GAS)
+      {
+        quantityMask |= 1u << field;
+      }
+    }
+
+    *outConsumption = true;
+  }
+  else
+  {
+    for (uint8_t index = 1u; index < columnCount; index++)
+    {
+      if (fields[index][0] == '\0')
+      {
+        continue;
+      }
+
+      char legacyName[STORE_IMPORT_LINE_BYTES];
+      char consumptionName[STORE_IMPORT_LINE_BYTES];
+      snprintf(legacyName, sizeof legacyName, "%s", fields[index]);
+      snprintf(consumptionName, sizeof consumptionName, "%s", fields[index]);
+      const ImportField legacyField = importFieldForColumn(legacyName);
+      const ImportField consumptionField = importConsumptionFieldForColumn(consumptionName);
+
+      if ((legacyField == IMPORT_FIELD_NONE) && (consumptionField == IMPORT_FIELD_NONE))
+      {
+        snprintf(result->firstError, sizeof result->firstError,
+                 "unknown CSV column '%s'; refusing an ambiguous header", fields[index]);
+        return ESP_ERR_INVALID_ARG;
+      }
+
+      if ((legacyField != IMPORT_FIELD_NONE) && (consumptionField != IMPORT_FIELD_NONE) &&
+          (legacyField != consumptionField))
+      {
+        snprintf(result->firstError, sizeof result->firstError, "mixed CSV column mapping at '%s'",
+                 fields[index]);
+        return ESP_ERR_INVALID_ARG;
+      }
+
+      const ImportField field = (legacyField != IMPORT_FIELD_NONE) ? legacyField : consumptionField;
+      const bool legacyIsQuantity =
+          (legacyField >= IMPORT_FIELD_DELIVERED_1) && (legacyField <= IMPORT_FIELD_GAS);
+      const bool consumptionIsQuantity =
+          (consumptionField >= IMPORT_FIELD_DELIVERED_1) && (consumptionField <= IMPORT_FIELD_GAS);
+
+      legacyQuantity = legacyQuantity || legacyIsQuantity;
+      consumptionQuantity = consumptionQuantity || consumptionIsQuantity;
+
+      if (seen[field])
+      {
+        snprintf(result->firstError, sizeof result->firstError,
+                 "CSV column '%s' maps the same field more than once", fields[index]);
+        return ESP_ERR_INVALID_ARG;
+      }
+
+      seen[field] = true;
+      fieldOfColumn[index] = field;
+
+      if ((field >= IMPORT_FIELD_DELIVERED_1) && (field <= IMPORT_FIELD_GAS))
+      {
+        quantityMask |= 1u << field;
+      }
+    }
+  }
+
+  if (legacyQuantity && consumptionQuantity)
+  {
+    snprintf(result->firstError, sizeof result->firstError,
+             "mixed cumulative and consumption quantity columns");
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (quantityMask != 0x1Fu)
+  {
+    snprintf(result->firstError, sizeof result->firstError,
+             "header must name all five quantity columns exactly once");
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  *outConsumption = byColumn || consumptionQuantity;
+  return ESP_OK;
+}
+
+//-- Inspects only the first non-blank header before an import waits for a
+//-- telegram anchor. This makes a bad header fail immediately on both the
+//-- console and the HTTP API, without creating a candidate or writing a row.
+static esp_err_t csvInspectHeader(loggerMeterRing_t ring, const char* relativePath, bool byColumn,
+                                  bool* outConsumption, loggerStoreImportResult* result)
+{
+  char path[STORE_IMPORT_PATH_BYTES];
+  snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
+  FILE* file = fopen(path, "r");
+
+  if (file == NULL)
+  {
+    snprintf(result->firstError, sizeof result->firstError, "cannot open '%.60s' (errno %d)",
+             relativePath, errno);
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  esp_err_t outcome = ESP_ERR_INVALID_ARG;
+  char line[STORE_IMPORT_LINE_BYTES];
+  bool truncated = false;
+  bool hasNul = false;
+  esp_err_t readResult = ESP_OK;
+
+  while ((readResult = readCsvLine(file, line, sizeof line, &truncated, &hasNul)) == ESP_OK)
+  {
+    if (truncated || hasNul)
+    {
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "CSV header is truncated or contains a NUL byte");
+      break;
+    }
+
+    char copy[STORE_IMPORT_LINE_BYTES];
+    snprintf(copy, sizeof copy, "%s", line);
+    char* text = trimText(copy);
+
+    if (text[0] == '\0')
+    {
+      continue;
+    }
+
+    char* fields[STORE_IMPORT_MAX_COLUMNS];
+    bool columnOverflow = false;
+    const uint8_t columnCount =
+        splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS, &columnOverflow);
+
+    if (columnOverflow)
+    {
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "CSV header exceeds the %u-column bound", (unsigned)STORE_IMPORT_MAX_COLUMNS);
+      break;
+    }
+
+    for (uint8_t index = 0u; index < columnCount; index++)
+    {
+      fields[index] = trimText(fields[index]);
+    }
+
+    ImportField fieldOfColumn[STORE_IMPORT_MAX_COLUMNS];
+    outcome =
+        importMapHeader(ring, fields, columnCount, byColumn, fieldOfColumn, outConsumption, result);
+    break;
+  }
+
+  if ((readResult != ESP_OK) && (readResult != ESP_ERR_NOT_FOUND))
+  {
+    outcome = ESP_FAIL;
+
+    if (result->firstError[0] == '\0')
+    {
+      snprintf(result->firstError, sizeof result->firstError, "could not read the CSV header");
+    }
+  }
+
+  fclose(file);
+
+  if ((outcome == ESP_ERR_INVALID_ARG) && (result->firstError[0] == '\0'))
+  {
+    snprintf(result->firstError, sizeof result->firstError, "file has no header line");
+  }
+
+  return outcome;
 }
 
 //-- Readable name for the ring_file_store result codes (esp_err_to_name
@@ -3407,6 +3700,12 @@ static esp_err_t storeImportedRow(uint64_t timeStamp, const loggerMeterRecord* r
 {
   const esp_err_t edited = loggerStoreCandidateWrite(&importCandidate, timeStamp, record);
 
+  if (edited == RING_FILE_STORE_ERR_DUPLICATE_KEY)
+  {
+    //-- Merge found the period already in the candidate: leave it untouched.
+    return ESP_OK;
+  }
+
   if (edited == ESP_OK)
   {
     result->bucketsWritten++;
@@ -3424,6 +3723,10 @@ static esp_err_t storeImportedRow(uint64_t timeStamp, const loggerMeterRecord* r
 
   return edited;
 }
+
+//-- Shared strict decimal parser used by both CSV formats. It is defined with
+//-- the consumption rows below; the legacy path needs it for the same validation.
+static bool consumptionImportNumber(const char* text, float* outValue);
 
 //-- The import itself, executed on the store task with the
 //-- arguments validated by the public wrapper.
@@ -3464,29 +3767,41 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
   }
 
   bool headerRead = false;
+  uint8_t headerColumnCount = 0u;
   esp_err_t outcome = ESP_OK;
   char line[STORE_IMPORT_LINE_BYTES];
+  bool truncated = false;
+  bool hasNul = false;
+  esp_err_t readResult = ESP_OK;
 
-  //-- The parsed line waiting one step for its pair (see completeImportPair):
-  //-- blank ti/te/tg values are valued from the counters of the line beside
-  //-- them in the file before the row lands.
-  ImportPendingRow pending;
-  memset(&pending, 0, sizeof pending);
+  //-- Parse the complete file into bounded rows before the candidate receives
+  //-- its first write. A bad line therefore cannot leave a valid-looking
+  //-- prefix behind, and duplicate periods can be rejected before valuation.
+  ImportPendingRow* rows = storeAllocateZeroed(STORE_IMPORT_MAX_ROWS, sizeof *rows);
 
-  while (fgets(line, sizeof line, file) != NULL)
+  if (rows == NULL)
   {
-    //-- A line that did not fit the reader is malformed: its tail is
-    //-- dropped and the line is rejected instead of half-imported.
-    size_t lineLength = strlen(line);
-    bool truncated = (lineLength == (sizeof line - 1u)) && (line[lineLength - 1u] != '\n');
+    fclose(file);
+    snprintf(result->firstError, sizeof result->firstError, "out of memory for the import rows");
+    return ESP_ERR_NO_MEM;
+  }
 
-    if (truncated)
+  uint32_t rowCount = 0u;
+
+  while ((readResult = readCsvLine(file, line, sizeof line, &truncated, &hasNul)) == ESP_OK)
+  {
+    if (truncated || hasNul)
     {
-      int dropped = 0;
-
-      while (((dropped = fgetc(file)) != EOF) && (dropped != '\n'))
+      if (headerRead)
       {
+        result->rowsRead++;
+        result->rowsRejected++;
       }
+
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "CSV line is truncated or contains a NUL byte");
+      break;
     }
 
     char copy[STORE_IMPORT_LINE_BYTES];
@@ -3499,7 +3814,22 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     }
 
     char* fields[STORE_IMPORT_MAX_COLUMNS];
-    uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS);
+    bool columnOverflow = false;
+    uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS, &columnOverflow);
+
+    if (columnOverflow)
+    {
+      if (headerRead)
+      {
+        result->rowsRead++;
+        result->rowsRejected++;
+      }
+
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "CSV line exceeds the %u-column bound", (unsigned)STORE_IMPORT_MAX_COLUMNS);
+      break;
+    }
 
     //-- Keep the pointer trimText returns: it also skips leading blanks.
     for (uint8_t index = 0u; index < columnCount; index++)
@@ -3510,47 +3840,21 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     if (!headerRead)
     {
       headerRead = true;
+      headerColumnCount = columnCount;
+      bool consumption = false;
+      outcome =
+          importMapHeader(ring, fields, columnCount, false, fieldOfColumn, &consumption, result);
 
-      if (!isImportKeyName(fields[0]))
+      if ((outcome == ESP_OK) && consumption)
       {
         outcome = ESP_ERR_INVALID_ARG;
         snprintf(result->firstError, sizeof result->firstError,
-                 "header must start with YYMMDDHH, YYMMDD or YYMM (found '%.24s')", fields[0]);
+                 "consumption CSV must use the consumption import path");
+      }
+
+      if (outcome != ESP_OK)
+      {
         break;
-      }
-
-      uint8_t mappedColumns = 0u;
-
-      for (uint8_t index = 1u; index < columnCount; index++)
-      {
-        fieldOfColumn[index] = importFieldForColumn(fields[index]);
-
-        if (fieldOfColumn[index] != IMPORT_FIELD_NONE)
-        {
-          mappedColumns++;
-        }
-      }
-
-      //-- A header that names no known value column is almost always a
-      //-- hand-written file using its own rubrics (EDT1, GDT, ...): the
-      //-- import still lands every period, but every counter as 0.0 (the
-      //-- amounts are still derived: nc from the settings, ti/te/tg from
-      //-- usage times the manual prices where a consecutive period is
-      //-- present — which usage-less zero-counters answer as 0.00 too).
-      //-- Warn loudly instead of letting a ring silently fill with zeros.
-      if (mappedColumns == 0u)
-      {
-        LOGGER_LOGW(tag,
-                    "populate %s ring from %s: no value column of the header is known, every "
-                    "counter imports as 0.0 (nc comes from the settings, ti/te/tg from usage "
-                    "times the manual prices where a consecutive period is present)",
-                    rings[ring].name, path);
-
-        if (result->firstError[0] == '\0')
-        {
-          snprintf(result->firstError, sizeof result->firstError,
-                   "header names no known value column (expected OBIS codes and ti/te/tg/nc)");
-        }
       }
 
       continue;
@@ -3558,19 +3862,36 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
 
     result->rowsRead++;
 
-    uint64_t timeStamp = 0u;
-
-    if (truncated || !importKeyToTimeStamp(fields[0], &timeStamp))
+    if ((truncated) || (columnCount != headerColumnCount))
     {
       result->rowsRejected++;
+      outcome = ESP_ERR_INVALID_ARG;
 
       if (result->firstError[0] == '\0')
       {
-        snprintf(result->firstError, sizeof result->firstError, "line %lu rejected: no usable key",
+        snprintf(result->firstError, sizeof result->firstError,
+                 "line %lu rejected: truncated line or column count mismatch",
                  (unsigned long)result->rowsRead);
       }
 
-      continue;
+      break;
+    }
+
+    uint64_t timeStamp = 0u;
+
+    if (!importKeyToTimeStamp(ring, fields[0], &timeStamp))
+    {
+      result->rowsRejected++;
+      outcome = ESP_ERR_INVALID_ARG;
+
+      if (result->firstError[0] == '\0')
+      {
+        snprintf(result->firstError, sizeof result->firstError,
+                 "line %lu rejected: key does not match the %s ring",
+                 (unsigned long)result->rowsRead, loggerStoreRingName(ring));
+      }
+
+      break;
     }
 
     loggerMeterRecord record;
@@ -3586,51 +3907,77 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     //-- clears a flag when it values that amount, and the row landing below
     //-- keeps the flag as its own missing marker (an inverted polarity here
     //-- would let zeroPendingImportAmounts erase a freshly valued amount).
-    bool missingImport = false;
-    bool missingExport = false;
-    bool missingGas = false;
+    bool missingImport = true;
+    bool missingExport = true;
+    bool missingGas = true;
     bool hasNetworkAmount = false;
+
+    bool invalidNumber = false;
 
     for (uint8_t index = 1u; index < columnCount; index++)
     {
-      bool fieldGiven = (fields[index][0] != '\0');
+      const ImportField field = fieldOfColumn[index];
 
-      switch (fieldOfColumn[index])
+      if (field == IMPORT_FIELD_NONE)
+      {
+        continue;
+      }
+
+      const bool fieldGiven = (fields[index][0] != '\0');
+      float value = 0.0f;
+
+      if (fieldGiven && !consumptionImportNumber(fields[index], &value))
+      {
+        invalidNumber = true;
+        break;
+      }
+
+      switch (field)
       {
       case IMPORT_FIELD_DELIVERED_1:
-        record.energyDeliveredTariff1Kwh = (float)atof(fields[index]);
+        record.energyDeliveredTariff1Kwh = value;
         break;
       case IMPORT_FIELD_DELIVERED_2:
-        record.energyDeliveredTariff2Kwh = (float)atof(fields[index]);
+        record.energyDeliveredTariff2Kwh = value;
         break;
       case IMPORT_FIELD_RETURNED_1:
-        record.energyReturnedTariff1Kwh = (float)atof(fields[index]);
+        record.energyReturnedTariff1Kwh = value;
         break;
       case IMPORT_FIELD_RETURNED_2:
-        record.energyReturnedTariff2Kwh = (float)atof(fields[index]);
+        record.energyReturnedTariff2Kwh = value;
         break;
       case IMPORT_FIELD_GAS:
-        record.gasDeliveredM3 = (float)atof(fields[index]);
+        record.gasDeliveredM3 = value;
         break;
       case IMPORT_FIELD_AMOUNT_IMPORT:
-        record.tariffAmountImportEuro = (float)atof(fields[index]);
+        record.tariffAmountImportEuro = value;
         missingImport = !fieldGiven;
         break;
       case IMPORT_FIELD_AMOUNT_EXPORT:
-        record.tariffAmountExportEuro = (float)atof(fields[index]);
+        record.tariffAmountExportEuro = value;
         missingExport = !fieldGiven;
         break;
       case IMPORT_FIELD_AMOUNT_GAS:
-        record.tariffAmountGasEuro = (float)atof(fields[index]);
+        record.tariffAmountGasEuro = value;
         missingGas = !fieldGiven;
         break;
       case IMPORT_FIELD_AMOUNT_NETWORK:
-        record.networkCostsEuro = (float)atof(fields[index]);
+        record.networkCostsEuro = value;
         hasNetworkAmount = fieldGiven;
         break;
       default:
         break;
       }
+    }
+
+    if (invalidNumber)
+    {
+      result->rowsRejected++;
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "line %lu rejected: a value is not a finite decimal number",
+               (unsigned long)result->rowsRead);
+      break;
     }
 
     //-- The network amount belongs to no usage: a blank lands as the month
@@ -3642,32 +3989,32 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
           networkCostsForRing(ring, settings.networkCostsPerMonthEuro, timeStamp);
     }
 
-    //-- Read one line ahead: pair the waiting line with this one (either
-    //-- of them may name the older period) so the newer one's blank amounts
-    //-- are valued from the pair's usage, then let the waiting line land.
-    if (pending.valid)
+    if (rowCount >= STORE_IMPORT_MAX_ROWS)
     {
-      completeImportPair(ring, &pending, &missingImport, &missingExport, &missingGas, &record,
-                         timeStamp, &settings);
-      zeroPendingImportAmounts(&pending);
-      storeImportedRow(pending.timeStamp, &pending.record, pending.keyText, result);
+      outcome = ESP_ERR_INVALID_SIZE;
+      snprintf(result->firstError, sizeof result->firstError, "the import exceeds the %u-row bound",
+               (unsigned)STORE_IMPORT_MAX_ROWS);
+      break;
     }
 
-    pending.valid = true;
-    pending.timeStamp = timeStamp;
-    pending.record = record;
-    pending.missingImport = missingImport;
-    pending.missingExport = missingExport;
-    pending.missingGas = missingGas;
-    snprintf(pending.keyText, sizeof pending.keyText, "%s", fields[0]);
+    ImportPendingRow* row = &rows[rowCount++];
+    row->valid = true;
+    row->timeStamp = timeStamp;
+    row->record = record;
+    row->missingImport = missingImport;
+    row->missingExport = missingExport;
+    row->missingGas = missingGas;
+    snprintf(row->keyText, sizeof row->keyText, "%s", fields[0]);
   }
 
-  //-- The last line never met a next line to pair with: value what stayed
-  //-- blank as figureless and let it land too.
-  if (pending.valid && (outcome == ESP_OK))
+  if ((readResult != ESP_OK) && (readResult != ESP_ERR_NOT_FOUND))
   {
-    zeroPendingImportAmounts(&pending);
-    storeImportedRow(pending.timeStamp, &pending.record, pending.keyText, result);
+    outcome = ESP_FAIL;
+
+    if (result->firstError[0] == '\0')
+    {
+      snprintf(result->firstError, sizeof result->firstError, "could not read the CSV file");
+    }
   }
 
   fclose(file);
@@ -3677,6 +4024,58 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     outcome = ESP_ERR_INVALID_ARG;
     snprintf(result->firstError, sizeof result->firstError, "file has no header line");
   }
+
+  if ((outcome == ESP_OK) && (rowCount == 0u))
+  {
+    outcome = ESP_ERR_INVALID_ARG;
+    snprintf(result->firstError, sizeof result->firstError, "file has no valid data rows");
+  }
+
+  //-- A duplicate period would make the reading chain depend on input order.
+  //-- Reject it before valuation or before the first candidate write.
+  if (outcome == ESP_OK)
+  {
+    for (uint32_t index = 0u; index < rowCount; index++)
+    {
+      for (uint32_t earlier = 0u; earlier < index; earlier++)
+      {
+        if (rows[index].timeStamp == rows[earlier].timeStamp)
+        {
+          outcome = ESP_ERR_INVALID_ARG;
+          snprintf(result->firstError, sizeof result->firstError,
+                   "duplicate period '%.20s'; nothing was imported", rows[index].keyText);
+          break;
+        }
+      }
+
+      if (outcome != ESP_OK)
+      {
+        break;
+      }
+    }
+  }
+
+  if (outcome == ESP_OK)
+  {
+    //-- Value blank amounts from each adjacent pair, then only after every
+    //-- row has passed validation write the complete candidate.
+    for (uint32_t index = 0u; (index + 1u) < rowCount; index++)
+    {
+      ImportPendingRow* row = &rows[index];
+      ImportPendingRow* next = &rows[index + 1u];
+      completeImportPair(ring, row, &next->missingImport, &next->missingExport, &next->missingGas,
+                         &next->record, next->timeStamp, &settings);
+    }
+
+    for (uint32_t index = 0u; index < rowCount; index++)
+    {
+      zeroPendingImportAmounts(&rows[index]);
+      (void)storeImportedRow(rows[index].timeStamp, &rows[index].record, rows[index].keyText,
+                             result);
+    }
+  }
+
+  free(rows);
 
   LOGGER_LOGI(
       tag,
@@ -3692,7 +4091,6 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
 //-- Consumption-based csv import
 //-- --------------------------------------------------------------------------
 
-#define STORE_IMPORT_MAX_ROWS 80u
 #define STORE_IMPORT_ANCHOR_WAIT_MS 60000u
 #define STORE_IMPORT_ANCHOR_POLL_MS 100u
 
@@ -3733,6 +4131,68 @@ static int consumptionImportRowCompare(const void* left, const void* right)
 
 static bool consumptionImportNumber(const char* text, float* outValue)
 {
+  //-- strtof() also accepts hexadecimal floats, infinity and implementation-
+  //-- specific forms. Validate decimal grammar first, then use it only for
+  //-- conversion and range checking.
+  const char* cursor = text;
+
+  if ((*cursor == '+') || (*cursor == '-'))
+  {
+    cursor++;
+  }
+
+  bool digits = false;
+
+  while (isdigit((unsigned char)*cursor))
+  {
+    digits = true;
+    cursor++;
+  }
+
+  if (*cursor == '.')
+  {
+    cursor++;
+
+    while (isdigit((unsigned char)*cursor))
+    {
+      digits = true;
+      cursor++;
+    }
+  }
+
+  if (!digits)
+  {
+    return false;
+  }
+
+  if ((*cursor == 'e') || (*cursor == 'E'))
+  {
+    cursor++;
+
+    if ((*cursor == '+') || (*cursor == '-'))
+    {
+      cursor++;
+    }
+
+    bool exponentDigits = false;
+
+    while (isdigit((unsigned char)*cursor))
+    {
+      exponentDigits = true;
+      cursor++;
+    }
+
+    if (!exponentDigits)
+    {
+      return false;
+    }
+  }
+
+  if (*cursor != '\0')
+  {
+    return false;
+  }
+
   char* end = NULL;
   errno = 0;
   const float value = strtof(text, &end);
@@ -3787,77 +4247,6 @@ static esp_err_t consumptionImportWaitAnchor(loggerMeterRecord* anchor,
   return ESP_ERR_TIMEOUT;
 }
 
-//-- Inspect only the first non-blank header to select the new conversion
-//-- path. OBIS files keep the legacy cumulative-import path, which also keeps
-//-- the shipped historical sample files readable.
-static bool csvHeaderUsesConsumption(const char* relativePath)
-{
-  char path[STORE_IMPORT_PATH_BYTES];
-  snprintf(path, sizeof path, "%s/%s", STORE_MOUNT_POINT, relativePath);
-  FILE* file = fopen(path, "r");
-
-  if (file == NULL)
-  {
-    return false;
-  }
-
-  bool foundHeader = false;
-  bool hasConsumption = false;
-  bool hasLegacyCounters = false;
-  char line[STORE_IMPORT_LINE_BYTES];
-
-  while (fgets(line, sizeof line, file) != NULL)
-  {
-    char copy[STORE_IMPORT_LINE_BYTES];
-    snprintf(copy, sizeof copy, "%s", line);
-    char* text = trimText(copy);
-
-    if (text[0] == '\0')
-    {
-      continue;
-    }
-
-    char* fields[STORE_IMPORT_MAX_COLUMNS];
-    const uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS);
-
-    for (uint8_t index = 0u; index < columnCount; index++)
-    {
-      fields[index] = trimText(fields[index]);
-    }
-
-    if (!isImportKeyName(fields[0]))
-    {
-      break;
-    }
-
-    for (uint8_t index = 1u; index < columnCount; index++)
-    {
-      char legacyName[STORE_IMPORT_LINE_BYTES];
-      char consumptionName[STORE_IMPORT_LINE_BYTES];
-      snprintf(legacyName, sizeof legacyName, "%s", fields[index]);
-      snprintf(consumptionName, sizeof consumptionName, "%s", fields[index]);
-      const ImportField legacyField = importFieldForColumn(legacyName);
-      const ImportField consumptionField = importConsumptionFieldForColumn(consumptionName);
-
-      if ((consumptionField >= IMPORT_FIELD_DELIVERED_1) && (consumptionField <= IMPORT_FIELD_GAS))
-      {
-        hasConsumption = true;
-      }
-
-      if ((legacyField >= IMPORT_FIELD_DELIVERED_1) && (legacyField <= IMPORT_FIELD_GAS))
-      {
-        hasLegacyCounters = true;
-      }
-    }
-
-    foundHeader = true;
-    break;
-  }
-
-  fclose(file);
-  return foundHeader && hasConsumption && !hasLegacyCounters;
-}
-
 //-- Parse and validate the complete consumption csv before touching the ring.
 //-- The newest row receives the latest telegram's five cumulative readings;
 //-- every older row is then derived with reading(older) = reading(newer) -
@@ -3899,22 +4288,28 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
   }
 
   bool headerRead = false;
+  uint8_t headerColumnCount = 0u;
   uint32_t rowCount = 0u;
   esp_err_t outcome = ESP_OK;
   char line[STORE_IMPORT_LINE_BYTES];
+  bool truncated = false;
+  bool hasNul = false;
+  esp_err_t readResult = ESP_OK;
 
-  while (fgets(line, sizeof line, file) != NULL)
+  while ((readResult = readCsvLine(file, line, sizeof line, &truncated, &hasNul)) == ESP_OK)
   {
-    const size_t lineLength = strlen(line);
-    const bool truncated = (lineLength == (sizeof line - 1u)) && (line[lineLength - 1u] != '\n');
-
-    if (truncated)
+    if (truncated || hasNul)
     {
-      int dropped = 0;
-
-      while (((dropped = fgetc(file)) != EOF) && (dropped != '\n'))
+      if (headerRead)
       {
+        result->rowsRead++;
+        result->rowsRejected++;
       }
+
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "CSV line is truncated or contains a NUL byte");
+      break;
     }
 
     char copy[STORE_IMPORT_LINE_BYTES];
@@ -3927,7 +4322,23 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
     }
 
     char* fields[STORE_IMPORT_MAX_COLUMNS];
-    const uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS);
+    bool columnOverflow = false;
+    const uint8_t columnCount =
+        splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS, &columnOverflow);
+
+    if (columnOverflow)
+    {
+      if (headerRead)
+      {
+        result->rowsRead++;
+        result->rowsRejected++;
+      }
+
+      outcome = ESP_ERR_INVALID_ARG;
+      snprintf(result->firstError, sizeof result->firstError,
+               "CSV line exceeds the %u-column bound", (unsigned)STORE_IMPORT_MAX_COLUMNS);
+      break;
+    }
 
     for (uint8_t index = 0u; index < columnCount; index++)
     {
@@ -3937,27 +4348,21 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
     if (!headerRead)
     {
       headerRead = true;
+      headerColumnCount = columnCount;
+      bool consumption = false;
+      outcome =
+          importMapHeader(ring, fields, columnCount, byColumn, fieldOfColumn, &consumption, result);
 
-      if (!isImportKeyName(fields[0]))
+      if ((outcome == ESP_OK) && !consumption)
       {
         outcome = ESP_ERR_INVALID_ARG;
         snprintf(result->firstError, sizeof result->firstError,
-                 "header must start with YYMMDDHH, YYMMDD or YYMM (found '%.24s')", fields[0]);
-        break;
+                 "cumulative CSV must use the legacy import path");
       }
 
-      for (uint8_t index = 1u; index < columnCount; index++)
+      if (outcome != ESP_OK)
       {
-        if (byColumn)
-        {
-          fieldOfColumn[index] = (index <= ((uint8_t)IMPORT_FIELD_AMOUNT_NETWORK + 1u))
-                                     ? (ImportField)(index - 1u)
-                                     : IMPORT_FIELD_NONE;
-        }
-        else
-        {
-          fieldOfColumn[index] = importConsumptionFieldForColumn(fields[index]);
-        }
+        break;
       }
 
       continue;
@@ -3965,32 +4370,36 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
 
     result->rowsRead++;
 
-    if (truncated)
+    if (truncated || (columnCount != headerColumnCount))
     {
       result->rowsRejected++;
+      outcome = ESP_ERR_INVALID_ARG;
 
       if (result->firstError[0] == '\0')
       {
-        snprintf(result->firstError, sizeof result->firstError, "line %lu rejected: line too long",
+        snprintf(result->firstError, sizeof result->firstError,
+                 "line %lu rejected: truncated line or column count mismatch",
                  (unsigned long)result->rowsRead);
       }
 
-      continue;
+      break;
     }
 
     uint64_t timeStamp = 0u;
 
-    if (!importKeyToTimeStamp(fields[0], &timeStamp))
+    if (!importKeyToTimeStamp(ring, fields[0], &timeStamp))
     {
       result->rowsRejected++;
+      outcome = ESP_ERR_INVALID_ARG;
 
       if (result->firstError[0] == '\0')
       {
-        snprintf(result->firstError, sizeof result->firstError, "line %lu rejected: no usable key",
-                 (unsigned long)result->rowsRead);
+        snprintf(result->firstError, sizeof result->firstError,
+                 "line %lu rejected: key does not match the %s ring",
+                 (unsigned long)result->rowsRead, loggerStoreRingName(ring));
       }
 
-      continue;
+      break;
     }
 
     if (rowCount >= STORE_IMPORT_MAX_ROWS)
@@ -4067,6 +4476,7 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
     if (invalidNumber)
     {
       result->rowsRejected++;
+      outcome = ESP_ERR_INVALID_ARG;
 
       if (result->firstError[0] == '\0')
       {
@@ -4075,7 +4485,7 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
                  (unsigned long)result->rowsRead);
       }
 
-      continue;
+      break;
     }
 
     if (!hasNetworkAmount)
@@ -4085,6 +4495,16 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
     }
 
     rows[rowCount++] = row;
+  }
+
+  if ((readResult != ESP_OK) && (readResult != ESP_ERR_NOT_FOUND))
+  {
+    outcome = ESP_FAIL;
+
+    if (result->firstError[0] == '\0')
+    {
+      snprintf(result->firstError, sizeof result->firstError, "could not read the CSV file");
+    }
   }
 
   fclose(file);
@@ -4112,6 +4532,17 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
   }
 
   qsort(rows, rowCount, sizeof *rows, consumptionImportRowCompare);
+
+  for (uint32_t index = 1u; index < rowCount; index++)
+  {
+    if (rows[index].timeStamp == rows[index - 1u].timeStamp)
+    {
+      snprintf(result->firstError, sizeof result->firstError,
+               "duplicate period '%.20s'; nothing was imported", rows[index].keyText);
+      free(rows);
+      return ESP_ERR_INVALID_ARG;
+    }
+  }
 
   //-- Validate every entered delta before the first write. Negative values
   //-- are reserved for a corrected/reset history and are refused here, just
@@ -4733,7 +5164,18 @@ static esp_err_t populateRingCommon(loggerMeterRing_t ring, const char* relative
   job.mode = mode;
   job.byColumn = byColumn;
   job.jsonFormat = importJsonFormat(relativePath);
-  job.consumptionFormat = !job.jsonFormat && (byColumn || csvHeaderUsesConsumption(relativePath));
+
+  if (!job.jsonFormat)
+  {
+    job.outcome = csvInspectHeader(ring, relativePath, byColumn, &job.consumptionFormat, result);
+
+    if (job.outcome != ESP_OK)
+    {
+      vSemaphoreDelete(done);
+      return job.outcome;
+    }
+  }
+
   job.result = result;
   job.done = done;
   job.outcome = ESP_FAIL;
@@ -4870,9 +5312,11 @@ esp_err_t loggerStorePopulateRingJsonText(loggerMeterRing_t ring, const char* te
   return populateRingTextCommon(ring, text, length, mode, result, true);
 }
 
-esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStandard)
+esp_err_t loggerStoreCsvHeaderStandard(loggerMeterRing_t ring, const char* relativePath,
+                                       bool* outStandard)
 {
-  if ((relativePath == NULL) || (relativePath[0] == '\0') || (outStandard == NULL))
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (relativePath == NULL) ||
+      (relativePath[0] == '\0') || (outStandard == NULL))
   {
     return ESP_ERR_INVALID_ARG;
   }
@@ -4908,11 +5352,21 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
 
   esp_err_t outcome = ESP_ERR_INVALID_ARG;
   char line[STORE_IMPORT_LINE_BYTES];
+  bool truncated = false;
+  bool hasNul = false;
+  esp_err_t readResult = ESP_OK;
 
-  //-- The first non-blank line is the header, exactly as the import reads
-  //-- it; the check answers how the import would map its columns.
-  while (outcome != ESP_OK && (fgets(line, sizeof line, file) != NULL))
+  //-- Use the same complete mapping as the import. A false answer asks the
+  //-- console for its explicit positional override; the override still runs
+  //-- through csvInspectHeader and cannot bypass rubric or row validation.
+  while (outcome != ESP_OK &&
+         (readResult = readCsvLine(file, line, sizeof line, &truncated, &hasNul)) == ESP_OK)
   {
+    if (truncated || hasNul)
+    {
+      break;
+    }
+
     char copy[STORE_IMPORT_LINE_BYTES];
     snprintf(copy, sizeof copy, "%s", line);
     char* text = trimText(copy);
@@ -4923,29 +5377,32 @@ esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStanda
     }
 
     char* fields[STORE_IMPORT_MAX_COLUMNS];
-    uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS);
+    bool columnOverflow = false;
+    uint8_t columnCount = splitCsvLine(text, fields, STORE_IMPORT_MAX_COLUMNS, &columnOverflow);
+
+    if (columnOverflow)
+    {
+      break;
+    }
 
     for (uint8_t index = 0u; index < columnCount; index++)
     {
       fields[index] = trimText(fields[index]);
     }
 
-    bool standard = isImportKeyName(fields[0]);
-
-    for (uint8_t index = 1u; standard && (index < columnCount); index++)
-    {
-      //-- Empty columns are ignored by the import (they feed no field), so
-      //-- they never make a header non-standard either.
-      if ((fields[index][0] != '\0') &&
-          (importFieldForColumn(fields[index]) == IMPORT_FIELD_NONE) &&
-          (importConsumptionFieldForColumn(fields[index]) == IMPORT_FIELD_NONE))
-      {
-        standard = false;
-      }
-    }
-
-    *outStandard = standard;
+    ImportField fieldOfColumn[STORE_IMPORT_MAX_COLUMNS];
+    bool consumption = false;
+    loggerStoreImportResult validation;
+    memset(&validation, 0, sizeof validation);
+    const esp_err_t mapped =
+        importMapHeader(ring, fields, columnCount, false, fieldOfColumn, &consumption, &validation);
+    *outStandard = (mapped == ESP_OK);
     outcome = ESP_OK;
+  }
+
+  if ((readResult != ESP_OK) && (readResult != ESP_ERR_NOT_FOUND))
+  {
+    outcome = ESP_FAIL;
   }
 
   fclose(file);

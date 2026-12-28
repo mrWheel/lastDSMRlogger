@@ -1,11 +1,11 @@
 # lastDSMRlogger
 <!--
-fileVersion: [144] - 27-12-2026 - 16:20
+fileVersion: [147] - 28-12-2026 - 08:35
 
-Buildnumber: 114
+Buildnumber: 117
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
-Last update-date: 2026-12-27
+Last update-date: 2026-12-28
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -1328,9 +1328,10 @@ document can be posted to `/api/v3/ringfile?ring=<hours|days|months>` with
 semantics. Complete ringfile JSON imports are bounded to 64 KiB; other JSON
 bodies retain the 20 KiB pinned-editor bound.
 
-The file starts with a header line. Its first column names the period key
-(`YYMMDDHH`, `YYMMDD` or `YYMM`). The current quantity columns contain period
-consumption and yield, not cumulative meter readings:
+The file starts with a header line. Its first column must be the period-key
+rubric of the selected ring: `YYMMDDHH` for hours, `YYMMDD` for days or `YYMM`
+for months. The current quantity columns contain period consumption and yield,
+not cumulative meter readings, and all five must be present exactly once:
 
 |Column          |Ring value                 |Unit|
 |----------------|---------------------------|----|
@@ -1346,43 +1347,50 @@ consumption and yield, not cumulative meter readings:
 
 Legacy files whose quantity columns are named by OBIS code (with or without
 the `*255` method suffix) remain accepted as cumulative-reading imports for
-migration. New exports always use the English names above.
+migration, under the same rubric and column rules. New exports always use the
+English names above.
 
 A file whose header names columns differently than the standard ones does
-not fail outright: the console asks
+not fail outright in the console: it asks
 `Import file column names are not standard - Continue (N/y)? ` — a `y`
 (or `yes`) takes the value columns **positionally in the ring's own
 consumption order** (Import T1, Import T2, Export T1, Export T2, Gas
 consumption, `ti`, `te`, `tg`, `nc`), anything else (the empty line included)
-cancels before a single line is read.
+cancels before a single line is read. The positional override still requires
+the matching key rubric and all five quantity columns. The HTTP API has no
+interactive override and refuses non-standard or mixed mappings.
 
-Unknown columns — including the `#` and the empty trailing columns
-handwritten files may carry — are skipped. Every data line starts with the
-period key (8, 6 or 4 digits) and carries its values in header order; **a
-blank or missing quantity becomes 0**. The newest row is anchored to the
-latest accepted telegram (the import waits up to 60 seconds for one when no
-telegram is retained), rows are sorted by period, and each older cumulative
-reading is rebuilt as `reading(older) = reading(newer) − consumption(newer)`
-on the rounded integer millivalue grid. The oldest row is the baseline and
-carries zero quantity. A blank or missing `ti`, `te`, `tg` or `nc` is stored
-anyway: the tariff amounts become the entered period usage times the mean of
-the manual **Tariff 1** and **Tariff 2** prices of that direction (gas times
-its single manual rate), and `nc` becomes the Settings **Network & transport
-costs (month)** amount prorated to the ring's period (days a thirtieth of the
-month, hours a thirtieth of a day). Several lines of one period update the
-same record: the last line wins.
+In the normal named mapping, unknown non-empty columns are refused rather
+than silently ignored; empty columns may be present. Every data line starts
+with a period key whose width and calendar date match the selected ring and
+carries the same number of columns as the header. Values must use finite
+decimal grammar (hexadecimal floats and other `strtof` extensions are refused);
+a blank quantity becomes 0. Embedded NUL bytes, truncated lines, column
+overflow and stream read errors also reject the import. Duplicate periods,
+malformed rows and invalid numbers reject the whole CSV before the first write. The
+newest row is anchored to the latest accepted telegram (the import waits up
+to 60 seconds for one when no telegram is retained), rows are sorted by
+period, and each older cumulative reading is rebuilt as
+`reading(older) = reading(newer) − consumption(newer)` on the rounded integer
+millivalue grid. The oldest row is the baseline and carries zero quantity. A
+blank or missing `ti`, `te`, `tg` or `nc` is stored anyway: the tariff amounts
+become the entered period usage times the mean of the manual **Tariff 1** and
+**Tariff 2** prices of that direction (gas times its single manual rate), and
+`nc` becomes the Settings **Network & transport costs (month)** amount prorated
+to the ring's period (days a thirtieth of the month, hours a thirtieth of a
+day).
 
 The optional mode argument picks what happens to the records the ring
 already holds:
 
 |Mode (default)            |Effect                                                          |
 |--------------------------|----------------------------------------------------------------|
-|`merge`                   |keeps stored records and backfills every free slot of the retained window; periods older than the ring capacity (73 hours, 47 days, 37 months) are refused and reported |
-|`overwrite`               |clears the ring just before the first valid data line, so the file alone names the stored periods and the whole file lands without window refusals |
+|`merge`                   |keeps stored records and backfills only missing periods of the retained window; existing periods are left unchanged, and periods older than the ring capacity (73 hours, 47 days, 37 months) are refused and reported |
+|`overwrite`               |replaces the ring with the validated file, so the file alone names the stored periods |
 |`update`                  |only revises periods the ring already stores; every key it does not hold is refused as not stored, nothing is ever added |
 
-An import that never reaches a valid data line (missing file, bad header,
-only rejected lines) leaves the ring untouched in all three modes.
+An invalid header, a malformed or duplicate row, or an import that never
+reaches a valid data line leaves the ring untouched in all three modes.
 
 ```
 logger> populate hours overwrite
@@ -1438,7 +1446,8 @@ file can be imported directly with `populate <ring> [mode] <file>.json`.
 Input files land on the device through the storage partition image: drop
 them into `storageImage/` — the folder the image is built from, and the
 import csv files land at the volume root (the sample `RINGhours.csv`,
-`RINGdays.csv` and `RINGmonths.csv` ship there) —
+`RINGdays.csv` and `RINGmonths.csv` ship there). The day and month samples use
+the corresponding `YYMMDD` and `YYMM` key rubrics —
 rebuild and write `build/storage.bin` to the device. macOS Finder leaves
 `.DS_Store` files in every folder it browses; the image is built from a
 staged copy of the folder that filters `.DS_Store` (and AppleDouble `._`

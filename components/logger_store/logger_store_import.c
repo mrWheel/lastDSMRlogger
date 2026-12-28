@@ -95,14 +95,12 @@ esp_err_t loggerStoreCandidateWrite(loggerStoreCandidate* candidate, uint64_t ti
   }
 
   esp_err_t result = ESP_OK;
+  uint64_t usedKey = 0u;
+  ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
+  CandidateEntry stored;
 
-  if (candidate->mode == LOGGER_POPULATE_UPDATE)
+  if (candidate->mode != LOGGER_POPULATE_OVERWRITE)
   {
-    //-- Update mode never adds a period.
-    uint64_t usedKey = 0u;
-    ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
-    CandidateEntry stored;
-
     result = ringFileGranularityFromSchemaId(candidate->schemaId, &granularity);
 
     if (result == ESP_OK)
@@ -113,6 +111,20 @@ esp_err_t loggerStoreCandidateWrite(loggerStoreCandidate* candidate, uint64_t ti
     if (result == ESP_OK)
     {
       result = ringFileReadByKey(candidate->handle, usedKey, &stored);
+    }
+
+    if ((candidate->mode == LOGGER_POPULATE_MERGE) && (result == ESP_OK))
+    {
+      //-- Merge is backfill only. The duplicate code is a skip signal for the
+      //-- caller, not a storage failure and not a request to edit the row.
+      return RING_FILE_STORE_ERR_DUPLICATE_KEY;
+    }
+
+    if ((candidate->mode == LOGGER_POPULATE_MERGE) &&
+        ((result == RING_FILE_STORE_ERR_KEY_NOT_FOUND) ||
+         (result == RING_FILE_STORE_ERR_RING_EMPTY)))
+    {
+      result = ESP_OK;
     }
   }
 

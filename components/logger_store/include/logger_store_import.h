@@ -39,7 +39,9 @@ esp_err_t loggerStoreCandidateBegin(loggerStoreCandidate* candidate, const char*
 
 //-- Writes one imported record. A refusal (a period outside the ring window,
 //-- or unknown in update mode) concerns that row only; any other error is a
-//-- storage failure that sticks to the candidate.
+//-- storage failure that sticks to the candidate. In merge mode an existing
+//-- period returns RING_FILE_STORE_ERR_DUPLICATE_KEY as a skip signal; the
+//-- caller leaves that record untouched and does not count it as written.
 esp_err_t loggerStoreCandidateWrite(loggerStoreCandidate* candidate, uint64_t timeStamp,
                                     const loggerMeterRecord* record);
 
