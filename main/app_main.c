@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.4.14";
+static const char* PROG_VERSION = "v1.4.15";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1224,7 +1224,8 @@ static void wifiManagerTick(void)
     else if (reconnectDue && (now >= reconnectAtMs))
     {
       if ((failedAttempts >= WIFI_ADAPTER_RESTART_AFTER_ATTEMPTS) &&
-          ((now - lastAdapterRestartMs) >= WIFI_ADAPTER_RESTART_THROTTLE_MS))
+          ((lastAdapterRestartMs == 0) ||
+           ((now - lastAdapterRestartMs) >= WIFI_ADAPTER_RESTART_THROTTLE_MS)))
       {
         lastAdapterRestartMs = now;
 
@@ -1237,6 +1238,9 @@ static void wifiManagerTick(void)
 
       if (result == ESP_OK)
       {
+        //-- One attempt in flight: the next one is scheduled only by its
+        //-- failure or by the association deadline.
+        reconnectDue = false;
         connectRequested = true;
         connectRequestedAtMs = now;
         LOGGER_LOGI(tag, "reconnect attempt %" PRIu32 " requested", failedAttempts);
