@@ -220,20 +220,21 @@ static uint64_t nextLocalHourBoundary(uint64_t timeUnix)
 //-- not name a real period (an unusable clock or a malformed key).
 static bool periodStartFor(loggerMeterRing_t ring, uint64_t key, uint64_t* outStart)
 {
+  //-- Widen a day or month key to the hour form (first day, hour 0), so the
+  //-- digits sit at the same places for every ring.
+  if (ring == LOGGER_RING_DAYS)
+  {
+    key *= 100ULL;
+  }
+  else if (ring == LOGGER_RING_MONTHS)
+  {
+    key = (key * 10000ULL) + 100ULL;
+  }
+
   unsigned year2 = (unsigned)(key / 1000000ULL);
   unsigned month = (unsigned)((key / 10000ULL) % 100ULL);
-  unsigned day = 1u;
-  unsigned hour = 0u;
-
-  if ((ring == LOGGER_RING_HOURS) || (ring == LOGGER_RING_DAYS))
-  {
-    day = (unsigned)((key / 100ULL) % 100ULL);
-  }
-
-  if (ring == LOGGER_RING_HOURS)
-  {
-    hour = (unsigned)(key % 100ULL);
-  }
+  unsigned day = (unsigned)((key / 100ULL) % 100ULL);
+  unsigned hour = (unsigned)(key % 100ULL);
 
   if ((month < 1u) || (month > 12u) || (day < 1u) || (day > 31u) || (hour > 23u))
   {

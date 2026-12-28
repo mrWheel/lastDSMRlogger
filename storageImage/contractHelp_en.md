@@ -1,8 +1,8 @@
 <!--
-fileVersion: [1] - 09-12-2026 - 09:11
+fileVersion: [2] - 28-12-2026 - 09:25
 
-Buildnumber: 1
-Last update-date: 2026-12-09
+Buildnumber: 2
+Last update-date: 2026-12-28
 -->
 
 # Energy contract — how the logger prices your energy
@@ -173,7 +173,8 @@ Beyond the rates, a revision can carry charge lines (`[Charge.<id>]`):
   channel's quantity.
 - **recurring** — a fixed amount per period (the network fee is the
   classic example), prorated over the period: by elapsed time, by
-  calendar days or by complete billing periods.
+  calendar days or by complete billing periods. Periods are local
+  calendar days, months and years.
 - **levy** — a percentage on a taxed subtotal.
 - **adjustment** — an invoice line (discount, advance); it belongs to
   the invoice and stays out of the running totals.

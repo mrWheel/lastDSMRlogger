@@ -1,8 +1,8 @@
 <!--
-fileVersion: [3] - 09-12-2026 - 09:30
+fileVersion: [4] - 28-12-2026 - 09:25
 
-Buildnumber: 3
-Last update-date: 2026-12-09
+Buildnumber: 4
+Last update-date: 2026-12-28
 -->
 
 # Energiecontract — hoe de logger jouw energie waardeert
@@ -187,7 +187,8 @@ Naast de tarieven kan een revision kostenposten dragen
   hoeveelheid van het kanaal komt.
 - **recurring** — een vast bedrag per periode (netkosten is het
   klassieke voorbeeld), uitgesplitst over de periode: op verstreken tijd,
-  op kalenderdagen of op volledige factuurperioden.
+  op kalenderdagen of op volledige factuurperioden. De perioden zijn
+  lokale kalenderdagen, -maanden en -jaren.
 - **levy** — een heffing in procenten over een belast tussensom.
 - **adjustment** — een factuurpost (korting, vooruitbetaling); die hoort
   bij de factuur en blijft buiten de lopende totalen.
