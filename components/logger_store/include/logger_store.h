@@ -413,7 +413,7 @@ typedef enum
 typedef struct
 {
   uint32_t rowsRead;       //-- data lines seen after the header line
-  uint32_t rowsRejected;   //-- lines without a usable period key
+  uint32_t rowsRejected;   //-- malformed data lines (bad key, number or width)
   uint32_t bucketsWritten; //-- edits the ring file accepted (insert or update)
   uint32_t bucketsRefused; //-- edits the ring file refused (e.g. out of window)
   char firstError[96];     //-- first refusal or failure, empty when none
@@ -433,13 +433,16 @@ typedef struct
 //-- Legacy OBIS cumulative files remain supported as a migration path. The
 //-- amount rubrics ti, te, tg and nc are unchanged; blank amounts are valued
 //-- from the entered consumption with the stored manual rates, and blank nc
-//-- uses the prorated monthly network amount. Unknown columns are skipped.
-//-- MERGE backfills the retained window, OVERWRITE replaces the ring, and
-//-- UPDATE only revises stored periods. The import is written to a candidate
-//-- ring and published in one swap: a storage failure, a rejected or refused
-//-- row in OVERWRITE, or nothing but refusals leaves the live ring untouched
-//-- and returns an error. So does an import without a valid data line in
-//-- OVERWRITE.
+//-- uses the prorated monthly network amount. Unknown or mixed column mappings
+//-- are refused; the header rubric and every data key must match the selected
+//-- ring. All five quantity columns must be present exactly once.
+//-- MERGE backfills only missing periods and leaves existing periods unchanged;
+//-- OVERWRITE replaces the ring, and UPDATE only revises stored periods. The
+//-- import is written to a candidate ring and published in one swap. Malformed
+//-- CSV, duplicate periods and invalid numbers are rejected before the first
+//-- write. A storage failure, a rejected or refused row in OVERWRITE, or
+//-- nothing but refusals leaves the live ring untouched and returns an error.
+//-- So does an import without a valid data line in OVERWRITE.
 //-- A ringfile JSON document is validated in full and its cumulative readings
 //-- and stored amounts are written directly, without the CSV telegram anchor.
 //-- The path is relative to the LittleFS mount point and may not climb out of
@@ -479,19 +482,20 @@ esp_err_t loggerStorePopulateRingJsonText(loggerMeterRing_t ring, const char* te
                                           loggerPopulateMode_t mode,
                                           loggerStoreImportResult* result);
 
-//-- Reads only the header line of a volume csv file and reports whether its
-//-- column names are the standard ones: the first column names the period key
-//-- ("YYMMDDHH", "YYMMDD" or "YYMM") and every other non-empty column names a
-//-- known value column (the English consumption names or the legacy OBIS
-//-- counter codes, plus ti, te, tg and nc, case-insensitive, with the optional
-//-- "*255" suffix). *outStandard
-//-- receives the answer; empty columns never make a header non-standard. The
-//-- path rules are those of loggerStorePopulateRing(). Returns
-//-- ESP_ERR_INVALID_ARG for a missing argument or a path that climbs out of
-//-- the volume, ESP_ERR_INVALID_STATE while the volume is not mounted,
-//-- ESP_ERR_NOT_FOUND when the file cannot be opened, ESP_ERR_INVALID_ARG
-//-- when it holds no header line and ESP_OK when the answer was made.
-esp_err_t loggerStoreCsvHeaderStandard(const char* relativePath, bool* outStandard);
+//-- Reads the first header line of a volume csv file and reports whether its
+//-- complete mapping is standard for the selected ring: the key rubric must
+//-- match, all five quantity columns must be present exactly once, and unknown,
+//-- mixed or duplicate mappings are non-standard. *outStandard receives the
+//-- answer; a false answer lets the console offer its explicit positional
+//-- override, which is still validated by the import. Empty columns never make
+//-- a header non-standard by themselves. The path rules are those of
+//-- loggerStorePopulateRing(). Returns ESP_ERR_INVALID_ARG for a missing
+//-- argument, invalid ring or path, a header with NUL/truncation/overflow, or
+//-- no header line; ESP_ERR_INVALID_STATE while the volume is not mounted;
+//-- ESP_ERR_NOT_FOUND when the file cannot be opened; ESP_FAIL on a read error;
+//-- and ESP_OK when the answer was made.
+esp_err_t loggerStoreCsvHeaderStandard(loggerMeterRing_t ring, const char* relativePath,
+                                       bool* outStandard);
 
 //-- --------------------------------------------------------------------------
 //-- Csv export (ring2csv)

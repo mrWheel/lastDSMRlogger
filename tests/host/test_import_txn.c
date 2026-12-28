@@ -140,11 +140,13 @@ static esp_err_t import(loggerPopulateMode_t mode, const int* hours, int count,
   {
     const loggerMeterRecord record = {.gasDeliveredM3 = (float)(100 + hours[index])};
 
-    if (loggerStoreCandidateWrite(&candidate, stamp(hours[index]), &record) == ESP_OK)
+    const esp_err_t edited = loggerStoreCandidateWrite(&candidate, stamp(hours[index]), &record);
+
+    if (edited == ESP_OK)
     {
       result->bucketsWritten++;
     }
-    else
+    else if (edited != RING_FILE_STORE_ERR_DUPLICATE_KEY)
     {
       result->bucketsRefused++;
     }
@@ -197,7 +199,15 @@ int main(void)
 
   freshLive();
   assert(import(LOGGER_POPULATE_MERGE, backfill, 2, &result) == ESP_OK);
-  expect("9=109 10=10 11=111 12=12 ");
+  expect("9=109 10=10 11=11 12=12 ");
+
+  //-- Merge is backfill only: an existing period is left untouched, not edited.
+  freshLive();
+  const int existing[] = {11};
+  assert(import(LOGGER_POPULATE_MERGE, existing, 1, &result) == ESP_OK);
+  expect("10=10 11=11 12=12 ");
+  assert(result.bucketsWritten == 0u);
+  assert(result.bucketsRefused == 0u);
 
   //-- One refused row: an overwrite changes nothing, a merge keeps the rest.
   freshLive();

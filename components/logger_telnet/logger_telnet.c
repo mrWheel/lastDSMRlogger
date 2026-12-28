@@ -148,9 +148,9 @@ static const char* tag = "loggerTelnet";
   "input file on LittleFS (e.g. RINGmonths.csv or RINGmonths.json, "                               \
   "empty line cancels): "
 
-//-- Question the populate command asks when the column names of the chosen
-//-- csv file are not the standard consumption ones; y/yes takes the columns in the
-//-- ring's own order, anything else (empty line included) cancels.
+//-- Question the populate command asks when the column mapping is not standard
+//-- for the selected ring; y/yes takes the columns in the ring's own order,
+//-- anything else (empty line included) cancels.
 #define TELNET_POPULATE_COLUMN_QUESTION                                                            \
   "Import file column names are not standard - Continue (N/y)? "
 
@@ -178,8 +178,8 @@ static bool populateAwaitingFile = false;
 static loggerMeterRing_t populateRing = LOGGER_RING_HOURS;
 static loggerPopulateMode_t populateMode = LOGGER_POPULATE_MERGE;
 
-//-- Second populate question: a file whose column names are not the standard
-//-- OBIS ones asks a Continue (N/y) before anything is imported; while the
+//-- Second populate question: a file whose header mapping is not standard for
+//-- the selected ring asks a Continue (N/y) before anything is imported; while the
 //-- answer is pending the next line typed is it (y/yes imports the columns in
 //-- the ring's own order, anything else cancels), populatePendingFile keeps
 //-- the file the answer belongs to.
@@ -2116,7 +2116,7 @@ static void startPopulate(int fd, const char* fileName)
 {
   bool standard = true;
 
-  if ((loggerStoreCsvHeaderStandard(fileName, &standard) == ESP_OK) && !standard)
+  if ((loggerStoreCsvHeaderStandard(populateRing, fileName, &standard) == ESP_OK) && !standard)
   {
     populateAwaitingColumnConfirm = true;
     snprintf(populatePendingFile, sizeof populatePendingFile, "%s", fileName);
