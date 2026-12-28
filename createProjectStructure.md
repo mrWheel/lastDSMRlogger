@@ -1,8 +1,8 @@
 <!--
 fileVersion: [2] - 10-12-2026 - 14:35
 
-Buildnumber: 1
-Last update-date: 2026-12-10
+Buildnumber: 2
+Last update-date: 2026-12-28
 -->
 # createProjectStructure.py
 
@@ -13,7 +13,7 @@ Last update-date: 2026-12-10
 - build a project and collect artifacts for deployment, or
 - validate an existing local `projects/` tree and sync it to AWS with `rsync`.
 
-The script version currently reported in source is `v2.9 (2026-11-05)`.
+The script version currently reported in source is `v2.11 (2026-12-28)`.
 
 ## Supported project types
 
@@ -215,6 +215,10 @@ For ESP-IDF builds, the script reads `build/flasher_args.json` and copies all fl
 - other paths are mapped to `firmware.bin` when appropriate
 
 It also adds an optional filesystem image when one is found in the build directory and a partition offset is available. Besides the filename patterns (`*littlefs*.bin`, `*spiffs*.bin`, `*fatfs*.bin`), the script also resolves filesystem images through the partition table: a partition with a littlefs/spiffs/fatfs subtype is looked up as `<partition-label>.bin` in the build directory. This covers images built without `FLASH_IN_PROJECT`, which never appear in `flasher_args.json` (for example `storage.bin`); they are renamed to `LittleFS.bin` and flashed at their own partition offset.
+
+## ELF archive
+
+After an ESP-IDF build the script copies the `.elf` to `elfArchive/<version>/` in the project root. A core dump only decodes with the ELF of the exact build that crashed. The archive is outside `projects/`, so it is never synced to the web server; keep it (or copy it somewhere safe) for every released version.
 
 ## Build log generation
 

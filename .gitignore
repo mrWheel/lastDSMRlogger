@@ -13,6 +13,12 @@ sdkconfig.old
 !/projects/project.json
 !/projects/*.png
 
+# ELF files per release, needed to decode core dumps
+/elfArchive/
+
+# Core dumps hold RAM contents, credentials included
+coredump*.bin
+
 # ESP-IDF and local tooling
 .espressif/
 .vscode/.cache/

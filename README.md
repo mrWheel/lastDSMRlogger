@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 122
+Buildnumber: 123
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-28
@@ -128,8 +128,8 @@ idf.py -p PORT flash monitor
 
 ### OTA firmware upload over the local network
 
-The partition table carries two app slots (`ota_0` and `ota_1`, 3 MiB
-each, against the current ~1.6 MiB image: 47% free), so a new firmware can
+The partition table carries two app slots (`ota_0` 0x3D0000 and `ota_1`
+0x3C0000 bytes, against the current ~2.7 MB image: about 30% free), so a new firmware can
 be pushed over the network without opening the enclosure. Once the station
 has an address the device opens a TCP listener (default port 3232, through
 the registry component `mrwheel/ota_upload`) and advertises it as
@@ -159,6 +159,49 @@ leaves the running firmware bootable.
 
 The protocol is unencrypted and unauthenticated: keep the OTA port on a
 trusted local network only.
+
+### Crash dumps
+
+A panic (bad memory access, failed assert, `abort()`, stack overflow,
+interrupt watchdog) writes a core dump in ELF format into the 64 KiB
+`coredump` partition. The newest crash replaces the older dump. A task
+watchdog warning does not panic and therefore leaves no dump.
+
+**Devices installed before this release need one flash over USB** (`idf.py
+-p PORT flash`, or the web flasher with *Flash Firmware* on and both
+*Filesystem* and *Erase all flash* off): an OTA push never changes the
+partition table. Settings and the storage volume keep their place. Until
+then the firmware runs as before and reports `core dump : no partition`.
+
+A stack overflow that jumps far past its stack can damage memory before the
+guard catches it; such a crash may leave no dump (the event log then says
+`crash left no new dump`, or only shows the restart).
+
+After a crash:
+
+- the event log (`events`, the Events view, `GET /api/v3/events`) carries the
+  crashed task, the panic text or exception cause, the program counter, the
+  backtrace addresses and the leading part of the ELF hash of the build. No
+  memory contents, so no passwords, go into these records;
+- `status` and the Status view report that a dump is stored;
+- the dump itself is served by `GET /api/v3/coredump`.
+
+**The dump holds RAM, so it can contain the Wi-Fi and MQTT passwords**, and
+it is served without authentication, like the OTA port and the SMB share:
+trusted local network only, and do not attach a dump to a public issue.
+
+Decode it with the `.elf` of the exact build that crashed:
+
+```
+curl -o coredump.bin http://<hostname>.local/api/v3/coredump
+esp-coredump info_corefile --core coredump.bin --core-format raw path/to/lastDSMRlogger.elf
+```
+
+`createProjectStructure.py` keeps the ELF of every release in
+`elfArchive/<version>/`; for a development build keep
+`build/lastDSMRlogger.elf` next to the image you flashed. The event record
+`elf <hash> (this build)` / `(other build)` tells whether the running build is
+the one that crashed.
 
 ## 3. Dependencies and pinned revisions
 

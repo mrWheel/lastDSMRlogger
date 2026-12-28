@@ -79,6 +79,7 @@
 #include "freertos/task.h"
 #include "logger_contract.h"
 #include "logger_control.h"
+#include "logger_coredump.h"
 #include "logger_events.h"
 #include "logger_mqtt.h"
 #include "logger_receiver.h"
@@ -890,6 +891,24 @@ static void printStatus(int fd, char* arguments)
   //-- watchdog reason, a restart command or OTA update as SW).
   telnetPrintf(fd, "boot count   : %u (since zerocounters)\r\n", (unsigned)bootCountGet());
   telnetPrintf(fd, "last reset   : %s\r\n", resetReasonName(bootResetReasonGet()));
+
+  //-- A stored crash dump; its summary stands in the event log (issue #167).
+  loggerCoredumpInfo dump;
+  loggerCoredumpGetInfo(&dump);
+
+  if (!dump.partitionPresent)
+  {
+    telnetPrintf(fd, "core dump    : no partition (flash once over USB)\r\n");
+  }
+  else if (!dump.present)
+  {
+    telnetPrintf(fd, "core dump    : none\r\n");
+  }
+  else
+  {
+    telnetPrintf(fd, "core dump    : %" PRIu32 " bytes, task %s, %s (/api/v3/coredump)\r\n",
+                 dump.sizeBytes, dump.task, dump.runningBuild ? "this build" : "other build");
+  }
 
   if (status.hasLastAccepted)
   {
