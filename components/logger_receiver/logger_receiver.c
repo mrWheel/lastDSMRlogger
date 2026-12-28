@@ -1330,9 +1330,9 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
     memset(stagingRecord, 0, sizeof *stagingRecord);
     stagingRecord->meta.receivedUptimeMs = result->receiveTimeMs;
     stagingRecord->meta.crcVerified = (result->crcStatus == DSMR_CRC_STATUS_VERIFIED);
-    copyBounded(stagingRecord->meta.profileId, sizeof *stagingRecord->meta.profileId,
+    copyBounded(stagingRecord->meta.profileId, sizeof stagingRecord->meta.profileId,
                 (result->profileId != NULL) ? result->profileId : "");
-    copyBounded(stagingRecord->meta.reportedVersion, sizeof *stagingRecord->meta.reportedVersion,
+    copyBounded(stagingRecord->meta.reportedVersion, sizeof stagingRecord->meta.reportedVersion,
                 (result->reportedVersion != NULL) ? result->reportedVersion : "");
 
     //-- The exact accepted frame: header, body, trailer bytes and every
@@ -1452,7 +1452,7 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
         char note[48];
         snprintf(note, sizeof note, "missing published device type on channel %u",
                  (unsigned)channel);
-        appendNote(stagingRecord->meta.notes, sizeof *stagingRecord->meta.notes, note);
+        appendNote(stagingRecord->meta.notes, sizeof stagingRecord->meta.notes, note);
       }
     }
 
