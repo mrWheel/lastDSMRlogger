@@ -32,7 +32,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -428,16 +427,6 @@ static esp_err_t startClient(const MqttSettings* source)
   esp_mqtt_client_config_t config;
   memset(&config, 0, sizeof config);
   config.broker.address.uri = uri;
-  //-- mqtts:// and wss:// verify the broker against the public CA bundle.
-  config.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
-
-  //-- A port in the URI wins. Without one the configured port applies, except
-  //-- the plain-MQTT default: then the scheme picks its own (mqtts: 8883).
-  if ((strstr(source->broker, "://") != NULL) &&
-      (source->port != LOGGER_SETTINGS_MQTT_PORT_DEFAULT))
-  {
-    config.broker.address.port = source->port;
-  }
   config.credentials.username = (source->user[0] != '\0') ? source->user : NULL;
   config.credentials.authentication.password = (source->user[0] != '\0') ? source->password : NULL;
 
