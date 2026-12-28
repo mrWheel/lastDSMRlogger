@@ -3,7 +3,7 @@ lastDSMRlogger — Project Specification
 <!--
 fileVersion: [116] - 28-12-2026 - 11:37
 
-Buildnumber: 144
+Buildnumber: 145
 Last update-date: 2026-12-28
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
@@ -162,6 +162,7 @@ The Wi-Fi link is essential to the product: it is the route to the SPA, the API,
 6. Idempotent service re-arm. Every network-dependent service (SNTP once per boot, hostname and mDNS announcement, fixed-IP pin, MQTT network gate, SPA server, telnet console, SMB share, OTA upload listener) is armed through the same regular startup path on the first join and on every recovery, and each owner guards itself so duplicate signals cannot create duplicate sessions or listeners. Client sessions go down with the link and are re-armed when the address returns. A fixed-IP session first returns to DHCP on link loss so the next lease supplies the current network part; services wait until the address and selected fixed/DHCP mode agree.
 7. Escalation and observation. When attempts keep failing while the retry policy itself runs healthy, the manager escalates with a rate-limited adapter restart (at most one per 10 minutes) run through the connection manager and logged. State transitions, disconnect reasons, retry phases and attempt numbers are logged; credentials and tokens stay out of the log. A periodic reconciliation compares the manager's picture with the driver and netif state so a lost event cannot stall recovery.
 8. Provisioning stays provisioning. Saved credentials are retained during runtime outages; the captive portal remains the path for setup and reconfiguration, and the manager keeps its reconnect actions disabled while the portal owns the station. A boot while the access point is unavailable therefore ends in the portal and the portal is the path back to the stored network. A setup completed through the portal stores the credentials, joins the network and then restarts the device into the regular boot path (the ring files synchronise first, and a short pause lets the joined SSID and IP be read on the panel); the serial monitor states the portal at warning level, visible under the quiet default, so a fresh device makes its setup state clear without the panel.
+9. Access point choice. When several access points share the stored SSID the station shall scan all channels, join the strongest and retry it before moving to a weaker one.
 
 15. Supplier tools
 

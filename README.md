@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 121
+Buildnumber: 122
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-28
@@ -281,6 +281,9 @@ With stored credentials the device connects directly and never opens the
 portal. P1 reception keeps running while Wi-Fi is disconnected; after a
 reconnect the web interface is reachable again without a reboot. To
 re-provision, erase NVS: `idf.py -p PORT erase-flash` before flashing.
+
+With several access points under one name the logger scans all channels, joins
+the strongest one and retries it a few times before it tries a weaker one.
 
 ### 5.1 Keeping the connection up
 
