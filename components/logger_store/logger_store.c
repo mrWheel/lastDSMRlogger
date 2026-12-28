@@ -1654,9 +1654,9 @@ static uint32_t editorChecksum(const MeterRingEntry* entry)
 //-- The editor walk of one ring: the retained records in the ring's own
 //-- bucket order, newest first, the staging buffer included. Unlike the
 //-- console walk it never filters on a decreasing key (a corrupt key must
-//-- stay visible, it is what the repair is for) — deduplication of the
-//-- records a concurrent snapshot re-hands after an iterator invalidation
-//-- runs on physical slots, which stay stable regardless of the keys.
+//-- stay visible, it is what the repair is for). One uninterrupted walk hands
+//-- out every record once, staged ones included, so a walk that a write
+//-- invalidates starts over instead of merging two passes.
 static esp_err_t editorWalkRing(loggerMeterRing_t ring, MeterRingEntry* entries, bool* outStaged,
                                 uint32_t maxEntries, uint32_t* outCount, uint32_t* outCapacity)
 {
@@ -1680,10 +1680,6 @@ static esp_err_t editorWalkRing(loggerMeterRing_t ring, MeterRingEntry* entries,
   }
 
   const uint32_t capacity = (*outCapacity > 0u) ? *outCapacity : active->maxRecords;
-  bool seen[EDITOR_MAX_ENTRIES + 2u];
-  bool seenStaged = false;
-  memset(seen, 0, sizeof seen);
-
   MeterRingEntry entry;
   ringFileIterator_t iterator;
   memset(&entry, 0, sizeof entry);
@@ -1695,49 +1691,23 @@ static esp_err_t editorWalkRing(loggerMeterRing_t ring, MeterRingEntry* entries,
   while (result == ESP_OK)
   {
     uint32_t slot = 0u;
-    bool staged = false;
+    bool staged = (ringFileIteratorGetSlot(handle, &iterator, &slot) == ESP_OK) &&
+                  (slot == RING_FILE_SLOT_STAGED);
 
-    if (ringFileIteratorGetSlot(handle, &iterator, &slot) == ESP_OK)
+    if (*outCount >= maxEntries)
     {
-      staged = (slot == RING_FILE_SLOT_STAGED);
-    }
-    else
-    {
-      slot = capacity; //-- unknown slot: only ever emitted once
+      LOGGER_LOGW(tag, "%s editor walk truncated at %" PRIu32 " records", active->name, *outCount);
+      break;
     }
 
-    const bool fresh =
-        staged ? !seenStaged : ((slot < (sizeof seen / sizeof seen[0])) && !seen[slot]);
+    entries[*outCount] = entry;
 
-    if (fresh)
+    if (outStaged != NULL)
     {
-      if (staged)
-      {
-        seenStaged = true;
-      }
-      else if (slot < (sizeof seen / sizeof seen[0]))
-      {
-        seen[slot] = true;
-      }
-
-      if (*outCount < maxEntries)
-      {
-        entries[*outCount] = entry;
-
-        if (outStaged != NULL)
-        {
-          outStaged[*outCount] = staged;
-        }
-
-        (*outCount)++;
-      }
-      else
-      {
-        LOGGER_LOGW(tag, "%s editor walk truncated at %" PRIu32 " records", active->name,
-                    *outCount);
-        break;
-      }
+      outStaged[*outCount] = staged;
     }
+
+    (*outCount)++;
 
     steps++;
 
@@ -1753,6 +1723,7 @@ static esp_err_t editorWalkRing(loggerMeterRing_t ring, MeterRingEntry* entries,
 
     if (result == RING_FILE_STORE_ERR_ITER_INVALIDATED)
     {
+      *outCount = 0u;
       result = ringFileIteratorBegin(handle, &iterator, RING_FILE_ITER_NEWEST, NULL, &entry);
     }
   }
