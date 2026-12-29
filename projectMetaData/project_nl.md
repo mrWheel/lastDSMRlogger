@@ -65,7 +65,7 @@ De firmware draait op elk ESP32-S3 N8R8-bord. Voor de beste gebruikservaring geb
 
 ## Kenmerken
 
-- P1-ontvangst via [parserDSMR](https://github.com/mrWheel/parserDSMR) met CRC- en profielvalidatie per frame, eerlijke tellers en UART0-TX-forwarding
+- P1-ontvangst via [parserDSMR](https://willem.aandewiel.nl/index.php/2026/12/22/universele-parser-voor-de-slimme-meter/) met CRC- en profielvalidatie per frame, eerlijke tellers en UART0-TX-forwarding
 - Single-page webapp waarmee van alles opgevraagd en ingesteld kan worden, inclusief transactionele historieditor
 - Meter-rings op LittleFS (49 uur / 32 dagen / 25 maanden) met csv-import/-export en SMB-share
 - Dynamische tarieven via MQTT (retained QoS 1) of HTTP POST, met tijdsgewogen uur-/dag-/maandgemiddelden

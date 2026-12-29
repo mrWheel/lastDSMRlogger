@@ -67,7 +67,7 @@ The firmware runs on any ESP32-S3 N8R8 board. For the best experience, use the
 
 ## Features
 
-- P1 reception via [parserDSMR](https://github.com/mrWheel/parserDSMR) with per-frame CRC and profile validation, honest counters and UART0 TX forwarding
+- P1 reception via [parserDSMR](https://willem.aandewiel.nl/index.php/2026/12/23/a-universal-parser-for-smart-meter/) with per-frame CRC and profile validation, honest counters and UART0 TX forwarding
 - Single-page web app with which everything can be queried and configured, including a transactional history editor
 - Meter rings on LittleFS (73 hours / 47 days / 37 months) with csv import/export and SMB share
 - Dynamic tariffs via MQTT (retained QoS 1) or HTTP POST, with time-weighted hour/day/month averages
