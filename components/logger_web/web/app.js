@@ -178,6 +178,7 @@ function bindElements()
                "inpRfsSyncHours", "rfsWearEstimateHours",
                "inpRfsSyncDays", "rfsWearEstimateDays",
                "inpRfsSyncMonths", "rfsWearEstimateMonths", "inpDynamicTariffs",
+               "inpSaveCoredump",
                "dynOffLabel", "dynOnLabel",
                "inpTariff1", "inpTariff2", "inpTariff1Export", "inpTariff2Export",
                "inpTariffGas", "inpNetworkCosts",
@@ -2828,6 +2829,8 @@ function renderSettings(message)
   el.displayBoardToggle.checked = !!(settings && (settings.displayEnabled === false));
   updateBoardModeLabels();
 
+  el.inpSaveCoredump.checked = !!(settings && settings.saveCoredump);
+
   // The display rotation switch maps to the stored displayFlipped flag:
   // normal is the assembled landscape, upside down turns it 180 degrees.
   el.displayRotationToggle.checked = !!(settings && settings.displayFlipped);
@@ -3145,6 +3148,7 @@ function saveSettings(event)
                "&tariffGas=" + encodeURIComponent(tariffGas) +
                "&networkCosts=" + encodeURIComponent(networkCosts) +
                "&dynamicTariffs=" + dynamicTariffs +
+               "&saveCoredump=" + (el.inpSaveCoredump.checked ? "1" : "0") +
                scheduleBody;
 
   wsSend(body);

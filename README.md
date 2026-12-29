@@ -2,10 +2,10 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 124
+Buildnumber: 125
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
-Last update-date: 2026-12-28
+Last update-date: 2026-12-29
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -189,6 +189,34 @@ After a crash:
 **The dump holds RAM, so it can contain the Wi-Fi and MQTT passwords**, and
 it is served without authentication, like the OTA port and the SMB share:
 trusted local network only, and do not attach a dump to a public issue.
+
+#### Crash files on the storage volume
+
+A new dump is also written as readable text in the root of the volume, so it
+can be fetched over the SMB share or read with `filesystem show`:
+
+|File              |Contents                  |
+|------------------|--------------------------|
+|`crashLog.txt`    |the newest crash          |
+|`crashLog-1.txt`  |the crash before that     |
+|`crashLog-2.txt`  |the oldest one kept       |
+
+A log names the crashed task, the panic text or exception cause, the program
+counter and backtrace, the ELF hash and firmware version, the reset reason,
+the date it was recorded and the last 20 events from before the crash. It holds
+no memory contents. A crash that left no new dump writes no log; a crash loop
+can fill all three with the same fault.
+
+**Settings → Coredump → Save last coredump** (off by default) also keeps the
+newest raw dump as `coredump.bin`; switching it off deletes the file. The file
+takes up to 64 KiB of the 256 KiB volume and is left out when that would leave
+less than 32 KiB free. **It can contain the Wi-Fi and MQTT passwords and the
+SMB share is open to guests.** The telnet settings ini carries the switch as
+`saveLastCoredump` in `[coredump]`.
+
+The blob of stored settings grew with this switch. Firmware from before it,
+installed again, does not accept the newer blob and waits for a new
+configuration: run `settings save` first if you may go back.
 
 Decode it with the `.elf` of the exact build that crashed:
 

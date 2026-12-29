@@ -382,6 +382,18 @@ typedef struct
   uint16_t rfsSyncHoursMinutes;
   uint16_t rfsSyncDaysMinutes;
   uint16_t rfsSyncMonthsMinutes;
+
+  //-- ------------------------------------------------------------------------
+  //-- Core dump file (appended with the tenth version 5 extension; older
+  //-- blobs leave it off)
+  //-- ------------------------------------------------------------------------
+
+  //-- True keeps the newest core dump as coredump.bin on the storage volume.
+  bool saveCoredump;
+
+  //-- Explicit filler so the blob size grows with the flag (see
+  //-- displayModePadding).
+  uint8_t saveCoredumpPadding[7];
 } loggerSettingsConfig;
 
 //-- Loads the stored configuration and validates it. Returns ESP_ERR_NOT_FOUND

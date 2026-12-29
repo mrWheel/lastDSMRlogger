@@ -69,6 +69,13 @@ typedef bool (*loggerEventsRecordVisitor)(uint64_t timeStamp, const char* subsys
 esp_err_t loggerEventsListRecords(bool newestFirst, loggerEventsRecordVisitor visitor,
                                   void* userData);
 
+//-- Newest events kept aside as they stood before this boot wrote any.
+#define LOGGER_EVENTS_PREVIOUS_BOOT_COUNT 20u
+
+//-- Visits those events, oldest first. ESP_ERR_INVALID_STATE until the ring
+//-- has been loaded after boot.
+esp_err_t loggerEventsListPreviousBoot(loggerEventsRecordVisitor visitor, void* userData);
+
 //-- Records one serious event. The subsystem names where it took place
 //-- (at most 11 characters plus the terminator, e.g. "wifi", "mqtt", "web",
 //-- "telnet", "system", "receiver", "littlefs"); the format text is the

@@ -525,6 +525,14 @@ fieldset.iosGroup legend
   border-bottom: none;
 }
 
+.settingsNote
+{
+  margin: 0;
+  padding: 4px 14px 11px;
+  font-size: 0.85rem;
+  color: var(--secondary);
+}
+
 .iosRow > label
 {
   flex: none;

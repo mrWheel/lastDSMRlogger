@@ -48,6 +48,7 @@
           <label><input type="radio" name="settingsSection" value="store"> Store</label>
           <label><input type="radio" name="settingsSection" value="tariffs"> Tariffs</label>
           <label><input type="radio" name="settingsSection" value="contract"> Contract</label>
+          <label><input type="radio" name="settingsSection" value="coredump"> Coredump</label>
         </div>
 
         <!-- P1 port: the receive path — data source, the two polarities,
@@ -240,6 +241,17 @@
               <input id="inpRfsSyncMonths" type="number" min="1" max="1440" step="1" value="360" inputmode="numeric">
               <span id="rfsWearEstimateMonths" class="wearEstimate"></span>
             </div>
+          </fieldset>
+        </div>
+
+        <div class="settingsGroup" data-group="coredump" hidden>
+          <fieldset class="iosGroup">
+            <legend>Coredump</legend>
+            <div class="iosRow">
+              <label for="inpSaveCoredump">Save last coredump</label>
+              <input id="inpSaveCoredump" type="checkbox">
+            </div>
+            <p class="settingsNote">coredump.bin can contain the Wi-Fi and MQTT passwords and is readable over the network share.</p>
           </fieldset>
         </div>
 

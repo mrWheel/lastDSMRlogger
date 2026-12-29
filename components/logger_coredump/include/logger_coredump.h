@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_coredump.h - core dump of the last crash, kept in flash
-//-- Date: 2026-12-28 · Build: 1
+//-- Date: 2026-12-29 · Build: 2
 //--
 //-- ESP-IDF writes a core dump into the "coredump" partition when the
 //-- firmware panics. This component reads what is there: it summarises the
@@ -36,7 +36,13 @@ typedef struct
 //-- Reads the stored dump once. Call from app_main after NVS and the event
 //-- log are up: a dump not reported before is written into events.rfs; a
 //-- crash that left no new dump is recorded as such.
-void loggerCoredumpStart(void);
+//-- A new dump is also written to crashLog.txt on the storage volume, once
+//-- that is mounted. The two texts must stay valid for the whole run.
+void loggerCoredumpStart(const char* firmwareVersion, const char* resetReason);
+
+//-- The "Save last coredump" setting: keeps coredump.bin on the storage
+//-- volume, or removes it. Safe to call before the start call.
+void loggerCoredumpSetSaveDump(bool enabled);
 
 //-- The facts read at boot.
 void loggerCoredumpGetInfo(loggerCoredumpInfo* out);

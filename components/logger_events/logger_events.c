@@ -137,6 +137,11 @@ static uint32_t s_mirrorCount;
 static bool s_mirrorReady;
 static SemaphoreHandle_t s_mirrorMutex;
 
+//-- The tail of the ring as loaded, before this boot added anything.
+static loggerEventFullRecord* s_previous; //-- in PSRAM, like the mirror
+static uint32_t s_previousCount;
+static volatile bool s_previousReady;
+
 //-- Yield this often during the one load walk.
 #define EVENTS_LOAD_YIELD_RECORDS 4u
 
@@ -491,6 +496,16 @@ static bool openEventsRing(void)
 
   loadMirror();
 
+  if (!s_previousReady && (s_previous != NULL))
+  {
+    s_previousCount = (s_mirrorCount < LOGGER_EVENTS_PREVIOUS_BOOT_COUNT)
+                          ? s_mirrorCount
+                          : LOGGER_EVENTS_PREVIOUS_BOOT_COUNT;
+    memcpy(s_previous, &s_mirror[s_mirrorCount - s_previousCount],
+           (size_t)s_previousCount * sizeof *s_previous);
+    s_previousReady = true;
+  }
+
   s_lastOpenError = ESP_OK;
   LOGGER_LOGI(tag, "event ring ready: %" PRIu32 " of %" PRIu32 " records retained", info.count,
               info.capacity);
@@ -666,6 +681,7 @@ esp_err_t loggerEventsStart(void)
   s_flushMutex = xSemaphoreCreateMutex();
   s_mirrorMutex = xSemaphoreCreateMutex();
   s_mirror = allocateRecords(EVENTS_RING_CAPACITY);
+  s_previous = allocateRecords(LOGGER_EVENTS_PREVIOUS_BOOT_COUNT);
 
   if ((s_queue == NULL) || (s_flushDone == NULL) || (s_flushMutex == NULL) ||
       (s_mirrorMutex == NULL) || (s_mirror == NULL))
@@ -816,6 +832,31 @@ esp_err_t loggerEventsListRecords(bool newestFirst, loggerEventsRecordVisitor vi
   }
 
   free(copy);
+  return ESP_OK;
+}
+
+esp_err_t loggerEventsListPreviousBoot(loggerEventsRecordVisitor visitor, void* userData)
+{
+  if (visitor == NULL)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (!s_previousReady)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  for (uint32_t index = 0u; index < s_previousCount; index++)
+  {
+    const loggerEventFullRecord* entry = &s_previous[index];
+
+    if (!visitor(entry->keys.timeStamp, entry->event.subsystem, entry->event.reason, userData))
+    {
+      break;
+    }
+  }
+
   return ESP_OK;
 }
 
