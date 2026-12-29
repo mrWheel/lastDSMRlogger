@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.5.3";
+static const char* PROG_VERSION = "v1.5.4";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -514,6 +514,7 @@ static void onSettingsSaved(const loggerSettingsConfig* config)
   //-- very save's own reply along with every other open connection.
   applyNetworkIdentity(&activeNetworkConfig, stationHasIp, true);
   loggerMqttApplyConfig(config);
+  loggerCoredumpSetSaveDump(config->saveCoredump);
 }
 
 //-- Wall clock: SNTP sets the system clock once the station has joined. The
@@ -805,9 +806,6 @@ static void handleStationUp(void)
   if (!sntpStarted)
   {
     sntpStarted = true;
-    setenv("TZ", LOGGER_TIMEZONE, 1);
-    tzset();
-
     esp_sntp_config_t sntpConfig = ESP_NETIF_SNTP_DEFAULT_CONFIG(SNTP_SERVER);
     sntpConfig.sync_cb = onSntpSynced;
 
@@ -1904,6 +1902,11 @@ void app_main(void)
 
   loggerBoardSetEnabled(true);
 
+  //-- The clock survives a restart, so local time is needed from the first
+  //-- record on, not only once SNTP starts.
+  setenv("TZ", LOGGER_TIMEZONE, 1);
+  tzset();
+
   //-- Start the persistent event writer before the first boot line. The
   //-- writer waits for the store's volume-ready signal, so early boot events
   //-- are queued rather than lost.
@@ -1922,7 +1925,12 @@ void app_main(void)
   }
 
   //-- A stored crash dump is summarised into the event log (issue #167).
-  loggerCoredumpStart();
+  if (haveSettings)
+  {
+    loggerCoredumpSetSaveDump(settings.saveCoredump);
+  }
+
+  loggerCoredumpStart(PROG_VERSION, loggerTelnetResetReasonName((uint32_t)esp_reset_reason()));
 
   //-- The AUX button carries the physical restart gesture (issue #23): the
   //-- board task completes the gesture and calls the callback above.

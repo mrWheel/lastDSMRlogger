@@ -1028,6 +1028,7 @@ static void appendSettingsJson(stringBuilder* sb, const loggerSettingsConfig* co
   sbAppendFmt(sb, ",\"rfsSyncHoursMinutes\":%u", (unsigned)config->rfsSyncHoursMinutes);
   sbAppendFmt(sb, ",\"rfsSyncDaysMinutes\":%u", (unsigned)config->rfsSyncDaysMinutes);
   sbAppendFmt(sb, ",\"rfsSyncMonthsMinutes\":%u", (unsigned)config->rfsSyncMonthsMinutes);
+  sbAppendFmt(sb, ",\"saveCoredump\":%s", config->saveCoredump ? "true" : "false");
   sbAppendFmt(sb, ",\"tariff1ImportPricePerKwh\":%.5f", (double)config->tariff1ImportPricePerKwh);
   sbAppendFmt(sb, ",\"tariff2ImportPricePerKwh\":%.5f", (double)config->tariff2ImportPricePerKwh);
   sbAppendFmt(sb, ",\"tariff1ExportPricePerKwh\":%.5f", (double)config->tariff1ExportPricePerKwh);
@@ -1545,6 +1546,14 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
   if (formGet(body, "txInverted", text, sizeof text))
   {
     candidate.txInverted = (text[0] == '1');
+  }
+
+  //-- Core dump file switch: an absent field keeps the stored choice.
+  candidate.saveCoredump = haveCarried && carried.saveCoredump;
+
+  if (formGet(body, "saveCoredump", text, sizeof text))
+  {
+    candidate.saveCoredump = (text[0] == '1');
   }
 
   //-- Board display mode toggle: 1 drives the piggyback board, 0 selects

@@ -52,6 +52,7 @@ int main(void)
     CHECK_DEFAULT(rfsSyncHoursMinutes, 10)
     CHECK_DEFAULT(rfsSyncDaysMinutes, 60)
     CHECK_DEFAULT(rfsSyncMonthsMinutes, 360)
+    CHECK_DEFAULT(saveCoredump, false)
   }
 
   loggerSettingsConfig untouched;

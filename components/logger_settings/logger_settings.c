@@ -594,8 +594,8 @@ uint8_t loggerSettingsApplyDueTariffSchedules(void)
 //-- the read interval, country and protocol version), the TFT display, the
 //-- M-Bus channels, MQTT publication, the network identity, the meter store
 //-- and the tariffs.
-static const char* const INI_SECTIONS[] = {"p1port",  "display", "mbus",   "mqtt",
-                                           "network", "store",   "tariffs"};
+static const char* const INI_SECTIONS[] = {"p1port",  "display", "mbus",    "mqtt",
+                                           "network", "store",   "tariffs", "coredump"};
 
 //-- True when the (already lower case) name is a section the format carries.
 static bool iniIsKnownSection(const char* section)
@@ -987,6 +987,9 @@ static void writeSettingsIni(IniWriter* writer, const loggerSettingsConfig* conf
   iniWriteNumber(writer, "rfsSyncHoursMinutes", (unsigned long)config->rfsSyncHoursMinutes);
   iniWriteNumber(writer, "rfsSyncDaysMinutes", (unsigned long)config->rfsSyncDaysMinutes);
   iniWriteNumber(writer, "rfsSyncMonthsMinutes", (unsigned long)config->rfsSyncMonthsMinutes);
+
+  iniWriteSection(writer, "coredump");
+  iniWriteText(writer, "saveLastCoredump", config->saveCoredump ? "true" : "false");
 
   iniWriteSection(writer, "tariffs");
   iniWriteText(writer, "dynamicTariffs", config->dynamicTariffsEnabled ? "true" : "false");
@@ -1481,6 +1484,16 @@ static esp_err_t iniApplyValue(loggerSettingsConfig* config, const char* section
 
       *ringSync = (uint16_t)number;
       return ESP_OK;
+    }
+
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  if (strcmp(section, "coredump") == 0)
+  {
+    if (strcasecmp(key, "saveLastCoredump") == 0)
+    {
+      return iniParseBool(value, &config->saveCoredump) ? ESP_OK : ESP_ERR_INVALID_SIZE;
     }
 
     return ESP_ERR_NOT_FOUND;

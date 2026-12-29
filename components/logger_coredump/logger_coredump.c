@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_coredump.c - core dump of the last crash, kept in flash
-//-- Date: 2026-12-28 · Build: 1
+//-- Date: 2026-12-29 · Build: 2
 //-- ==========================================================================
 
 #include <inttypes.h>
@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_app_desc.h"
@@ -21,7 +22,9 @@
 
 #include "logger_control.h"
 #include "logger_coredump.h"
+#include "logger_crashfile.h"
 #include "logger_events.h"
+#include "logger_store.h"
 
 static const char* tag = "coredump";
 
@@ -34,14 +37,35 @@ static const char* tag = "coredump";
 #define FRAMES_PER_RECORD 5u
 #define REASON_RECORDS 3u
 
-#define MARK_TASK_STACK_BYTES 3072
-#define MARK_TASK_PRIORITY 2
+//-- Measured need is about 3 KB; internal RAM is scarce during the boot.
+#define FILE_TASK_STACK_BYTES 4608
+#define FILE_TASK_PRIORITY 2
 #define CLOCK_SYNCED_EPOCH 1700000000
+//-- Longest wait for the volume and the loaded event log, in seconds.
+#define VOLUME_WAIT_SECONDS 60
+
+#define PANIC_TEXT_CHARS 200u
+
+//-- What crashLog.txt says about a new dump, gathered at boot.
+typedef struct
+{
+  const char* firmwareVersion;
+  const char* resetReason;
+  bool haveSummary;
+  char panicText[PANIC_TEXT_CHARS]; //-- system texts only, else empty
+  uint32_t cause;
+  uint32_t pc;
+  uint32_t address;
+  esp_core_dump_bt_info_t backtrace;
+} crashFacts;
 
 static loggerCoredumpInfo s_info;
 static const esp_partition_t* s_partition;
 static uint32_t s_imageOffset; //-- within the partition
 static uint32_t s_imageMark;   //-- checksum tail identifying this dump
+static SemaphoreHandle_t s_fileMutex;
+static volatile bool s_saveDump;      //-- the "Save last coredump" setting
+static volatile bool s_saveDumpKnown; //-- false until a setting was given
 
 static const char* causeName(uint32_t cause)
 {
@@ -100,25 +124,35 @@ static bool reasonIsSystemText(const char* reason)
   return false;
 }
 
+//-- The first line of the panic text when the system composed it, else empty.
+static void readPanicText(char* text, size_t size)
+{
+  if (esp_core_dump_get_panic_reason(text, size) != ESP_OK)
+  {
+    text[0] = '\0';
+    return;
+  }
+
+  text[size - 1u] = '\0';
+
+  if (!reasonIsSystemText(text))
+  {
+    text[0] = '\0';
+    return;
+  }
+
+  text[strcspn(text, "\r\n")] = '\0';
+}
+
 //-- Records the panic text; true for assert and abort, whose exception cause
 //-- is only the trap instruction they stop on.
 static bool logPanicReason(void)
 {
-  char reason[200];
+  char reason[PANIC_TEXT_CHARS];
 
-  if (esp_core_dump_get_panic_reason(reason, sizeof reason) != ESP_OK)
-  {
-    return false;
-  }
+  readPanicText(reason, sizeof reason);
 
-  reason[sizeof reason - 1u] = '\0';
-
-  if (!reasonIsSystemText(reason))
-  {
-    return false;
-  }
-
-  size_t length = strcspn(reason, "\r\n");
+  size_t length = strlen(reason);
 
   for (size_t record = 0u; (record < REASON_RECORDS) && ((record * REASON_CHARS) < length);
        record++)
@@ -176,32 +210,259 @@ static uint32_t reportedMark(void)
   return mark;
 }
 
-//-- Remembers the dump as reported only once its records are durably in the
-//-- ring: a restart before that reports it again.
-static void markTask(void* argument)
+static bool writeEventLine(uint64_t timeStamp, const char* subsystem, const char* reason,
+                           void* userData)
 {
-  (void)argument;
+  char digits[15];
+  snprintf(digits, sizeof digits, "%014" PRIu64, timeStamp);
+  fprintf((FILE*)userData, "  %.4s-%.2s-%.2s %.2s:%.2s:%.2s %-11s %s\n", digits, digits + 4,
+          digits + 6, digits + 8, digits + 10, digits + 12, subsystem, reason);
+  return true;
+}
 
-  while (time(NULL) < (time_t)CLOCK_SYNCED_EPOCH)
+static bool skipEvent(uint64_t timeStamp, const char* subsystem, const char* reason, void* userData)
+{
+  (void)timeStamp;
+  (void)subsystem;
+  (void)reason;
+  (void)userData;
+  return false;
+}
+
+static void writeLogBody(FILE* file, const crashFacts* facts)
+{
+  fprintf(file, "lastDSMRlogger crash log\n");
+  crashFileWriteDumpId(file, s_imageMark, s_info.sizeBytes);
+  fprintf(file, "running firmware: %s\n", facts->firmwareVersion);
+  fprintf(file, "reset reason of this boot: %s\n", facts->resetReason);
+
+  if (!facts->haveSummary)
   {
+    fprintf(file, "the dump has no readable summary\n");
+  }
+  else
+  {
+    fprintf(file, "elf sha256: %s%s\n", s_info.elfSha,
+            s_info.runningBuild ? " (this build)" : " (other build)");
+    fprintf(file, "task: %s\n", s_info.task);
+
+    if (facts->panicText[0] != '\0')
+    {
+      fprintf(file, "panic: %s\n", facts->panicText);
+    }
+
+    fprintf(file, "cause: %" PRIu32 " %s\n", facts->cause, causeName(facts->cause));
+    fprintf(file, "pc: 0x%08" PRIx32 "  fault address: 0x%08" PRIx32 "\n", facts->pc,
+            facts->address);
+
+    uint32_t depth = facts->backtrace.depth;
+
+    if (depth > (sizeof facts->backtrace.bt / sizeof facts->backtrace.bt[0]))
+    {
+      depth = sizeof facts->backtrace.bt / sizeof facts->backtrace.bt[0];
+    }
+
+    fprintf(file, "backtrace%s:", facts->backtrace.corrupted ? " (corrupted)" : "");
+
+    for (uint32_t index = 0u; index < depth; index++)
+    {
+      fprintf(file, " 0x%08" PRIx32, facts->backtrace.bt[index]);
+    }
+
+    fprintf(file, "\ndecode with the .elf of this build:\n"
+                  "  xtensa-esp32s3-elf-addr2line -pfiaC -e lastDSMRlogger.elf <addresses>\n");
+  }
+
+  fprintf(file, "events before the crash:\n");
+
+  if (loggerEventsListPreviousBoot(writeEventLine, file) != ESP_OK)
+  {
+    fprintf(file, "  (event log not available)\n");
+  }
+}
+
+static void writeCrashLog(const char* mountPoint, const crashFacts* facts)
+{
+  //-- A dump reported again after an early restart keeps its first log.
+  if (crashFileLogHasDump(mountPoint, s_imageMark))
+  {
+    return;
+  }
+
+  FILE* file = crashFileLogBegin(mountPoint);
+
+  if (file != NULL)
+  {
+    writeLogBody(file, facts);
+  }
+
+  if ((file == NULL) || (crashFileLogPublish(mountPoint, file) != CRASHFILE_OK))
+  {
+    LOGGER_LOGW(tag, "could not write crashLog.txt");
+  }
+}
+
+static bool readDumpChunk(uint32_t offset, void* out, size_t length, void* userData)
+{
+  (void)userData;
+  return loggerCoredumpRead(offset, out, length) == ESP_OK;
+}
+
+//-- Makes coredump.bin match the setting and the stored dump.
+static void syncDumpFile(void)
+{
+  const char* mountPoint = loggerStoreMountPoint();
+
+  if (!s_saveDumpKnown || (mountPoint == NULL))
+  {
+    return;
+  }
+
+  xSemaphoreTake(s_fileMutex, portMAX_DELAY);
+
+  if (!s_saveDump)
+  {
+    crashFileRemoveDump(mountPoint);
+  }
+  else if (s_info.present)
+  {
+    size_t total = 0u;
+    size_t used = 0u;
+    crashFileResult result = CRASHFILE_FAILED;
+
+    if (loggerStoreVolumeInfo(&total, &used) && (total >= used))
+    {
+      result = crashFileSaveDump(mountPoint, s_info.sizeBytes, s_imageMark, total - used,
+                                 readDumpChunk, NULL);
+    }
+
+    if ((result == CRASHFILE_NO_SPACE) || (result == CRASHFILE_FAILED))
+    {
+      const char* why = (result == CRASHFILE_NO_SPACE) ? "no room" : "write error";
+
+      LOGGER_LOGW(tag, "coredump.bin not saved: %s", why);
+      loggerEventsLog(SUBSYSTEM, "coredump.bin not saved: %s", why);
+    }
+  }
+
+  xSemaphoreGive(s_fileMutex);
+}
+
+//-- The volume is mounted by the store task and the event log loads after it.
+static const char* waitForVolume(void)
+{
+  for (int second = 0; second < VOLUME_WAIT_SECONDS; second++)
+  {
+    if ((loggerStoreMountPoint() != NULL) &&
+        (loggerEventsListPreviousBoot(skipEvent, NULL) == ESP_OK))
+    {
+      break;
+    }
+
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
-  while (!loggerEventsFlushAndWait(2000u))
+  return loggerStoreMountPoint();
+}
+
+//-- Boot work on the volume. facts is NULL without a new dump. A new dump is
+//-- remembered as reported only once its records are durably in the ring: a
+//-- restart before that reports it again.
+static void bootTask(void* argument)
+{
+  crashFacts* facts = argument;
+  const char* mountPoint = waitForVolume();
+
+  if (mountPoint == NULL)
   {
-    vTaskDelay(pdMS_TO_TICKS(10000));
+    LOGGER_LOGW(tag, "storage volume not mounted: no crash files");
+  }
+  else
+  {
+    if (facts != NULL)
+    {
+      xSemaphoreTake(s_fileMutex, portMAX_DELAY);
+      writeCrashLog(mountPoint, facts);
+      xSemaphoreGive(s_fileMutex);
+    }
+
+    syncDumpFile();
   }
 
-  nvs_handle_t handle;
-
-  if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK)
+  if (facts != NULL)
   {
-    nvs_set_u32(handle, NVS_KEY_REPORTED, s_imageMark);
-    nvs_commit(handle);
-    nvs_close(handle);
+    while (time(NULL) < (time_t)CLOCK_SYNCED_EPOCH)
+    {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    if (mountPoint != NULL)
+    {
+      time_t now = time(NULL);
+      struct tm local;
+      char date[24];
+
+      if ((localtime_r(&now, &local) != NULL) &&
+          (strftime(date, sizeof date, "%Y-%m-%d %H:%M:%S", &local) > 0u))
+      {
+        xSemaphoreTake(s_fileMutex, portMAX_DELAY);
+        (void)crashFileLogAddDate(mountPoint, s_imageMark, date);
+        xSemaphoreGive(s_fileMutex);
+      }
+    }
+
+    while (!loggerEventsFlushAndWait(2000u))
+    {
+      vTaskDelay(pdMS_TO_TICKS(10000));
+    }
+
+    nvs_handle_t handle;
+
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK)
+    {
+      nvs_set_u32(handle, NVS_KEY_REPORTED, s_imageMark);
+      nvs_commit(handle);
+      nvs_close(handle);
+    }
+
+    free(facts);
   }
 
   vTaskDelete(NULL);
+}
+
+static void syncTask(void* argument)
+{
+  (void)argument;
+  syncDumpFile();
+  vTaskDelete(NULL);
+}
+
+void loggerCoredumpSetSaveDump(bool enabled)
+{
+  bool changed = !s_saveDumpKnown || (s_saveDump != enabled);
+
+  s_saveDump = enabled;
+  s_saveDumpKnown = true;
+
+  //-- Before the start call the boot task picks the value up. The copy runs
+  //-- on its own task: the callers' stacks are not sized for flash writes.
+  if (changed && (s_fileMutex != NULL) &&
+      (xTaskCreate(syncTask, "cdSync", FILE_TASK_STACK_BYTES, NULL, FILE_TASK_PRIORITY, NULL) !=
+       pdPASS))
+  {
+    LOGGER_LOGW(tag, "could not start the coredump.bin update: it follows at the next boot");
+  }
+}
+
+static void startBootTask(crashFacts* facts)
+{
+  if (xTaskCreate(bootTask, "cdBoot", FILE_TASK_STACK_BYTES, facts, FILE_TASK_PRIORITY, NULL) !=
+      pdPASS)
+  {
+    LOGGER_LOGW(tag, "could not start the crash file task: the dump is reported again next boot");
+    free(facts);
+  }
 }
 
 static bool crashReset(void)
@@ -212,8 +473,15 @@ static bool crashReset(void)
          (reason == ESP_RST_WDT);
 }
 
-void loggerCoredumpStart(void)
+void loggerCoredumpStart(const char* firmwareVersion, const char* resetReason)
 {
+  s_fileMutex = xSemaphoreCreateMutex();
+
+  if (s_fileMutex == NULL)
+  {
+    return;
+  }
+
   s_partition =
       esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
 
@@ -226,6 +494,7 @@ void loggerCoredumpStart(void)
       loggerEventsLog(SUBSYSTEM, "no partition: flash once over USB");
     }
 
+    startBootTask(NULL);
     return;
   }
 
@@ -242,6 +511,7 @@ void loggerCoredumpStart(void)
       loggerEventsLog(SUBSYSTEM, "crash without a readable dump");
     }
 
+    startBootTask(NULL);
     return;
   }
 
@@ -265,6 +535,8 @@ void loggerCoredumpStart(void)
     s_info.runningBuild =
         (strncmp(running, s_info.elfSha, strlen(s_info.elfSha)) == 0) && (s_info.elfSha[0] != '\0');
   }
+
+  crashFacts* facts = NULL;
 
   if (reportedMark() == s_imageMark)
   {
@@ -297,14 +569,27 @@ void loggerCoredumpStart(void)
 
     loggerEventsLog(SUBSYSTEM, "%" PRIu32 " bytes at /api/v3/coredump", s_info.sizeBytes);
 
-    if (xTaskCreate(markTask, "cdMark", MARK_TASK_STACK_BYTES, NULL, MARK_TASK_PRIORITY, NULL) !=
-        pdPASS)
+    facts = calloc(1, sizeof *facts);
+
+    if (facts != NULL)
     {
-      LOGGER_LOGW(tag, "could not start the report marker: the dump is reported again next boot");
+      facts->firmwareVersion = firmwareVersion;
+      facts->resetReason = resetReason;
+      facts->haveSummary = haveSummary;
+
+      if (haveSummary)
+      {
+        readPanicText(facts->panicText, sizeof facts->panicText);
+        facts->cause = summary->ex_info.exc_cause;
+        facts->pc = summary->exc_pc;
+        facts->address = summary->ex_info.exc_vaddr;
+        facts->backtrace = summary->exc_bt_info;
+      }
     }
   }
 
   free(summary);
+  startBootTask(facts);
 }
 
 void loggerCoredumpGetInfo(loggerCoredumpInfo* out)

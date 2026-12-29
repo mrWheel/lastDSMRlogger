@@ -1,7 +1,7 @@
 //-- ==========================================================================
 //-- lastDSMRlogger - P1 smart meter logger
 //-- File: logger_settings_migrate.c - loading of older stored settings blobs
-//-- Date: 2026-12-28
+//-- Date: 2026-12-29
 //--
 //-- A configuration starts from the documented defaults; the stored blob then
 //-- overlays exactly the fields its layout already had, so a blob of any age
@@ -308,6 +308,47 @@ typedef struct
   loggerTariffSchedule tariffSchedules[LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT];
 } loggerSettingsConfigPreRingSync;
 
+//-- Layout of the stored blob before the core dump switch was appended. The
+//-- switch starts off.
+typedef struct
+{
+  uint32_t structVersion;
+  int rxGpio;
+  bool rxInverted;
+  bool txInverted;
+  uint32_t intervalSeconds;
+  char countryCode[LOGGER_SETTINGS_COUNTRY_MAX];
+  char profileId[LOGGER_SETTINGS_PROFILE_ID_MAX];
+  loggerMbusMode mbusMode[DSMR_MBUS_CHANNEL_MAX + 1];
+  dsmrMbusDeviceType mbusType[DSMR_MBUS_CHANNEL_MAX + 1];
+  bool displayFlipped;
+  char mqttBroker[LOGGER_MQTT_BROKER_MAX];
+  uint16_t mqttPort;
+  char mqttUser[LOGGER_MQTT_USER_MAX];
+  char mqttPassword[LOGGER_MQTT_PASSWORD_MAX];
+  char mqttTopTopic[LOGGER_MQTT_TOPIC_MAX];
+  uint32_t mqttIntervalSeconds;
+  char hostname[LOGGER_HOSTNAME_MAX];
+  uint8_t fixedIpLastOctet;
+  uint16_t rfsSyncIntervalMinutes;
+  float tariff1PricePerKwh;
+  float tariff2PricePerKwh;
+  float tariffGasPricePerM3;
+  bool dynamicTariffsEnabled;
+  char mqttClientId[LOGGER_MQTT_CLIENTID_MAX];
+  char mqttSubTopic[LOGGER_MQTT_TOPIC_MAX];
+  float networkCostsPerMonthEuro;
+  float tariff1ExportPricePerKwh;
+  float tariff2ExportPricePerKwh;
+  uint16_t displayTimeoutMinutes;
+  bool displayEnabled;
+  uint8_t displayModePadding[3];
+  loggerTariffSchedule tariffSchedules[LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT];
+  uint16_t rfsSyncHoursMinutes;
+  uint16_t rfsSyncDaysMinutes;
+  uint16_t rfsSyncMonthsMinutes;
+} loggerSettingsConfigPreCoredump;
+
 typedef struct
 {
   size_t blobSize;
@@ -330,6 +371,7 @@ static const settingsLayout LAYOUTS[] = {
     {sizeof(loggerSettingsConfigPreTariffSchedules),
      offsetof(loggerSettingsConfig, tariffSchedules)},
     {sizeof(loggerSettingsConfigPreRingSync), offsetof(loggerSettingsConfig, rfsSyncHoursMinutes)},
+    {sizeof(loggerSettingsConfigPreCoredump), offsetof(loggerSettingsConfig, saveCoredump)},
     {sizeof(loggerSettingsConfig), sizeof(loggerSettingsConfig)},
 };
 
