@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 126
+Buildnumber: 127
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-29
@@ -886,7 +886,7 @@ proxy, are refused.
 |WS     |`/ws`                                   |SPA transport: status/telegram/power pushes + `cmd=config\|save\|status\|telegrams\|telegram\|raw\|power\|ringfile\|graph\|actualgraph\|hoursgraph\|view\|sync\|restart`, raw bytes as binary frame |
 |GET    |`/api/v3`                               |Index: lists all v3 endpoints with descriptions               |
 |GET    |`/api/v3/config`                        |NVS settings + active state + valid choices (data sources, interval bounds, countries, profiles); never includes `mqttPassword` |
-|POST   |`/api/v3/config`                        |Save form-urlencoded settings incl. `rxGpio`, `rxInverted` (0/1) and `interval` (interval clamped to 2..600; one atomic operation; omitted `mqttPassword` keeps the stored password) |
+|POST   |`/api/v3/config`                        |Save form-urlencoded settings incl. `rxGpio`, `rxInverted` (0/1) and `interval` (interval clamped to 2..600; one atomic operation; omitted `mqttPassword` keeps the stored password). An ini body is accepted too; its `hostname` is never used: a valid stored name is kept, else `dsmrlogger` (only the form field `hostname` changes the name) |
 |GET    |`/api/v3/status`                        |Reception state, counters, last diagnostic, uptime **plus** the console's extra facts: `wifiSsid`, `wifiIp`, `wifiConnected`, `controlWebClaimed`, `controlTelnetClaimed`, the RX/TX polarity (`rxInverted`, `txInverted`), the `sentCount`, the boot statistics (`bootCount`, `lastResetReason`, `lastResetReasonText`) and the MQTT broker block (`mqttBrokerUrl`, `mqttIntervalSeconds`, `mqttConnected`, `mqttPublishedCount`, `mqttReceivedCount`, `mqttTopTopic`, `mqttClientId`, `mqttSubTopic` — never the password) — together the facts the SPA's **Status** view shows |
 |GET    |`/api/v3/version`                       |Console version line as JSON: firmware, parserDSMR, ESP-IDF and gcc versions, compile stamp **and** the component versions (the table also names the vendored `esp32_s3_piggyback` board component) |
 |GET    |`/api/v3/device`                        |Console state block as JSON: copyright, hostname, versions, chip, heap, PSRAM, image and flash facts |

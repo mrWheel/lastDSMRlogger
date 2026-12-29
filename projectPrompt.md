@@ -3,7 +3,7 @@ lastDSMRlogger — Project Specification
 <!--
 fileVersion: [116] - 28-12-2026 - 11:37
 
-Buildnumber: 149
+Buildnumber: 150
 Last update-date: 2026-12-29
 ---
 Every Markdown document in the project shall include `Buildnumber` and `Last update-date` metadata near the beginning. Keep both values current whenever a Markdown document is created or edited.
@@ -65,7 +65,7 @@ All settings shall be stored as one versioned blob in a dedicated NVS namespace.
 
 The settings service shall obtain built-in profile IDs through `dsmrProfileListIds()` and country/timing metadata through `dsmrProfileLookup()`; the SPA shall use only the choices the service returns. The baseline profiles cover `nl.dsmr.4.0`, `nl.dsmr.4.2`, `nl.dsmr.4` (4.0/4.2 selection), `nl.dsmr.5.0`, `be.emucs.1.x` and `be.emucs.2.1`. UART settings, telegram framing, version checks and CRC policy shall follow the selected profile and the parser's defaults.
 
-The settings form is organised in eight groups (next to the **Contract** panel), and the telnet `settings save` shall write exactly these groups as ini sections (`[p1port]`, `[display]`, `[mbus]`, `[mqtt]`, `[network]`, `[store]`, `[tariffs]`, `[coredump]`) with one `key = value` line per field (text quoted, numbers plain) — and `settings load` shall read the same file back: A telnet `settings load` never takes the hostname from the file (issue #183): a valid stored hostname is kept, otherwise it becomes `dsmrlogger`, and the console names the hostname in use.
+The settings form is organised in eight groups (next to the **Contract** panel), and the telnet `settings save` shall write exactly these groups as ini sections (`[p1port]`, `[display]`, `[mbus]`, `[mqtt]`, `[network]`, `[store]`, `[tariffs]`, `[coredump]`) with one `key = value` line per field (text quoted, numbers plain) — and `settings load` shall read the same file back: A telnet `settings load` (issue #183) and an ini body on `POST /api/v3/config` (issue #185) never take the hostname from the ini: a valid stored hostname is kept, otherwise it becomes `dsmrlogger`, and the console names the hostname in use.
 
 |Group|Fields and rules|
 |-----|----------------|

@@ -57,6 +57,7 @@
 #include "logger_contract.h"
 #include "logger_coredump.h"
 #include "logger_events.h"
+#include "logger_hostname.h"
 #include "logger_json_guard.h"
 #include "logger_mqtt.h"
 #include "logger_pricing.h"
@@ -1876,9 +1877,15 @@ static const char* applySettingsFromIni(char* body, char* errText, size_t errSiz
   const loggerSettingsConfig stored = candidate;
   snprintf(candidate.mqttPassword, sizeof candidate.mqttPassword, "%s", WEB_INI_NO_PASSWORD);
 
+  //-- An ini never renames the device; the form field of the page does that.
+  char ownHostname[LOGGER_HOSTNAME_MAX];
+  loggerHostnameAfterLoad(candidate.hostname, ownHostname, sizeof ownHostname);
+
   uint32_t fields = 0u;
   uint32_t line = 0u;
   esp_err_t parsed = loggerSettingsParseIni(body, &candidate, &fields, &line);
+
+  memcpy(candidate.hostname, ownHostname, sizeof candidate.hostname);
 
   if (parsed != ESP_OK)
   {
