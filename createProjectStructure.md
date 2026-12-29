@@ -1,10 +1,6 @@
-<!--
-fileVersion: [2] - 10-12-2026 - 14:35
-
-Buildnumber: 2
-Last update-date: 2026-12-28
--->
 # createProjectStructure.py
+
+This document reflects the current implementation in `createProjectStructure.py`. The script itself is the source of truth.
 
 ## Purpose
 
@@ -13,7 +9,7 @@ Last update-date: 2026-12-28
 - build a project and collect artifacts for deployment, or
 - validate an existing local `projects/` tree and sync it to AWS with `rsync`.
 
-The script version currently reported in source is `v2.11 (2026-12-28)`.
+The script version currently reported in source is `v2.11 (2026-12-29)`.
 
 ## Supported project types
 
@@ -127,6 +123,7 @@ For PlatformIO, each environment produces a versioned artifact directory.
 Typical files inside a version directory include:
 
 - `firmware.bin` (required)
+- `firmware.elf` (required, see "ELF file for coredump analysis")
 - `flash.json`
 - `build_log.md`
 - optional files such as `bootloader.bin`, `partitions.bin`, `boot_app0.bin`, `partitions.csv`, `ldscript.ld`, `LittleFS.bin`, etc.
@@ -138,6 +135,15 @@ For ESP-IDF, the target directory is:
 - `projects/<project-name>/<board-name>/<version>/`
 
 Where board name is derived from the flashed target metadata (`project_description.json` -> `target`, or `flasher_args.json` -> `extra_esptool_args.chip`, otherwise `esp32`).
+
+### ELF file for coredump analysis
+
+A `coredump.bin` can only be decoded with the `.elf` file of the exact firmware that produced it. For both PlatformIO and ESP-IDF builds (ESP32 and ESP8266), the application `.elf` is stored as `firmware.elf` next to `firmware.bin`, and is uploaded with it by `--sync-aws` and `--only-sync-aws`. It is not listed in `flash.json`, so it is never flashed. A build without an `.elf` file is an error.
+
+- PlatformIO: `<build-dir>/firmware.elf`
+- ESP-IDF: `app_elf` from `build/project_description.json`, otherwise the application image name from `flasher_args.json` with the `.elf` extension
+
+The `.elf` file is publicly downloadable from the server, like the other artifacts. It contains symbol names and local source paths.
 
 ## PlatformIO artifact collection
 
@@ -216,10 +222,6 @@ For ESP-IDF builds, the script reads `build/flasher_args.json` and copies all fl
 
 It also adds an optional filesystem image when one is found in the build directory and a partition offset is available. Besides the filename patterns (`*littlefs*.bin`, `*spiffs*.bin`, `*fatfs*.bin`), the script also resolves filesystem images through the partition table: a partition with a littlefs/spiffs/fatfs subtype is looked up as `<partition-label>.bin` in the build directory. This covers images built without `FLASH_IN_PROJECT`, which never appear in `flasher_args.json` (for example `storage.bin`); they are renamed to `LittleFS.bin` and flashed at their own partition offset.
 
-## ELF archive
-
-After an ESP-IDF build the script copies the `.elf` to `elfArchive/<version>/` in the project root. A core dump only decodes with the ELF of the exact build that crashed. The archive is outside `projects/`, so it is never synced to the web server; keep it (or copy it somewhere safe) for every released version.
-
 ## Build log generation
 
 The script writes a `build_log.md` file next to each generated version directory.
@@ -265,8 +267,6 @@ Then it uploads the entire local `projects/` directory to `<aws_target>/projects
 
 ## CLI usage
 
-Usage: `createProjectStructure.py [project] [--sync-aws | --only-sync-aws] [--aws-dry-run]` — the `--sync-aws` and `--only-sync-aws` modes are mutually exclusive, and `--aws-dry-run` previews either sync without copying. Invoked with no arguments the script prints its help and exits.
-
 From the repository root, or from any path using a relative/absolute argument:
 
 ```bash
@@ -305,3 +305,7 @@ python3 createProjectStructure.py <path-to-project> --only-sync-aws --aws-dry-ru
 - Missing `firmware.bin` is a hard error.
 - `buildfs` errors are logged as warnings only.
 - `--only-sync-aws` does not build anything; it only checks and syncs existing build output.
+
+## Source-of-truth rule
+
+If any behavior in this document conflicts with `createProjectStructure.py`, the Python code is authoritative. This markdown is only a summary of what the script currently implements.

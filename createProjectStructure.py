@@ -14,7 +14,7 @@ import os
 import urllib.request
 from pathlib import Path
 
-scriptVersion = "v2.11 (2026-12-28)"
+scriptVersion = "v2.11 (2026-12-29)"
 configFilePath = Path("~/.ssh/createProjectStructure.json").expanduser()
 defaultsMarkerName = ".createProjectStructure-defaults.json"
 
@@ -566,20 +566,23 @@ def ensureProjectMetaDataDefaults(rootDir: Path) -> Path:
     metaDataDir.mkdir(parents=True, exist_ok=True)
 
     (metaDataDir / "project_en.md").write_text(
-        "# your_project_name\n\nDiscription in English\n", encoding="utf-8"
+        "# your_project_name\n\nAdd here a text of approximately 500 words explaining this project in English.\n", encoding="utf-8"
     )
     (metaDataDir / "project_nl.md").write_text(
-        "# your_project_name\n\nBeschrijving van het project in Dutch\n", encoding="utf-8"
+        "# your_project_name\n\nVoeg hier een tekst van ongeveer 500 woorden in die dit project in het Nederlands uitlegt.\n", encoding="utf-8"
     )
 
     payload = {
         "name": "your_project_name",
-        "long_name_nl": "Langere naam in Dutch",
-        "long_name_en": "longer name in English",
-        "description_en": "Discription in English",
-        "description_nl": "Beschrijving van het project in Dutch",
+        "long_name_nl": "Langere naam van uw project in het Nederlands",
+        "long_name_en": "Longer name of your project in English",
+        "description_en": "Add here a description of approximately 500 words explaining this project in English",
+        "description_nl": "Voeg hier een beschrijving van ongeveer 500 woorden in die dit project in het Nederlands uitlegt",
         "github_url": "https://github.com/mrWheel/",
         "post_url": "https://willem.aandewiel.nl/",
+        "version": "1.0.0",
+        "author": "Your Name",
+        "license": "MIT",
         "image": "thisProject.png",
     }
     (metaDataDir / "project.json").write_text(
@@ -674,6 +677,14 @@ def copyIfExists(source: Path, destination: Path) -> bool:
     return False
 
 
+#-- The .elf file is needed to decode a coredump of this exact firmware.
+#-- It is published next to firmware.bin but is never flashed.
+def copyElfFile(source: Path, targetVersionDir: Path, logLines: list[str]) -> None:
+    if not copyIfExists(source, targetVersionDir / "firmware.elf"):
+        raise RuntimeError(f"ELF file not found: {source}")
+    logLines.append(f"Using ELF source: {source}")
+
+
 def collectAndCopyArtifacts(
     projectRoot: Path,
     workspaceDir: Path,
@@ -699,6 +710,7 @@ def collectAndCopyArtifacts(
         raise RuntimeError(f"firmware.bin not found for env '{envName}'")
 
     shutil.copy2(required, targetVersionDir / "firmware.bin")
+    copyElfFile(buildDir / "firmware.elf", targetVersionDir, logLines)
 
     optionalFiles = [
         "boot_app0.bin",
@@ -1006,6 +1018,23 @@ def detectEspIdfTarget(buildDir: Path, flasherArgs: dict) -> str:
     return "esp32"
 
 
+#-- Locate the application .elf; the bootloader has its own, which is not wanted.
+def findEspIdfElf(buildDir: Path, flasherArgs: dict) -> Path:
+    descriptionPath = buildDir / "project_description.json"
+    if descriptionPath.is_file():
+        try:
+            description = json.loads(descriptionPath.read_text(encoding="utf-8"))
+            appElf = description.get("app_elf")
+            if isinstance(appElf, str) and appElf.strip():
+                return resolveEspIdfBuildFile(buildDir, appElf)
+        except (OSError, json.JSONDecodeError):
+            pass
+    appFile = flasherArgs.get("app", {}).get("file")
+    if isinstance(appFile, str) and appFile.strip():
+        return resolveEspIdfBuildFile(buildDir, appFile).with_suffix(".elf")
+    raise RuntimeError(f"Cannot determine the application ELF file in {buildDir}")
+
+
 def findEspIdfPartitionsCsv(projectPath: Path, buildDir: Path) -> Path | None:
     candidates = [
         buildDir / "partition_table" / "partition-table.csv",
@@ -1134,22 +1163,6 @@ def addOptionalEspIdfFilesystem(
         return
 
 
-def archiveEspIdfElf(projectPath: Path, buildDir: Path, version: str) -> None:
-    """Keep the ELF of every released version: a core dump only decodes with it.
-
-    The archive stays outside projects/, so it is never synced to the web site.
-    """
-    elfFiles = sorted(buildDir.glob("*.elf"))
-    if not elfFiles:
-        print(f"WARN: no ELF file in {buildDir}; core dumps of {version} cannot be decoded")
-        return
-    archiveDir = projectPath / "elfArchive" / version
-    archiveDir.mkdir(parents=True, exist_ok=True)
-    for elfFile in elfFiles:
-        shutil.copy2(elfFile, archiveDir / elfFile.name)
-    print(f"Archived ELF: {archiveDir}")
-
-
 def buildEspIdfProject(projectPath: Path, targetProjectDir: Path, version: str) -> None:
     buildDir = projectPath / "build"
     logLines: list[str] = []
@@ -1170,6 +1183,7 @@ def buildEspIdfProject(projectPath: Path, targetProjectDir: Path, version: str) 
     boardName = detectEspIdfTarget(buildDir, flasherArgs)
     targetVersionDir = targetProjectDir / boardName / version
     targetVersionDir.mkdir(parents=True, exist_ok=True)
+    copyElfFile(findEspIdfElf(buildDir, flasherArgs), targetVersionDir, logLines)
 
     partitionsCsvSource = findEspIdfPartitionsCsv(projectPath, buildDir)
     partitions: dict[str, dict[str, str]] = {}
@@ -1215,7 +1229,6 @@ def buildEspIdfProject(projectPath: Path, targetProjectDir: Path, version: str) 
     logBody = ["# Build log for ESP-IDF", "", f"Generated: {now}", ""] + logLines
     logBody.extend(["", f"Source manifest: {buildDir / 'flasher_args.json'}", ""])
     (targetVersionDir / "build_log.md").write_text("\n".join(logBody), encoding="utf-8")
-    archiveEspIdfElf(projectPath, buildDir, version)
     print(f"Completed ESP-IDF target '{boardName}': {targetVersionDir}")
 
 

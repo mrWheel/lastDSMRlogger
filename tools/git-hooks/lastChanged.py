@@ -75,10 +75,6 @@ import re
 from pathlib import Path
 from typing import Optional, List
 
-from hook_guard import deleted_files, unstaged_files
-from bumpProgVersion import hash_object, index_data, read_index_entry, restore_index
-from file_transaction import atomic_write, restore_file, snapshot_file
-
 print("HOOK RUNNING (pre-commit)", file=sys.stderr, flush=True)
 
 # =========================
@@ -125,38 +121,19 @@ PY_VERSION_DATE_RE = re.compile(
 # Git helpers
 # =========================
 
-def run_git(args: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def refuse_unstaged_changes(repo_root: Path, rel_paths: List[Path]) -> None:
-    dirty = unstaged_files(repo_root) | deleted_files(repo_root)
-    for rel_path in rel_paths:
-        if rel_path.as_posix() in dirty:
-            print(
-                f"last-changed: unstaged changes in {rel_path}; "
-                "refusing to stage or overwrite them.",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-
+def run_git(args: List[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 def get_repo_root() -> Path:
     res = run_git(["rev-parse", "--show-toplevel"])
     if res.returncode != 0:
         print(res.stderr.strip())
         raise SystemExit(1)
-    return Path(res.stdout.strip()).resolve()
+    return Path(res.stdout.strip())
 
 
-def get_origin_url(repo_root: Optional[Path] = None) -> str:
-    res = run_git(["config", "--get", "remote.origin.url"], cwd=repo_root)
+def get_origin_url() -> str:
+    res = run_git(["config", "--get", "remote.origin.url"])
     if res.returncode != 0:
         return ""
     return (res.stdout or "").strip()
@@ -166,7 +143,7 @@ def is_template_repo(repo_root: Path) -> bool:
     if repo_root.name.lower() == "templaterepo":
         return True
 
-    origin_url = get_origin_url(repo_root).lower()
+    origin_url = get_origin_url().lower()
     return origin_url.endswith("/mrwheel/templaterepo") or origin_url.endswith(
         "/mrwheel/templaterepo.git"
     )
@@ -227,8 +204,7 @@ def update_file_header(abs_path: Path, header_line: str) -> bool:
         new_text = bom + header_line + content
 
     if new_text != original:
-        snapshot = snapshot_file(abs_path)
-        atomic_write(abs_path, new_text.encode("utf-8"), snapshot.mode)
+        abs_path.write_text(new_text, encoding="utf-8", newline="\n")
         return True
     return False
 
@@ -259,8 +235,7 @@ def update_python_version_date(abs_path: Path, date_str: str) -> bool:
         break
 
     if changed:
-        snapshot = snapshot_file(abs_path)
-        atomic_write(abs_path, "".join(lines).encode("utf-8"), snapshot.mode)
+        abs_path.write_text("".join(lines), encoding="utf-8", newline="\n")
 
     return changed
 
@@ -272,15 +247,12 @@ repo_root = get_repo_root()
 template_repo = is_template_repo(repo_root)
 
 # Staged files (Added/Copied/Modified)
-res = run_git(
-    ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
-    cwd=repo_root,
-)
+res = run_git(["diff", "--cached", "--name-only", "--diff-filter=ACM"])
 if res.returncode != 0:
     print(res.stderr.strip())
     raise SystemExit(1)
 
-staged_rel = [Path(p) for p in res.stdout.split("\0") if p]
+staged_rel = [Path(p) for p in res.stdout.splitlines() if p.strip()]
 
 # 🔒 Guard: niets staged → waarschijnlijk handmatig gerund
 if not staged_rel:
@@ -328,69 +300,23 @@ targets_rel = dedup_paths(staged_cpp_rel + staged_h_rel + dedup_paths(propagated
 now_str = datetime.datetime.now().strftime("%Y-%m-%d - %H:%M")
 header_line = make_header(now_str)
 
-# Update and stage all files as one transaction.
-refuse_unstaged_changes(repo_root, targets_rel + staged_py_rel)
-all_rel = dedup_paths(targets_rel + staged_py_rel)
-snapshots = {}
-original_entries = {}
-changed_data = {}
-expected_blobs = {}
-try:
-    for rel_path in all_rel:
-        abs_path = repo_root / rel_path
-        snapshots[abs_path] = snapshot_file(abs_path)
-        original_entries[rel_path.as_posix()] = read_index_entry(
-            repo_root, rel_path.as_posix()
-        )
-        try:
-            current = abs_path.read_bytes()
-        except FileNotFoundError:
-            current = None
-        if current != snapshots[abs_path].data:
-            raise RuntimeError(f"{rel_path} changed concurrently")
-
-    for rel_path in targets_rel:
-        abs_path = repo_root / rel_path
-        if update_file_header(abs_path, header_line):
-            changed_data[abs_path] = abs_path.read_bytes()
-
-    if template_repo:
-        date_str = datetime.datetime.now().strftime("%d-%m-%Y")
-        for rel_path in staged_py_rel:
-            abs_path = repo_root / rel_path
-            if update_python_version_date(abs_path, date_str):
-                changed_data[abs_path] = abs_path.read_bytes()
-
-    for abs_path, data in changed_data.items():
-        rel_path = abs_path.relative_to(repo_root).as_posix()
-        expected_blob = hash_object(repo_root, data)
-        if expected_blob is None:
-            raise RuntimeError(f"could not hash updated content for {rel_path}")
-        expected_blobs[rel_path] = expected_blob
-        if abs_path.read_bytes() != data:
-            raise RuntimeError(f"{rel_path} changed concurrently")
-        if read_index_entry(repo_root, rel_path) != original_entries[rel_path]:
-            raise RuntimeError(f"{rel_path} changed in the index concurrently")
-
-    if changed_data:
-        rel_paths = [path.relative_to(repo_root).as_posix() for path in changed_data]
-        add_res = run_git(["add", "--"] + rel_paths, cwd=repo_root)
+# Update en stage
+for rel_path in targets_rel:
+    abs_path = repo_root / rel_path
+    if update_file_header(abs_path, header_line):
+        add_res = run_git(["add", rel_path.as_posix()])
         if add_res.returncode != 0:
-            raise RuntimeError(add_res.stderr.strip() or "git add failed")
+            print(add_res.stderr.strip())
+            raise SystemExit(1)
 
-    for abs_path, data in changed_data.items():
-        rel_path = abs_path.relative_to(repo_root).as_posix()
-        if index_data(repo_root, rel_path) != data or abs_path.read_bytes() != data:
-            raise RuntimeError(f"could not verify staged update for {rel_path}")
-except (OSError, RuntimeError, ValueError) as error:
-    print(f"last-changed: {error}", file=sys.stderr)
-    restore_index(repo_root, original_entries, expected_blobs)
-    for abs_path, snapshot in snapshots.items():
-        if not restore_file(snapshot, changed_data.get(abs_path)):
-            print(
-                f"last-changed: concurrent change in {abs_path} was preserved",
-                file=sys.stderr,
-            )
-    raise SystemExit(1)
+if template_repo:
+    date_str = datetime.datetime.now().strftime("%d-%m-%Y")
+    for rel_path in staged_py_rel:
+        abs_path = repo_root / rel_path
+        if update_python_version_date(abs_path, date_str):
+            add_res = run_git(["add", rel_path.as_posix()])
+            if add_res.returncode != 0:
+                print(add_res.stderr.strip())
+                raise SystemExit(1)
 
 raise SystemExit(0)
