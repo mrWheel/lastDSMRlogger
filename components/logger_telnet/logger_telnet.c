@@ -2365,6 +2365,13 @@ static void answerSettingsLoadName(int fd, const char* name)
 
   telnetPrintf(fd, "loaded %" PRIu32 " setting(s) from %s into NVS - restart to apply them\r\n",
                fields, name);
+
+  loggerSettingsConfig stored;
+
+  if (loggerSettingsLoad(&stored) == ESP_OK)
+  {
+    telnetPrintf(fd, "hostname is '%s' (never taken from a settings file)\r\n", stored.hostname);
+  }
 }
 
 //-- Answers the contract load question with a typed (or directly supplied)

@@ -8,6 +8,7 @@
 //-- logger then awaits a valid configuration instead of using partial data.
 //-- ==========================================================================
 
+#include "logger_hostname.h"
 #include "logger_settings.h"
 
 #include <ctype.h>
@@ -89,38 +90,6 @@ static bool plainTextOk(const char* text)
   for (const char* scan = text; *scan != '\0'; scan++)
   {
     if ((*scan < 0x21) || (*scan > 0x7E))
-    {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-//-- True when the text is a usable hostname: empty (device default) or a
-//-- lowercase DNS label of letters, digits and dashes, starting and ending
-//-- on an alphanumeric and at most LOGGER_HOSTNAME_MAX - 1 characters long.
-static bool hostnameOk(const char* text)
-{
-  size_t length = strlen(text);
-
-  if (length == 0u)
-  {
-    return true;
-  }
-
-  if ((length > (LOGGER_HOSTNAME_MAX - 1u)) || (!isalnum((unsigned char)text[0])) ||
-      (!isalnum((unsigned char)text[length - 1u])))
-  {
-    return false;
-  }
-
-  for (size_t index = 0u; index < length; index++)
-  {
-    char character = text[index];
-
-    if (!islower((unsigned char)character) && !isdigit((unsigned char)character) &&
-        (character != '-'))
     {
       return false;
     }
@@ -285,7 +254,7 @@ bool loggerSettingsValidate(const loggerSettingsConfig* config)
 
   //-- Hostname: empty selects the device default; otherwise a lowercase DNS
   //-- label of letters, digits and dashes, not starting or ending on a dash.
-  if (!hostnameOk(config->hostname))
+  if (!loggerHostnameOk(config->hostname))
   {
     LOGGER_LOGW(tag, "rejecting hostname '%s'", config->hostname);
     return false;
@@ -1892,9 +1861,15 @@ esp_err_t loggerSettingsImportFromFile(const char* absolutePath, uint32_t* outFi
     candidate.txInverted = true;
   }
 
+  //-- The device keeps its own name: what the file says is overwritten below.
+  char ownHostname[LOGGER_HOSTNAME_MAX];
+  loggerHostnameAfterLoad(candidate.hostname, ownHostname, sizeof ownHostname);
+
   uint32_t applied = 0u;
   uint32_t lineNumber = 0u;
   esp_err_t result = iniApplyLines(text, &candidate, &applied, &lineNumber);
+
+  memcpy(candidate.hostname, ownHostname, sizeof candidate.hostname);
 
   if (result == ESP_OK)
   {

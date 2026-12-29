@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 125
+Buildnumber: 126
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-29
@@ -1034,7 +1034,9 @@ these commands (read-only except `populate`, `ring2csv` and `ring2json`, which w
 the LittleFS volume, `filesystem delete` and `filesystem rename`, which remove
 or rename one volume file after a typed confirmation, `settings save` and
 `settings load`, which export the NVS settings to an ini file on the volume
-and import one back (a file that is not a settings export is reported with
+and import one back (the device keeps its own hostname, or gets `dsmrlogger`
+when it has no valid one; the file's `hostname` is not used, so a file from
+another logger never renames this one; a file that is not a settings export is reported with
 the section, key and line that broke it, and the answer names the route for
 that document), `contract load`, which reads an `energyContract.ini` back
 from the volume into the contract store through the same parser and save

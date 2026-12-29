@@ -445,7 +445,8 @@ esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFiel
 
 //-- Reads back a file written by loggerSettingsExportToFile() (the absolute
 //-- path again) into the configuration. The currently stored values form the
-//-- base: a key the file omits keeps its stored value. An unknown section or
+//-- base: a key the file omits keeps its stored value. The hostname is never
+//-- taken from the file (see loggerHostnameAfterLoad). An unknown section or
 //-- key and a malformed value abort the load, and the complete candidate is
 //-- validated before anything is stored, so a hand-edited file can never
 //-- leave an invalid configuration in NVS. Returns the number of fields
