@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.5.4";
+static const char* PROG_VERSION = "v1.5.5";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -61,6 +61,7 @@ static const char* PROG_VERSION = "v1.5.4";
 #include "logger_mqtt.h"
 #include "logger_pricing.h"
 #include "logger_receiver.h"
+#include "logger_hostname.h"
 #include "logger_settings.h"
 #include "logger_store.h"
 #include "logger_tariffs.h"
@@ -147,7 +148,6 @@ static volatile bool pendingDisplayOff = false;
 //-- --------------------------------------------------------------------------
 
 //-- Hostname announced to DHCP and mDNS when the settings carry none.
-#define LOGGER_HOSTNAME_DEFAULT "dsmrlogger"
 
 //-- The configuration last saved (or loaded at boot), kept here because the
 //-- network services re-apply it after every station reconnect. All-zero
