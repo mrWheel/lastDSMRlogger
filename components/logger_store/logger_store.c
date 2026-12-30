@@ -11,10 +11,8 @@
 //-- Every minute the task reads the five meter counters of the most
 //-- recently accepted telegram (a reading no telegram published stays 0.0)
 //-- and upserts the snapshot into the current hour, day and month record.
-//-- Each record also stores the Settings network and transport month
-//-- amount prorated by real time to the ring's period (mktime resolves
-//-- leap years and the 23/25 hour daylight-saving days; the months ring
-//-- stores the full amount). The three tariff amounts of each ring record
+//-- Each record also carries the fixed costs the pricing layer accrued for the
+//-- ring's period. The three tariff amounts of each ring record
 //-- come from the pricing engine's open bucket for the ring's period (the
 //-- tariffs component prices every accepted telegram once and fans the
 //-- priced slices out to the hour, day and month buckets); a record with
@@ -30,9 +28,9 @@
 //-- root, keyed by period and columned by the English consumption names, is
 //-- converted back to cumulative readings from the latest accepted telegram.
 //-- Legacy OBIS cumulative files remain readable. Missing or blank ti, te, tg
-//-- or nc values are computed from the stored settings (the three tariff
-//-- amounts priced with the mean of the manual tariff 1 and tariff 2 prices
-//-- per direction, and the prorated network and transport month amount). A
+//-- or nc values are computed from the contract (the tariff amounts from the
+//-- mean of the two register rates per direction, and the period's fixed
+//-- costs). A
 //-- mode picks what happens to the records the ring already holds: merge
 //-- (default) backfills, overwrite replaces the whole ring and update
 //-- only revises stored periods. The console's ring2csv command writes one
@@ -617,122 +615,9 @@ static bool meterRingKey(const MeterRing* ring, uint64_t timeStamp, uint64_t* ou
 //-- Network and transport costs
 //-- --------------------------------------------------------------------------
 
-//-- The local-time second boundaries of the period one ring's timestamp
-//-- names, and of the month that period lies in: mktime resolves leap
-//-- years and the 23/25 hour daylight-saving days, so the network amount
-//-- prorates by real time instead of a fixed thirtieth. False when the
-//-- digits or the calendar refuse the conversion.
-static bool ringPeriodSeconds(loggerMeterRing_t ring, uint64_t timeStamp, uint64_t* outPeriodSec,
-                              uint64_t* outMonthSec)
-{
-  uint64_t century = timeStamp / 10000000000000ULL;
-  uint64_t year2 = (timeStamp / 100000000000ULL) % 100ULL;
-  uint64_t month = (timeStamp / 1000000000ULL) % 100ULL;
-  uint64_t day = (timeStamp / 10000000ULL) % 100ULL;
-  uint64_t hour = (timeStamp / 100000ULL) % 100ULL;
-
-  if ((century != 20ULL) || (month < 1ULL) || (month > 12ULL) || (day < 1ULL) || (day > 31ULL) ||
-      (hour > 23ULL))
-  {
-    return false;
-  }
-
-  struct tm start;
-  memset(&start, 0, sizeof start);
-  start.tm_year = (int)(100ULL + year2);
-  start.tm_mon = (int)(month - 1ULL);
-  start.tm_mday = (int)day;
-  start.tm_hour = (int)hour;
-  start.tm_isdst = -1;
-
-  time_t startT = mktime(&start);
-
-  if (startT == (time_t)-1)
-  {
-    return false;
-  }
-
-  struct tm periodEnd = start;
-
-  switch (ring)
-  {
-  case LOGGER_RING_HOURS:
-    periodEnd.tm_hour += 1; //-- mktime normalises the overflow into the next day
-    break;
-  case LOGGER_RING_DAYS:
-    periodEnd.tm_mday += 1;
-    break;
-  default:
-    periodEnd.tm_mon += 1;
-    break;
-  }
-
-  time_t periodEndT = mktime(&periodEnd);
-
-  if (periodEndT == (time_t)-1)
-  {
-    return false;
-  }
-
-  struct tm monthStart;
-  memset(&monthStart, 0, sizeof monthStart);
-  monthStart.tm_year = start.tm_year;
-  monthStart.tm_mon = start.tm_mon;
-  monthStart.tm_mday = 1;
-  monthStart.tm_isdst = -1;
-
-  time_t monthStartT = mktime(&monthStart);
-
-  if (monthStartT == (time_t)-1)
-  {
-    return false;
-  }
-
-  struct tm monthEnd = monthStart;
-  monthEnd.tm_mon += 1;
-
-  time_t monthEndT = mktime(&monthEnd);
-
-  if (monthEndT == (time_t)-1)
-  {
-    return false;
-  }
-
-  *outPeriodSec = (uint64_t)(periodEndT - startT);
-  *outMonthSec = (uint64_t)(monthEndT - monthStartT);
-  return true;
-}
-
-//-- The Settings network and transport amount stored with one record of one
-//-- ring: the configured month amount prorated by real time to the ring's
-//-- period (mktime resolves leap years and the 23/25 hour daylight-saving
-//-- days; the months ring stores the full month amount). A period or month
-//-- the calendar refuses falls back to the fixed thirtieth figures the old
-//-- proration used.
-static float networkCostsForRing(loggerMeterRing_t ring, float monthlyEuro, uint64_t timeStamp)
-{
-  uint64_t periodSec = 0u;
-  uint64_t monthSec = 0u;
-
-  if (ringPeriodSeconds(ring, timeStamp, &periodSec, &monthSec) && (monthSec > 0u))
-  {
-    return monthlyEuro * ((float)periodSec / (float)monthSec);
-  }
-
-  switch (ring)
-  {
-  case LOGGER_RING_DAYS:
-    return monthlyEuro / 30.0f;
-  case LOGGER_RING_HOURS:
-    return monthlyEuro / (24.0f * 30.0f);
-  default:
-    return monthlyEuro;
-  }
-}
-
 //-- The nc of an imported row without one: the contract's fixed costs of the
-//-- period, else the prorated network setting.
-static float importedFixedCosts(loggerMeterRing_t ring, float monthlyEuro, uint64_t timeStamp)
+//-- period, zero when it configures none.
+static float importedFixedCosts(loggerMeterRing_t ring, uint64_t timeStamp)
 {
   uint64_t ringKey = 0u;
   double euro = 0.0;
@@ -743,7 +628,25 @@ static float importedFixedCosts(loggerMeterRing_t ring, float monthlyEuro, uint6
     return (float)euro;
   }
 
-  return networkCostsForRing(ring, monthlyEuro, timeStamp);
+  return 0.0f;
+}
+
+//-- The contract's import, export and gas price for an imported row without
+//-- amounts, at the start of its period. A price the contract does not give
+//-- leaves that amount at zero and is reported.
+static void importedRates(loggerMeterRing_t ring, uint64_t timeStamp, float rates[3])
+{
+  uint64_t ringKey = 0u;
+
+  rates[0] = 0.0f;
+  rates[1] = 0.0f;
+  rates[2] = 0.0f;
+
+  if ((pricingHooks.periodRates == NULL) || !meterRingKey(&rings[ring], timeStamp, &ringKey) ||
+      !pricingHooks.periodRates(ring, ringKey, rates))
+  {
+    LOGGER_LOGW(tag, "import: no complete contract price for a period, amounts left at zero");
+  }
 }
 
 //-- --------------------------------------------------------------------------
@@ -3549,16 +3452,15 @@ typedef struct
 //-- neighbour in the file: when the two name directly consecutive periods,
 //-- the pair's per-register counter differences are the period's usage.
 //-- The file carries no tariff prices and the line names no tariff
-//-- indicator, so each blank amounts to the direction's usage times the
-//-- mean of that direction's two configured manual rates (gas carries a
-//-- single rate) — the fixed prices stand in for the prices the file
-//-- never carried, in both tariff modes. A blank that stays unknown (the
-//-- file does not carry the directly consecutive neighbour) keeps no
-//-- figure: the history simply does not carry one.
+//-- indicator, so each blank amounts to the direction's usage times the mean
+//-- of that direction's two contract rates at the newer period's start (gas
+//-- carries a single rate). A blank that stays unknown (the file does not
+//-- carry the directly consecutive neighbour) keeps no figure: the history
+//-- simply does not carry one.
 static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending,
                                bool* currentMissingImport, bool* currentMissingExport,
                                bool* currentMissingGas, loggerMeterRecord* current,
-                               uint64_t currentTimeStamp, const loggerSettingsConfig* settings)
+                               uint64_t currentTimeStamp)
 {
   uint64_t pendingKey = 0u;
   uint64_t currentKey = 0u;
@@ -3614,16 +3516,13 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
     gasM3 = 0.0f;
   }
 
-  //-- The amounts: each direction's usage times the mean of its two
-  //-- configured manual rates (gas carries a single rate) — the fixed
-  //-- prices stand in for the prices the file never carried.
-  float importRate =
-      (settings->tariff1ImportPricePerKwh + settings->tariff2ImportPricePerKwh) / 2.0f;
-  float exportRate =
-      (settings->tariff1ExportPricePerKwh + settings->tariff2ExportPricePerKwh) / 2.0f;
-  float importEuro = (usedT1 + usedT2) * importRate;
-  float exportEuro = (returnedT1 + returnedT2) * exportRate;
-  float gasEuro = gasM3 * settings->tariffGasPricePerM3;
+  //-- The amounts: each direction's usage times the mean of its two contract
+  //-- rates (gas carries a single rate).
+  float rates[3];
+  importedRates(ring, pendingIsNewer ? pending->timeStamp : currentTimeStamp, rates);
+  float importEuro = (usedT1 + usedT2) * rates[0];
+  float exportEuro = (returnedT1 + returnedT2) * rates[1];
+  float gasEuro = gasM3 * rates[2];
 
   if (pendingIsNewer)
   {
@@ -3748,21 +3647,9 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
   //-- 0xFF fills every enum-sized entry with -1 (IMPORT_FIELD_NONE).
   memset(fieldOfColumn, 0xFF, sizeof fieldOfColumn);
 
-  //-- The stored settings name the tariffs and the network amount that
-  //-- value every line whose ti, te, tg or nc value is blank or missing:
-  //-- the blank tariff amounts become the period's usage times the mean of
-  //-- the manual tariff 1 and tariff 2 prices of that direction (the usage
-  //-- comes from the counters of the line beside it in the file, see
-  //-- completeImportPair), and the blank network amount the month amount
-  //-- prorated to the ring's period. Read once for the whole import.
-  loggerSettingsConfig settings;
-  bool haveSettings = (loggerSettingsLoad(&settings) == ESP_OK);
-
-  if (!haveSettings)
-  {
-    memset(&settings, 0, sizeof settings);
-  }
-
+  //-- A line whose ti, te, tg or nc value is blank or missing is valued by the
+  //-- contract: the tariff amounts from the period's usage (see
+  //-- completeImportPair) and the fixed costs of the period.
   bool headerRead = false;
   uint8_t headerColumnCount = 0u;
   esp_err_t outcome = ESP_OK;
@@ -3982,8 +3869,7 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     //-- keep waiting for the pair valuation below.
     if (!hasNetworkAmount)
     {
-      record.networkCostsEuro =
-          importedFixedCosts(ring, settings.networkCostsPerMonthEuro, timeStamp);
+      record.networkCostsEuro = importedFixedCosts(ring, timeStamp);
     }
 
     if (rowCount >= STORE_IMPORT_MAX_ROWS)
@@ -4061,7 +3947,7 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
       ImportPendingRow* row = &rows[index];
       ImportPendingRow* next = &rows[index + 1u];
       completeImportPair(ring, row, &next->missingImport, &next->missingExport, &next->missingGas,
-                         &next->record, next->timeStamp, &settings);
+                         &next->record, next->timeStamp);
     }
 
     for (uint32_t index = 0u; index < rowCount; index++)
@@ -4276,14 +4162,6 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
   ImportField fieldOfColumn[STORE_IMPORT_MAX_COLUMNS];
   memset(fieldOfColumn, 0xFF, sizeof fieldOfColumn);
 
-  loggerSettingsConfig settings;
-  const bool haveSettings = (loggerSettingsLoad(&settings) == ESP_OK);
-
-  if (!haveSettings)
-  {
-    memset(&settings, 0, sizeof settings);
-  }
-
   bool headerRead = false;
   uint8_t headerColumnCount = 0u;
   uint32_t rowCount = 0u;
@@ -4487,8 +4365,7 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
 
     if (!hasNetworkAmount)
     {
-      row.record.networkCostsEuro =
-          importedFixedCosts(ring, settings.networkCostsPerMonthEuro, timeStamp);
+      row.record.networkCostsEuro = importedFixedCosts(ring, timeStamp);
     }
 
     rows[rowCount++] = row;
@@ -4614,31 +4491,31 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
 
   //-- Blank tariff amounts are valued directly from the entered period
   //-- consumption, not from a second pair of reconstructed counters.
-  const float importRate =
-      (settings.tariff1ImportPricePerKwh + settings.tariff2ImportPricePerKwh) / 2.0f;
-  const float exportRate =
-      (settings.tariff1ExportPricePerKwh + settings.tariff2ExportPricePerKwh) / 2.0f;
-
   for (uint32_t index = 0u; index < rowCount; index++)
   {
     ConsumptionImportRow* row = &rows[index];
+    float rates[3] = {0.0f, 0.0f, 0.0f};
+
+    if (row->missingImport || row->missingExport || row->missingGas)
+    {
+      importedRates(ring, row->timeStamp, rates);
+    }
 
     if (row->missingImport)
     {
       row->record.tariffAmountImportEuro =
-          editorRound2((row->consumption[0] + row->consumption[1]) * importRate);
+          editorRound2((row->consumption[0] + row->consumption[1]) * rates[0]);
     }
 
     if (row->missingExport)
     {
       row->record.tariffAmountExportEuro =
-          editorRound2((row->consumption[2] + row->consumption[3]) * exportRate);
+          editorRound2((row->consumption[2] + row->consumption[3]) * rates[1]);
     }
 
     if (row->missingGas)
     {
-      row->record.tariffAmountGasEuro =
-          editorRound2(row->consumption[4] * settings.tariffGasPricePerM3);
+      row->record.tariffAmountGasEuro = editorRound2(row->consumption[4] * rates[2]);
     }
   }
 
@@ -6355,16 +6232,6 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
     return false;
   }
 
-  //-- The network and transport month amount stored with every record of
-  //-- this snapshot, prorated to each ring's period below. An unreadable
-  //-- settings block stores 0.0.
-  loggerSettingsConfig snapshotSettings;
-
-  if (loggerSettingsLoad(&snapshotSettings) != ESP_OK)
-  {
-    memset(&snapshotSettings, 0, sizeof snapshotSettings);
-  }
-
   uint64_t hourKey = 0u;
   (void)meterRingKey(&rings[LOGGER_RING_HOURS], timeStamp, &hourKey);
 
@@ -6398,10 +6265,9 @@ static bool storeSnapshot(uint64_t* outTimeStamp)
     uint64_t ringKey = 0u;
     (void)meterRingKey(&rings[ring], timeStamp, &ringKey);
 
-    //-- The network amount belongs to the ring's own period: the month
-    //-- amount prorated by real time to the period's actual length.
-    ringRecord.networkCostsEuro =
-        networkCostsForRing(ring, snapshotSettings.networkCostsPerMonthEuro, timeStamp);
+    //-- The pricing layer owns the fixed costs; without an accrual the row
+    //-- keeps what it holds.
+    ringRecord.networkCostsEuro = 0.0f;
 
     ringFileGranularity_t granularity = RING_FILE_GRANULARITY_NONE;
     uint64_t usedKey = 0u;

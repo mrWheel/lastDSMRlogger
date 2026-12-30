@@ -357,6 +357,45 @@ static void testUpgrade(void)
   double euro = 0.0;
   assert(!loggerTariffsPricingGetOpenFixedCosts(LOGGER_RING_MONTHS, 2701, &euro));
 }
+
+//-- Step 3: an accrual of an unaccepted document follows the migrated charge,
+//-- and a month without any charge keeps its row instead of becoming zero.
+static void testMigratedAccrual(void)
+{
+  const uint64_t jan = at(2027, 1, 1, 0, 0);
+  const uint64_t half = at(2027, 1, 16, 0, 0);
+  const uint64_t feb = at(2027, 2, 1, 0, 0);
+  januaryContract(10.00, 10.00);
+  freshLogger();
+  idle(jan, half, 3600);
+  snapshot(half);
+
+  januaryContract(75.00, 75.00);
+  migrationResult = LOGGER_CONTRACT_MIGRATE_COMMIT;
+  migrationMarks = 0;
+  restartLogger();
+  drainAt(half);
+  assert(migrationMarks == 1);
+  snapshot(half);
+  near(rowAt(LOGGER_RING_MONTHS, jan).meter.networkCostsEuro, 75.0 * 15 / 31);
+
+  //-- The accepted document has no recurring charge.
+  newContract();
+  addRevision(1, "2026-01-01 00:00", 0.25, 0.25, 0.0, 1.0, NAN);
+  loggerTariffsPricingRequestReload();
+  drainAt(half);
+  idle(half, feb, 3600);
+  near(rowAt(LOGGER_RING_MONTHS, jan).meter.networkCostsEuro, 75.0 * 15 / 31);
+
+  const loggerMeterRecord stored = {.networkCostsEuro = 42.0f};
+  uint64_t key = periodKeyFor(LOGGER_RING_MONTHS, feb);
+  assert(ringFileUpsert(handles[LOGGER_RING_MONTHS], stampFor(LOGGER_RING_MONTHS, key), &stored) ==
+         ESP_OK);
+  snapshot(feb + 600);
+  near(rowAt(LOGGER_RING_MONTHS, feb).meter.networkCostsEuro, 42.0);
+  idle(feb + 600, at(2027, 3, 1, 1, 0), 6 * 3600);
+  near(rowAt(LOGGER_RING_MONTHS, feb).meter.networkCostsEuro, 42.0);
+}
 #endif
 
 int main(void)
@@ -371,6 +410,7 @@ int main(void)
   testBoundaries();
   testFixedCosts();
   testUpgrade();
+  testMigratedAccrual();
 #endif
   closeRings();
   removeFiles();

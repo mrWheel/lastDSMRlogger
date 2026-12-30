@@ -12,5 +12,5 @@
 idf_component_register(
   SRCS "logger_tariffs.c" "logger_pricing.c"
   INCLUDE_DIRS "include"
-  REQUIRES espressif__cjson logger_settings logger_store logger_control logger_receiver logger_contract
+  REQUIRES espressif__cjson logger_settings logger_store logger_control logger_receiver logger_contract logger_events
 )

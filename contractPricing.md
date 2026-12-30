@@ -1,9 +1,9 @@
 # Contract-based pricing (issue #187): design note
 
-Buildnumber: 2 - Last update-date: 2026-12-30
+Buildnumber: 3 - Last update-date: 2026-12-30
 
 `energyContract.ini` becomes the only source of baseline prices and recurring
-costs. The work is split in five steps; steps 1 and 2 are implemented.
+costs. The work is split in five steps; steps 1 to 3 are implemented.
 
 ## 1. The resolver (step 1, done)
 
@@ -104,48 +104,51 @@ amounts), so no ring migration and no rebuild.
   cannot count twice. After a reboot, at most one hour is accrued again with the
   contract then installed.
 - The contract takes over `nc` once it configures a recurring charge in the
-  current month. An open row holding the prorated network setting keeps its
-  elapsed share. Until then the setting still supplies `nc`.
+  current month. An open row holding the prorated network amount keeps its
+  elapsed share.
 - Past 64 hours or 512 slices in one gap, only contract boundaries still split
   and the dynamic feed is ignored (estimated).
 
-### Open for step 3
+## 3. Migration (step 3, done)
 
-**Do not release step 2 without step 3.**
+`logger_contract_migrate.c`, run by the pricing task at the first contract
+load with a usable clock, until the NVS key `priceMigr` is set.
 
-- A device **without** a contract has no energy prices except the dynamic feed:
-  periods are flagged unpriced and get no money. Migration must install the
-  contract.
-- A device **with** an audit-only contract is now priced by it. Step 3 must put
-  the live rates and network amount in force and require acceptance of the
-  imported revisions.
-- `fixed.state` may already exist on such a device: the contract then owns
-  `nc`, and a month without charges accrues 0.
-- Still present and to be retired: the five price settings, the network amount,
-  schedule promotion, `loggerContractSeedFromLegacy()`, and the Settings and
-  contract-help texts saying the live prices price the records.
-- Step 4: the SPA does not yet show `unpriced`, `dyn` or `effective`.
-
-## 3. Migration (step 3)
-
-Back up the settings and any contract file first. Build the first revision from
-the five live rates (write all of them, zeros included) and the network amount
-as a recurring charge (zero included) with `proration = calendarDays`. Pending
-legacy schedules become revisions grouped by effective instant. An existing
-audit-only contract is preserved and not activated without acceptance. Install
-through the temporary-file/rename path, verify by reading back, and only then
-retire the legacy keys; rerunning must be a no-op. Imports of old settings never
-overwrite a contract. `loggerContractSeedFromLegacy()` omits zero values and
-prorates by elapsed time, so it needs changing. More than eight resulting
-revisions must be reported, not truncated. Then remove the legacy fields and
-schedule promotion.
+- The live settings become `R1` (no `effectiveFrom`): all five rates, zeros
+  included, and `[Charge.Network]` (zero included, `calendarDays`). Every
+  pending schedule instant adds a revision; at most six, within the limit of
+  eight. Due schedules apply through their date.
+- An existing contract that bills the same (now and at later starts, no other
+  future revision) is kept. Otherwise it is copied to
+  `energyContract.imported.ini` (never overwritten) before the migrated
+  document is installed and read back.
+- The retired values are copied to `premigration-settings.ini` (prices only).
+  The NVS blob keeps them unchanged for a firmware rollback; nothing else
+  reads them.
+- The marker is set last, after `fixed.state` is re-derived from the migrated
+  charge. An interrupted run repeats without loss. A failed run prices with
+  the migrated model from RAM, logs an event and is retried at the next boot.
+- All legacy values zero: nothing migrates (no unknown price becomes zero). A
+  contract saved through the web also sets the marker.
+- Review: `GET /api/v3/contract` reports `migration.state` `none`, `review`
+  (with `live` and `offered` terms: import T1/T2, export T1/T2, gas, fixed per
+  month) or `failed`. `POST /api/v3/contract/migration?action=accept|dismiss&
+  generation=N` ends it; the file is kept as `energyContract.original.ini`.
+  Accepting affects only what is measured afterwards.
+- A period for which the contract lists no recurring charge keeps the `nc` of
+  its row; it is not written as zero.
 
 ## 4. Costs, API and revision editor (step 4)
 
-- `allin` = stored `ti - te + tg + nc`; no auxiliary accrual in totals. Keep
+- `allin` = stored `ti - te + tg + nc` is in place. Keep
   `monthsPrecedingAverage()`.
+- Show `unpriced`, `dyn` and `effective` in the SPA; consider renaming Netw.
+  to Fixed Costs.
 - Editor: copy-on-write for shared plans, registers, rates and charges; keep
-  advanced and unknown entries; keep the stale-generation check.
+  advanced and unknown entries; keep the stale-generation check. It replaces
+  the basic setup, which today refuses to save over charges or several
+  revisions, so prices can only be changed by accepting an imported document
+  or through `POST /api/v3/contract`.
 - Delete (backend enforced): historical only, effective end at least one
   calendar year ago, clock synchronised.
 - Coverage tombstone: the deleted `[Revision.<id>]` keeps only `effectiveFrom`
@@ -157,7 +160,7 @@ schedule promotion.
 
 ## 5. Documentation and device test (step 5)
 
-Update README, projectPrompt, tariffs, dynamicPricing and the contract help (the
-help still describes the legacy fallback and netw. column), add single- and
-multi-revision example files, and test on the ESP32-S3: migration, reboot/OTA,
-MQTT/HTTP feed, editor, heap and stack high-water marks, P1 reception.
+Complete README, projectPrompt, tariffs, dynamicPricing and the contract help,
+add single- and multi-revision example files, and test on the ESP32-S3:
+migration, reboot/OTA, MQTT/HTTP feed, editor, heap and stack high-water marks,
+P1 reception.

@@ -22,9 +22,17 @@ kostenposten en de valuta.
 
 - **Installed: yes** — elk eurobedrag in de ringen voor uren, dagen en
   maanden wordt uit het contract berekend.
-- **Installed: no** — de logger waardeert met de instellingen onder
-  **Tariffs**: de handmatige tarief-1/2-prijzen, de schakelaar voor
-  dynamische tarieven en het maandbedrag netkosten.
+- **Installed: no** — alleen de dynamische tarieffeed kan prijzen (als
+  **Dynamic Tariffs** aanstaat). Al het andere blijft ongeprijsd en telt
+  nooit als nul euro.
+
+Het contract is de enige plaats voor vaste prijzen en terugkerende kosten.
+De vroegere prijs- en netkostenvelden van de **Tariffs**-instellingen zijn
+vervallen: bij de eerste start met deze firmware zijn ze in het contract
+omgezet. Verschilde een contract dat al op het apparaat stond daarvan, dan
+toont dit paneel **Imported contract**: dat wordt pas gebruikt na **Accept
+imported contract**; **Keep current prices** wijst het af. Het bestand
+blijft in beide gevallen bewaard.
 
 Een contract verandert nooit opgeslagen geschiedenis: zodra je er één
 opslaat, pakt het prijsmechanisme het **vanaf de volgende meting**
@@ -101,11 +109,6 @@ je bekijkt het, dan **[Validate]** en **[Save]**.
   opnieuw (herhaal de opslag dan).
 - **Download .ini** — slaat het documentvak op als `energyContract.ini`
   op jouw computer.
-- **Seed from current rates** — bouwt het document uit de huidige
-  **Tariffs**-instellingen (tarief 1/2 geleverd en ontvangen, gastarief,
-  en het maandbedrag netkosten als doorlopende kostenpost) en slaat het
-  op. De legacy-prijsbepaling blijft draaien totdat de opslag het
-  contract installeert; bekijk elk getal vóór het opslaan.
 
 ## 4. De plan-keuzelijsten en wat elke keuze berekent
 
@@ -115,7 +118,7 @@ je bekijkt het, dan **[Validate]** en **[Save]**.
 |---|---|---|
 | Fixed single rate | Eén tarief voor het hele kanaal | Levering € = (ΔT1 + ΔT2) × tarief 1 — elke geleverde kWh, welk register hij ook doorliep |
 | Fixed dual rate (T1 + T2) | Eén tarief per register | Levering € = ΔT1 × tarief 1 + ΔT2 × tarief 2 — tarief 1 hoort bij `1-0:1.8.1`, tarief 2 bij `1-0:1.8.2` |
-| Dynamic tariff feed | De tarieftabel bepaalt de prijs van het kanaal | Elk gewaardeerd deel neemt de leverprijs van het tarieftabel-interval dat op dat moment actief is; een deel dat de tabel niet dekt valt terug op de handmatige **Tariff 1 Delivered**-prijs uit de Tariffs-instellingen |
+| Dynamic tariff feed | De tarieftabel bepaalt de prijs van het kanaal | Elk gewaardeerd deel neemt de leverprijs van het tarieftabel-interval dat op dat moment actief is; een deel dat de tabel niet dekt gebruikt het terugvaltarief van het plan en blijft zonder zo'n tarief ongeprijsd |
 
 ### Terugleveringsplan elektriciteit (export)
 
@@ -124,7 +127,7 @@ je bekijkt het, dan **[Validate]** en **[Save]**.
 | No export | Het kanaal krijgt geen prijs | Teruggeleverde kWh verdienen geen credit; het exportbedrag blijft 0 |
 | Fixed single rate | Eén tarief voor het hele kanaal | Teruglevering € = (ΔErT1 + ΔErT2) × tarief 1 — een credit; een negatief tarief maakt er een kostenpost van |
 | Fixed dual rate (T1 + T2) | Eén tarief per register | Teruglevering € = ΔErT1 × tarief 1 + ΔErT2 × tarief 2 |
-| Dynamic tariff feed | De tarieftabel bepaalt de prijs van het kanaal | Elk gewaardeerd deel neemt de terugleverprijs van het actieve interval; niet-gedekte delen vallen terug op de handmatige **Tariff 1 Received**-prijs |
+| Dynamic tariff feed | De tarieftabel bepaalt de prijs van het kanaal | Elk gewaardeerd deel neemt de terugleverprijs van het actieve interval; niet-gedekte delen gebruiken het terugvaltarief van het plan en blijven anders ongeprijsd |
 
 ### Gasplan
 
@@ -171,12 +174,8 @@ De ringen bewaren **bedragen, nooit prijzen**: de €/kWh-kolommen van de
 tabellen worden achterwaarts berekend (bedrag ÷ kWh) voor weergave.
 
 Het contract bepaalt de prijzen van de ringen — de bewaarde bedragen
-achter Show RingFile, de grafieken, de editor en het all-in-totaal. Drie
-dingen blijven op de **Tariffs**-instellingen staan: de dynamische
-terugvalprijzen hierboven, de **Netw.**-kolom van de ring (het
-maandbedrag netkosten uitgesplitst: volledig per maand, een dertigste
-per dag, een dertigste van een dag per uur) en de live `Cost kWh`-regel
-van het TFT-paneel.
+achter Show RingFile, de grafieken, de editor, het all-in-totaal en de
+**Netw.**-kolom, met de over de periode opgebouwde terugkerende kosten.
 
 ## 6. Kostenposten en het all-in-bedrag
 
@@ -201,8 +200,7 @@ Het **all-in-bedrag** van een periode volgt één formule:
 
 **all-in = Levering − Teruglevering + Gas + de kostenposten-opbouw**
 
-(de uitgesplitste doorlopende kostenposten van het contract; het legacy
-maandbedrag netkosten wanneer geen contract draait). De Costs-weergave
+(de voor de periode opgebouwde terugkerende kosten). De Costs-weergave
 van de grafieken toont het naast de afgeleide tarieven: het effectieve
 leveringstarief (levering ÷ bruto geleverde kWh), het all-in
 elektriciteitstarief (all-in ÷ bruto geleverde kWh) en het effectieve

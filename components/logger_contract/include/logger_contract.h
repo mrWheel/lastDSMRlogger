@@ -605,11 +605,49 @@ esp_err_t loggerContractLoadState(loggerContractState* outState);
 //-- set.
 esp_err_t loggerContractSaveState(const loggerContractState* state);
 
-//-- Builds a state-seeding document from the current legacy NVS tariff
-//-- settings (the "seed the new INI from current rates" Settings action):
-//-- one initial revision with a fixed register plan per configured channel
-//-- and the combined network amount as one recurring charge. The caller
-//-- validates and saves it like any other document.
-esp_err_t loggerContractSeedFromLegacy(char* out, size_t outSize, size_t* outLength);
+//-- --------------------------------------------------------------------------
+//-- Effective terms and the one-time migration of the legacy price settings
+//-- --------------------------------------------------------------------------
+
+//-- What the contract charges at one instant (dynamic feed left out): import
+//-- T1, T2, export T1, T2, gas and the fixed costs of the local calendar month.
+//-- NAN where the contract does not say.
+#define LOGGER_CONTRACT_TERMS 6
+
+typedef struct
+{
+  double value[LOGGER_CONTRACT_TERMS];
+} loggerContractTerms;
+
+void loggerContractTermsAt(const loggerContract* contract, int64_t instantUnix,
+                           loggerContractTerms* out);
+
+typedef enum
+{
+  LOGGER_CONTRACT_MIGRATE_NONE = 0, //-- nothing to migrate: load the file as usual
+  LOGGER_CONTRACT_MIGRATE_WAIT,     //-- needs a usable clock first
+  LOGGER_CONTRACT_MIGRATE_COMMIT,   //-- install the model, then set the marker
+  LOGGER_CONTRACT_MIGRATE_FAILED,   //-- nothing durable; retried at the next boot
+} loggerContractMigrateResult;
+
+//-- Turns the legacy price settings into the authoritative contract. outModel
+//-- receives the model to price with (COMMIT, and FAILED when revisionCount is
+//-- not zero). A contract file that conflicts with the live settings is kept
+//-- as energyContract.imported.ini until the operator accepts or dismisses it.
+//-- The caller records the success with loggerSettingsSetPricingMigrated().
+loggerContractMigrateResult loggerContractMigrate(int64_t nowUnix, loggerContract* outModel);
+
+//-- True when the last migration attempt of this boot failed.
+bool loggerContractMigrationFailed(void);
+
+//-- The preserved document awaiting the operator: its text (false when none).
+bool loggerContractImportedRead(char* out, size_t outSize, size_t* outLength);
+
+//-- Ends the review: the preserved file is renamed to
+//-- energyContract.original.ini. Accepting saves the document first.
+esp_err_t loggerContractImportedResolve(void);
+
+//-- Copies a file through a temporary file and a rename.
+esp_err_t loggerContractCopyFile(const char* from, const char* to);
 
 #endif //-- LOGGER_CONTRACT_H

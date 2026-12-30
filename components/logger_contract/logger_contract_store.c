@@ -6,13 +6,11 @@
 //-- The file operations of the energy contract: the canonical INI writer
 //-- (CRLF, UTF-8, unknown entries preserved with an inactive-extension
 //-- flag), the bounded load/read/save/remove on the meter store's volume,
-//-- the checksummed activation state beside the file and the "seed the new
-//-- INI from current rates" generator that builds a starting document from
-//-- the legacy NVS tariff settings.
+//-- and the checksummed activation state beside the file.
 //--
 //-- Writes go through a temporary file with an fsync and a rename; the
 //-- previous file is kept as the last-known-good backup until the new one
-//-- is durable and restored when the replacement rename fails.
+//-- is durable.
 //-- ==========================================================================
 
 #include "logger_contract.h"
@@ -95,9 +93,45 @@ static ssize_t readBoundedFile(const char* path, char* buffer, size_t bufferSize
   return length;
 }
 
-//-- Writes data through a temporary file with an fsync and a rename; the
-//-- previous file (when present) is kept as the last-known-good backup and
-//-- restored when the replacement rename fails.
+esp_err_t loggerContractCopyFile(const char* from, const char* to)
+{
+  char temporaryPath[184];
+  char chunk[128];
+  snprintf(temporaryPath, sizeof temporaryPath, "%s.tmp", to);
+
+  FILE* source = fopen(from, "rb");
+
+  if (source == NULL)
+  {
+    return ESP_FAIL;
+  }
+
+  FILE* target = fopen(temporaryPath, "wb");
+  bool ok = (target != NULL);
+  size_t count = 0;
+
+  while (ok && ((count = fread(chunk, 1, sizeof chunk, source)) > 0))
+  {
+    ok = (fwrite(chunk, 1, count, target) == count);
+  }
+
+  ok = ok && !ferror(source) && (fflush(target) == 0) && (fsync(fileno(target)) == 0);
+  fclose(source);
+
+  if (target != NULL)
+  {
+    ok = (fclose(target) == 0) && ok;
+  }
+
+  if (!ok || (rename(temporaryPath, to) != 0))
+  {
+    remove(temporaryPath);
+    return ESP_FAIL;
+  }
+
+  return ESP_OK;
+}
+
 static esp_err_t writeAtomic(const char* path, const char* data, size_t length,
                              const char* backupPath)
 {
@@ -125,27 +159,21 @@ static esp_err_t writeAtomic(const char* path, const char* data, size_t length,
     return ESP_ERR_NO_MEM;
   }
 
-  bool hadPrevious = (access(path, F_OK) == 0);
+  //-- The LittleFS VFS has no access(). The backup is a copy, so the file
+  //-- stays in place until the rename replaces it.
+  struct stat info;
 
-  if (hadPrevious && (backupPath != NULL))
+  if ((backupPath != NULL) && (stat(path, &info) == 0) &&
+      (loggerContractCopyFile(path, backupPath) != ESP_OK))
   {
-    if (rename(path, backupPath) != 0)
-    {
-      remove(temporaryPath);
-      return ESP_FAIL;
-    }
+    remove(temporaryPath);
+    return ESP_FAIL;
   }
 
   LOGGER_LOGI(tag, "atomic write: renaming %s into place", path);
 
   if (rename(temporaryPath, path) != 0)
   {
-    if (hadPrevious && (backupPath != NULL))
-    {
-      //-- Put the last-known-good file back where it was.
-      rename(backupPath, path);
-    }
-
     return ESP_FAIL;
   }
 
@@ -1148,170 +1176,4 @@ esp_err_t loggerContractSaveState(const loggerContractState* state)
   char path[176];
   contractPath(path, sizeof path, CONTRACT_STATE_NAME);
   return writeAtomic(path, text, (size_t)length, NULL);
-}
-
-//-- --------------------------------------------------------------------------
-//-- Seed from the legacy NVS tariff settings
-//-- --------------------------------------------------------------------------
-
-esp_err_t loggerContractSeedFromLegacy(char* out, size_t outSize, size_t* outLength)
-{
-  if ((out == NULL) || (outLength == NULL))
-  {
-    return ESP_ERR_INVALID_ARG;
-  }
-
-  loggerSettingsConfig settings;
-
-  if (loggerSettingsLoad(&settings) != ESP_OK)
-  {
-    return ESP_ERR_NOT_FOUND;
-  }
-
-  Writer writer;
-  writer.buffer = out;
-  writer.size = outSize;
-  writer.length = 0;
-  writer.overflow = false;
-  out[0] = '\0';
-
-  char generatedAt[24];
-  loggerContractFormatLocalTime((int64_t)time(NULL), LOGGER_CONTRACT_NO_OFFSET, generatedAt,
-                                sizeof generatedAt);
-  char number[48];
-
-  appendText(&writer, "; energyContract.ini seeded from the legacy NVS tariff settings\r\n");
-  appendFormat(&writer, "; generated %s - review every figure before saving\r\n", generatedAt);
-  appendText(&writer, "\r\n[Contract]\r\n");
-  appendText(&writer, "schemaVersion = 1\r\n");
-  appendText(&writer, "contractCurrency = EUR\r\n");
-  appendText(&writer, "defaultVatPercent = 21\r\n");
-  appendText(&writer, "\r\n");
-
-  bool hasImport =
-      (settings.tariff1ImportPricePerKwh != 0.0f) || (settings.tariff2ImportPricePerKwh != 0.0f);
-  bool hasExport =
-      (settings.tariff1ExportPricePerKwh != 0.0f) || (settings.tariff2ExportPricePerKwh != 0.0f);
-  bool hasGas = (settings.tariffGasPricePerM3 != 0.0f);
-
-  appendText(&writer, "[Revision.R1]\r\n");
-  appendFormat(&writer, "effectiveFrom = %s\r\n", generatedAt);
-  appendText(&writer, "; the seeded rates stand from this moment on\r\n");
-
-  if (hasImport)
-  {
-    appendText(&writer, "importPlan = ImportFixed\r\n");
-  }
-
-  if (hasExport)
-  {
-    appendText(&writer, "exportPlan = ExportFixed\r\n");
-  }
-
-  if (hasGas)
-  {
-    appendText(&writer, "gasPlan = GasFixed\r\n");
-  }
-
-  if (settings.networkCostsPerMonthEuro > 0.0f)
-  {
-    appendText(&writer, "chargeIds = Network\r\n");
-  }
-
-  appendText(&writer, "\r\n");
-
-  if (hasImport)
-  {
-    appendText(&writer, "[Plan.ImportFixed]\r\n"
-                        "channel = import\r\n"
-                        "pricingMode = register\r\n"
-                        "registerIds = ImportT1,ImportT2\r\n"
-                        "\r\n"
-                        "[Register.ImportT1]\r\n"
-                        "registerId = 1-0:1.8.1\r\n"
-                        "rateId = ImportT1\r\n"
-                        "\r\n"
-                        "[Register.ImportT2]\r\n"
-                        "registerId = 1-0:1.8.2\r\n"
-                        "rateId = ImportT2\r\n"
-                        "\r\n"
-                        "[Rate.ImportT1]\r\n");
-    formatNumber((double)settings.tariff1ImportPricePerKwh, number, sizeof number);
-    appendFormat(&writer, "unitRate = %s\r\n", number);
-    appendText(&writer,
-               "rateUnit = kwh\r\npriceBasis = finalGross\r\ntaxTreatment = gross\r\n\r\n");
-    appendText(&writer, "[Rate.ImportT2]\r\n");
-    formatNumber((double)settings.tariff2ImportPricePerKwh, number, sizeof number);
-    appendFormat(&writer, "unitRate = %s\r\n", number);
-    appendText(&writer,
-               "rateUnit = kwh\r\npriceBasis = finalGross\r\ntaxTreatment = gross\r\n\r\n");
-  }
-
-  if (hasExport)
-  {
-    appendText(&writer, "[Plan.ExportFixed]\r\n"
-                        "channel = export\r\n"
-                        "pricingMode = register\r\n"
-                        "registerIds = ExportT1,ExportT2\r\n"
-                        "\r\n"
-                        "[Register.ExportT1]\r\n"
-                        "registerId = 1-0:2.8.1\r\n"
-                        "rateId = ExportT1\r\n"
-                        "\r\n"
-                        "[Register.ExportT2]\r\n"
-                        "registerId = 1-0:2.8.2\r\n"
-                        "rateId = ExportT2\r\n"
-                        "\r\n"
-                        "[Rate.ExportT1]\r\n");
-    formatNumber((double)settings.tariff1ExportPricePerKwh, number, sizeof number);
-    appendFormat(&writer, "unitRate = %s\r\n", number);
-    appendText(&writer,
-               "rateUnit = kwh\r\npriceBasis = finalGross\r\ntaxTreatment = gross\r\n\r\n");
-    appendText(&writer, "[Rate.ExportT2]\r\n");
-    formatNumber((double)settings.tariff2ExportPricePerKwh, number, sizeof number);
-    appendFormat(&writer, "unitRate = %s\r\n", number);
-    appendText(&writer,
-               "rateUnit = kwh\r\npriceBasis = finalGross\r\ntaxTreatment = gross\r\n\r\n");
-  }
-
-  if (hasGas)
-  {
-    appendText(&writer, "[Plan.GasFixed]\r\n"
-                        "channel = gas\r\n"
-                        "pricingMode = fixed\r\n"
-                        "rateId = GasM3\r\n"
-                        "gasBillingUnit = m3\r\n"
-                        "\r\n"
-                        "[Rate.GasM3]\r\n");
-    formatNumber((double)settings.tariffGasPricePerM3, number, sizeof number);
-    appendFormat(&writer, "unitRate = %s\r\n", number);
-    appendText(&writer, "rateUnit = m3\r\npriceBasis = finalGross\r\ntaxTreatment = gross\r\n\r\n");
-  }
-
-  if (settings.networkCostsPerMonthEuro > 0.0f)
-  {
-    appendText(&writer,
-               "; informational: the ring's Netw column keeps using the NVS value; this line\r\n"
-               "; feeds the contract's all-in amount only\r\n"
-               "[Charge.Network]\r\n"
-               "chargeName = Network and transport costs\r\n"
-               "category = network\r\n"
-               "channel = import\r\n"
-               "basis = recurring\r\n");
-    formatNumber((double)settings.networkCostsPerMonthEuro, number, sizeof number);
-    appendFormat(&writer, "amount = %s\r\n", number);
-    appendText(&writer, "unit = kwh\r\n"
-                        "period = month\r\n"
-                        "proration = elapsed\r\n"
-                        "taxTreatment = gross\r\n"
-                        "\r\n");
-  }
-
-  if (writer.overflow)
-  {
-    return ESP_ERR_INVALID_SIZE;
-  }
-
-  *outLength = writer.length;
-  return ESP_OK;
 }

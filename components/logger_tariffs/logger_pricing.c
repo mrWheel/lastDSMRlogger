@@ -42,6 +42,7 @@
 #include "freertos/task.h"
 #include "logger_control.h"
 #include "logger_contract.h"
+#include "logger_events.h"
 #include "logger_settings.h"
 #include "logger_tariffs.h"
 
@@ -854,7 +855,10 @@ static void advanceFixedCosts(uint64_t nowUnix)
         break;
       }
 
-      if (retained)
+      //-- A period the contract has no recurring charge for is missing
+      //-- information, not a zero amount: its row keeps what it holds.
+      if (retained &&
+          (((period->accrued + step) != 0.0) || contractFixedCosts(start, end).configured))
       {
         const loggerStorePeriodAmounts amounts = {.setFixedCosts = true,
                                                   .fixedCostsEuro = period->accrued + step};
@@ -883,6 +887,34 @@ static void advanceFixedCosts(uint64_t nowUnix)
   }
 }
 
+//-- After the migration the live settings' charge is in force: an accrual
+//-- made under the earlier, unaccepted document is derived again from it.
+//-- Repeating this gives the same amounts.
+static void fixedRebase(void)
+{
+  xSemaphoreTake(pricingMutex, portMAX_DELAY);
+  fixedLoad();
+
+  if (fixedActive)
+  {
+    for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+    {
+      FixedPeriod* period = &fixedState.period[ring];
+      loggerContractFixedCosts costs =
+          contractFixedCosts((uint64_t)period->startUnix, (uint64_t)period->watermarkUnix);
+
+      if (costs.configured)
+      {
+        period->accrued = costs.amount;
+      }
+    }
+
+    fixedSave();
+  }
+
+  xSemaphoreGive(pricingMutex);
+}
+
 bool loggerTariffsPricingGetOpenFixedCosts(loggerMeterRing_t ring, uint64_t key, double* outEuro)
 {
   if ((outEuro == NULL) || (ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) ||
@@ -899,7 +931,11 @@ bool loggerTariffsPricingGetOpenFixedCosts(loggerMeterRing_t ring, uint64_t key,
   if (active)
   {
     const FixedPeriod* period = &fixedState.period[ring];
-    *outEuro = (period->key == (uint32_t)key) ? period->accrued : (double)NAN;
+    bool known = (period->key == (uint32_t)key) &&
+                 ((period->accrued != 0.0) ||
+                  contractFixedCosts((uint64_t)period->startUnix, (uint64_t)period->watermarkUnix)
+                      .configured);
+    *outEuro = known ? period->accrued : (double)NAN;
   }
 
   xSemaphoreGive(pricingMutex);
@@ -918,6 +954,34 @@ bool loggerTariffsPricingPeriodFixedCosts(loggerMeterRing_t ring, uint64_t key, 
   loggerContractFixedCosts costs = contractFixedCosts(start, periodEndFor(ring, start));
   *outEuro = costs.amount;
   return costs.configured;
+}
+
+bool loggerTariffsPricingPeriodRates(loggerMeterRing_t ring, uint64_t key, float rates[3])
+{
+  uint64_t start = 0u;
+
+  if ((rates == NULL) || !periodStartFor(ring, key, &start))
+  {
+    return false;
+  }
+
+  loggerContractTerms terms;
+  loggerContractLock();
+  loggerContractTermsAt(loggerContractActive(), (int64_t)start, &terms);
+  loggerContractUnlock();
+
+  const double values[3] = {(terms.value[0] + terms.value[1]) / 2.0,
+                            (terms.value[2] + terms.value[3]) / 2.0, terms.value[4]};
+  bool complete = true;
+
+  for (int index = 0; index < 3; index++)
+  {
+    bool known = !isnan(values[index]);
+    rates[index] = known ? (float)values[index] : 0.0f;
+    complete = complete && known;
+  }
+
+  return complete;
 }
 
 //-- The auxiliary record of one ring period for the web layer (false when
@@ -1498,8 +1562,26 @@ static bool loadAndInstallContract(int64_t hintUnix)
   }
 
   bool installed = false;
-  loggerContractParseResult result;
-  esp_err_t loadResult = loggerContractLoad(model, &installed, &result);
+  loggerContractParseResult result = {.ok = true};
+  esp_err_t loadResult = ESP_OK;
+  int64_t clock = (hintUnix >= (int64_t)PRICING_CLOCK_FLOOR) ? hintUnix : (int64_t)time(NULL);
+  loggerContractMigrateResult migration = loggerContractMigrate(clock, model);
+
+  if (migration == LOGGER_CONTRACT_MIGRATE_WAIT)
+  {
+    free(model);
+    return false;
+  }
+
+  if (migration == LOGGER_CONTRACT_MIGRATE_NONE)
+  {
+    loadResult = loggerContractLoad(model, &installed, &result);
+  }
+  else
+  {
+    //-- The live rates price at once, also when they could not be stored.
+    installed = (model->revisionCount > 0u);
+  }
   bool ok = false;
 
   if ((loadResult == ESP_OK) && installed)
@@ -1547,6 +1629,25 @@ static bool loadAndInstallContract(int64_t hintUnix)
   }
 
   free(model);
+
+  if (ok && (migration == LOGGER_CONTRACT_MIGRATE_COMMIT))
+  {
+    fixedRebase();
+
+    if (loggerSettingsSetPricingMigrated() != ESP_OK)
+    {
+      LOGGER_LOGE(tag, "the migration marker could not be stored, repeated at the next boot");
+    }
+    else
+    {
+      LOGGER_LOGI(tag, "the legacy price settings are now the energy contract");
+    }
+  }
+  else if (migration == LOGGER_CONTRACT_MIGRATE_FAILED)
+  {
+    loggerEventsLog("contract", "price migration failed");
+  }
+
   return ok;
 }
 
@@ -1561,8 +1662,9 @@ static void tryLoadContract(int64_t hintUnix)
     return;
   }
 
-  contractLoadAttempted = true;
-  loadAndInstallContract(hintUnix);
+  //-- A migration waiting for the clock is tried again with the next call.
+  contractLoadAttempted =
+      loadAndInstallContract(hintUnix) || (hintUnix >= (int64_t)PRICING_CLOCK_FLOOR);
 }
 
 //-- The worker's swap point after a web save or seed: the reading queue has
@@ -1792,7 +1894,7 @@ static void saveFixedState(void)
 
 //-- Prices every queued reading, on the calling (store) task, so the store
 //-- hooks always see consistent state. Also the place a saved contract is
-//-- swapped in and due scheduled tariff prices take over.
+//-- swapped in.
 void loggerTariffsPricingDrain(void)
 {
   if (pricingQueueMutex == NULL)
@@ -1840,11 +1942,6 @@ void loggerTariffsPricingDrain(void)
     saveFixedState();
     reloadContractModel();
   }
-
-  //-- Every scheduled tariff price change whose effective instant has arrived
-  //-- takes over its live price here, so the engine values the next reading
-  //-- with the new rate without the browser or a save being involved.
-  (void)loggerSettingsApplyDueTariffSchedules();
 }
 
 void loggerTariffsPricingFeedReading(const loggerTelegramReading* reading)

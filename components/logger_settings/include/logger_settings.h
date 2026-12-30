@@ -408,14 +408,11 @@ bool loggerSettingsValidate(const loggerSettingsConfig* config);
 //-- Validates and persists the complete configuration as one operation.
 esp_err_t loggerSettingsSave(const loggerSettingsConfig* config);
 
-//-- Applies every scheduled tariff price change whose effective instant has
-//-- arrived: the scheduled rate replaces the live price and the schedule
-//-- clears (the swapped configuration is persisted). Only runs with a
-//-- usable clock (LOGGER_SETTINGS_CLOCK_FLOOR); a time below the floor
-//-- leaves every schedule pending. Returns the number of schedules applied
-//-- (0 when none was due, when the clock is not usable yet, or when nothing
-//-- could be read or stored).
-uint8_t loggerSettingsApplyDueTariffSchedules(void);
+//-- The one-time move of the legacy price settings (the five prices, their
+//-- schedules and the network amount) into the energy contract (issue #187).
+//-- Once set, those fields are dead storage, kept for a firmware rollback.
+bool loggerSettingsPricingMigrated(void);
+esp_err_t loggerSettingsSetPricingMigrated(void);
 
 //-- --------------------------------------------------------------------------
 //-- Plain ascii ini export and import (the telnet console's settings

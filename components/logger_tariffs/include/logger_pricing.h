@@ -144,6 +144,10 @@ bool loggerTariffsPricingGetOpenFixedCosts(loggerMeterRing_t ring, uint64_t key,
 //-- when the contract configures none for it.
 bool loggerTariffsPricingPeriodFixedCosts(loggerMeterRing_t ring, uint64_t key, double* outEuro);
 
+//-- Store hook: the contract's mean import and export price of the two
+//-- registers and the gas price at the start of a period (imports).
+bool loggerTariffsPricingPeriodRates(loggerMeterRing_t ring, uint64_t key, float rates[3]);
+
 //-- --------------------------------------------------------------------------
 //-- Lifecycle
 //-- --------------------------------------------------------------------------

@@ -104,31 +104,17 @@ static bool meterRingKey(const MeterRing* ring, uint64_t timeStamp, uint64_t* ou
   }
   return true;
 }
-typedef struct {
-  float tariff1ImportPricePerKwh;
-  float tariff2ImportPricePerKwh;
-  float tariff1ExportPricePerKwh;
-  float tariff2ExportPricePerKwh;
-  float tariffGasPricePerM3;
-  float networkCostsPerMonthEuro;
-} loggerSettingsConfig;
-static esp_err_t loggerSettingsLoad(loggerSettingsConfig* out) {
-  memset(out, 0, sizeof *out);
-  out->tariff1ImportPricePerKwh = 2.0f;
-  out->tariff2ImportPricePerKwh = 4.0f;
-  out->tariff1ExportPricePerKwh = 1.0f;
-  out->tariff2ExportPricePerKwh = 3.0f;
-  out->tariffGasPricePerM3 = 5.0f;
-  out->networkCostsPerMonthEuro = 30.0f;
-  return ESP_OK;
-}
 const char* loggerStoreRingName(loggerMeterRing_t ring) {
   static const char* names[] = {"hours", "days", "months"};
   return names[ring];
 }
 static void* storeAllocateZeroed(size_t count, size_t size) { return calloc(count, size); }
-static float networkCostsForRing(loggerMeterRing_t ring, float monthly, uint64_t stamp) {
-  (void)ring; (void)monthly; (void)stamp; return 0.0f;
+//-- Stand-ins for the contract: mean rates 3 and 2, gas 5.
+static float importedFixedCosts(loggerMeterRing_t ring, uint64_t stamp) {
+  (void)ring; (void)stamp; return 0.0f;
+}
+static void importedRates(loggerMeterRing_t ring, uint64_t stamp, float rates[3]) {
+  (void)ring; (void)stamp; rates[0] = 3.0f; rates[1] = 2.0f; rates[2] = 5.0f;
 }
 typedef struct {
   bool valid;

@@ -108,11 +108,8 @@ esp_err_t loggerStoreUpsertOpenRow(ringFileHandle_t* handle, const loggerStorePr
       (hooks->getOpenFixedCosts != NULL) && hooks->getOpenFixedCosts(ring, ringKey, &fixedCosts);
   esp_err_t result = ringFileReadByKey(handle, usedKey, &entry);
 
-  if (accrues)
-  {
-    float kept = (result == ESP_OK) ? entry.meter.networkCostsEuro : 0.0f;
-    record->networkCostsEuro = isnan(fixedCosts) ? kept : (float)fixedCosts;
-  }
+  float kept = (result == ESP_OK) ? entry.meter.networkCostsEuro : record->networkCostsEuro;
+  record->networkCostsEuro = (accrues && !isnan(fixedCosts)) ? (float)fixedCosts : kept;
 
   record->tariffAmountImportEuro = 0.0f;
   record->tariffAmountExportEuro = 0.0f;

@@ -205,7 +205,7 @@ extern const char contractHelpNlEnd[] asm("_binary_contractHelp_nl_md_end");
 //-- roughly double the document plus the summary. The POST body carries one
 //-- candidate document, raw (not form-encoded): the file limit plus headroom
 //-- for the trailing NUL.
-#define WEB_CONTRACT_JSON_BYTES (36u * 1024u)
+#define WEB_CONTRACT_JSON_BYTES (80u * 1024u)
 #define WEB_CONTRACT_BODY_MAX (LOGGER_CONTRACT_FILE_MAX_BYTES + 64u)
 
 //-- --------------------------------------------------------------------------
@@ -966,6 +966,38 @@ static bool mbusTypeFromString(const char* text, dsmrMbusDeviceType* out)
   return false;
 }
 
+//-- One derived price of the settings frame: null when unavailable.
+static void appendPriceField(stringBuilder* sb, const char* name, double value)
+{
+  if (isnan(value))
+  {
+    sbAppendFmt(sb, ",\"%s\":null", name);
+  }
+  else
+  {
+    sbAppendFmt(sb, ",\"%s\":%.5f", name, value);
+  }
+}
+
+//-- The former price settings as read-only fields: what the installed contract
+//-- charges now (the SPA's ring editor and tariff graph read them).
+static void appendContractPriceJson(stringBuilder* sb)
+{
+  static const char* const names[LOGGER_CONTRACT_TERMS] = {
+      "tariff1ImportPricePerKwh", "tariff2ImportPricePerKwh", "tariff1ExportPricePerKwh",
+      "tariff2ExportPricePerKwh", "tariffGasPricePerM3",      "networkCostsPerMonthEuro"};
+  loggerContractTerms terms;
+
+  loggerContractLock();
+  loggerContractTermsAt(loggerContractActive(), (int64_t)time(NULL), &terms);
+  loggerContractUnlock();
+
+  for (int index = 0; index < LOGGER_CONTRACT_TERMS; index++)
+  {
+    appendPriceField(sb, names[index], terms.value[index]);
+  }
+}
+
 static void appendSettingsJson(stringBuilder* sb, const loggerSettingsConfig* config)
 {
   sbAppendFmt(sb, "{\"rxGpio\":%d,\"intervalSeconds\":%" PRIu32 ",\"country\":", config->rxGpio,
@@ -1024,50 +1056,19 @@ static void appendSettingsJson(stringBuilder* sb, const loggerSettingsConfig* co
   sbAppendFmt(sb, ",\"fixedIpLastOctet\":%u", (unsigned)config->fixedIpLastOctet);
 
   //-- Meter store and tariffs: the three per-ring rfs synchronisation
-  //-- intervals, the manual tariff prices (the import and export price of
-  //-- both energy tariffs and the gas price) and the dynamic tariffs switch.
+  //-- intervals, the contract's prices of this moment and the dynamic tariffs
+  //-- switch.
   sbAppendFmt(sb, ",\"rfsSyncHoursMinutes\":%u", (unsigned)config->rfsSyncHoursMinutes);
   sbAppendFmt(sb, ",\"rfsSyncDaysMinutes\":%u", (unsigned)config->rfsSyncDaysMinutes);
   sbAppendFmt(sb, ",\"rfsSyncMonthsMinutes\":%u", (unsigned)config->rfsSyncMonthsMinutes);
   sbAppendFmt(sb, ",\"saveCoredump\":%s", config->saveCoredump ? "true" : "false");
-  sbAppendFmt(sb, ",\"tariff1ImportPricePerKwh\":%.5f", (double)config->tariff1ImportPricePerKwh);
-  sbAppendFmt(sb, ",\"tariff2ImportPricePerKwh\":%.5f", (double)config->tariff2ImportPricePerKwh);
-  sbAppendFmt(sb, ",\"tariff1ExportPricePerKwh\":%.5f", (double)config->tariff1ExportPricePerKwh);
-  sbAppendFmt(sb, ",\"tariff2ExportPricePerKwh\":%.5f", (double)config->tariff2ExportPricePerKwh);
-  sbAppendFmt(sb, ",\"tariffGasPricePerM3\":%.5f", (double)config->tariffGasPricePerM3);
 
-  //-- Scheduled tariff price changes ("Effective from"): the rate that takes
-  //-- over each live price at its effective instant, and the instant itself
-  //-- as UTC epoch seconds (0 means no change is scheduled). The device
-  //-- swaps a due change into the live price on its own, so the pricing
-  //-- engine only ever reads the live prices above.
-  sbAppendFmt(sb, ",\"tariff1Scheduled\":%.5f",
-              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].scheduledPrice);
-  sbAppendFmt(sb, ",\"tariff1From\":%lld",
-              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].effectiveFromUnix);
-  sbAppendFmt(sb, ",\"tariff2Scheduled\":%.5f",
-              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].scheduledPrice);
-  sbAppendFmt(sb, ",\"tariff2From\":%lld",
-              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT2].effectiveFromUnix);
-  sbAppendFmt(sb, ",\"tariff1ExportScheduled\":%.5f",
-              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].scheduledPrice);
-  sbAppendFmt(sb, ",\"tariff1ExportFrom\":%lld",
-              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT1].effectiveFromUnix);
-  sbAppendFmt(sb, ",\"tariff2ExportScheduled\":%.5f",
-              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].scheduledPrice);
-  sbAppendFmt(sb, ",\"tariff2ExportFrom\":%lld",
-              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_EXPORT2].effectiveFromUnix);
-  sbAppendFmt(sb, ",\"tariffGasScheduled\":%.5f",
-              (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].scheduledPrice);
-  sbAppendFmt(sb, ",\"tariffGasFrom\":%lld",
-              (long long)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_GAS].effectiveFromUnix);
+  //-- The price fields are derived from the contract (read-only; NULL where it
+  //-- does not say).
+  appendContractPriceJson(sb);
 
   sbAppend(sb, ",\"dynamicTariffsEnabled\":");
   sbAppend(sb, config->dynamicTariffsEnabled ? "true" : "false");
-
-  //-- The fixed monthly network and transport amount: prefilled into the
-  //-- settings view and read by the Months view's Costs presentation.
-  sbAppendFmt(sb, ",\"networkCostsPerMonthEuro\":%.2f", (double)config->networkCostsPerMonthEuro);
 
   sbAppend(sb, ",\"mbus\":[");
 
@@ -1288,90 +1289,6 @@ static void copyTrimmed(char* dst, size_t dstSize, const char* src)
   dst[length] = '\0';
 }
 
-//-- One manual tariff price from form text: an unusable value (not a
-//-- number, out of the sanity bounds) becomes 0.0.
-static float parseTariffPrice(const char* text)
-{
-  double value = atof(text);
-
-  if (!isfinite(value) || (value < (double)LOGGER_SETTINGS_TARIFF_PRICE_MIN) ||
-      (value > (double)LOGGER_SETTINGS_TARIFF_PRICE_MAX))
-  {
-    return 0.0f;
-  }
-
-  return (float)value;
-}
-
-//-- The fixed monthly network and transport amount from form text: an
-//-- unusable value (not a number, out of the sanity bounds) becomes 0.0.
-static float parseNetworkCosts(const char* text)
-{
-  double value = atof(text);
-
-  if (!isfinite(value) || (value < (double)LOGGER_SETTINGS_NETWORK_COST_MIN_EURO) ||
-      (value > (double)LOGGER_SETTINGS_NETWORK_COST_MAX_EURO))
-  {
-    return 0.0f;
-  }
-
-  return (float)value;
-}
-
-//-- One scheduled tariff price change ("Effective from") from the form text:
-//-- the effective instant (UTC epoch seconds, the browser converts the local
-//-- date-time it shows) the scheduled rate takes over at, and the rate
-//-- itself. An absent or empty date clears the schedule; a date demands a
-//-- usable rate, so a schedule can never go pending without a price. Writes
-//-- the failure reason into errText and returns false when the date or the
-//-- rate is unusable.
-static bool applyTariffSchedule(loggerSettingsConfig* candidate, const char* body,
-                                const char* fromName, const char* rateName, size_t scheduleIndex,
-                                const char* tariffName, char* errText, size_t errSize)
-{
-  char fromText[24];
-  char rateText[24];
-
-  loggerTariffSchedule* schedule = &candidate->tariffSchedules[scheduleIndex];
-
-  if (!formGet(body, fromName, fromText, sizeof fromText) || (fromText[0] == '\0'))
-  {
-    schedule->scheduledPrice = 0.0f;
-    schedule->effectiveFromUnix = 0;
-    return true;
-  }
-
-  char* end = NULL;
-  long long epoch = strtoll(fromText, &end, 10);
-
-  if ((end == fromText) || (*end != '\0'))
-  {
-    snprintf(errText, errSize, "the effective date of %s is not a valid instant", tariffName);
-    return false;
-  }
-
-  if (!formGet(body, rateName, rateText, sizeof rateText) || (rateText[0] == '\0'))
-  {
-    snprintf(errText, errSize, "%s: a scheduled rate is required with the effective date",
-             tariffName);
-    return false;
-  }
-
-  double rate = strtod(rateText, &end);
-
-  if ((end == rateText) || (*end != '\0') || !isfinite(rate) ||
-      (rate < (double)LOGGER_SETTINGS_TARIFF_PRICE_MIN) ||
-      (rate > (double)LOGGER_SETTINGS_TARIFF_PRICE_MAX))
-  {
-    snprintf(errText, errSize, "%s: the scheduled rate is not a usable price", tariffName);
-    return false;
-  }
-
-  schedule->scheduledPrice = (float)rate;
-  schedule->effectiveFromUnix = (int64_t)epoch;
-  return true;
-}
-
 //-- Lowercases every letter of the buffer in place (hostname spelling).
 static void lowercaseText(char* text)
 {
@@ -1389,8 +1306,7 @@ static void lowercaseText(char* text)
 //-- Activates and persists one complete candidate configuration: the
 //-- receiver takes it over (the previous configuration rolls back on a
 //-- failure), the versioned blob is stored (the previous configuration is
-//-- restored when persistence fails), a tariff schedule whose instant has
-//-- arrived swaps into its live price, the board display settings apply and
+//-- restored when persistence fails), the board display settings apply and
 //-- the application's callback adopts the network identity and MQTT. NULL on
 //-- success, otherwise the failure reason. Shared by the form save and the
 //-- ini import of the settings POST.
@@ -1421,11 +1337,6 @@ static const char* applySettingsCandidate(loggerSettingsConfig* candidate,
 
     return "persistence failed";
   }
-
-  //-- A scheduled tariff change whose effective instant has already arrived
-  //-- takes over its live price right away, so the fresh configuration the
-  //-- SPA reads back after the save already shows the swapped prices.
-  (void)loggerSettingsApplyDueTariffSchedules();
 
   //-- The persisted configuration owns the board display mode, the panel
   //-- orientation and the idle display time-out too: apply them only now,
@@ -1551,6 +1462,19 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
 
   //-- Core dump file switch: an absent field keeps the stored choice.
   candidate.saveCoredump = haveCarried && carried.saveCoredump;
+
+  //-- The retired price settings are never edited: what is stored stays, for
+  //-- the migration and a firmware rollback.
+  if (haveCarried)
+  {
+    candidate.tariff1ImportPricePerKwh = carried.tariff1ImportPricePerKwh;
+    candidate.tariff2ImportPricePerKwh = carried.tariff2ImportPricePerKwh;
+    candidate.tariff1ExportPricePerKwh = carried.tariff1ExportPricePerKwh;
+    candidate.tariff2ExportPricePerKwh = carried.tariff2ExportPricePerKwh;
+    candidate.tariffGasPricePerM3 = carried.tariffGasPricePerM3;
+    candidate.networkCostsPerMonthEuro = carried.networkCostsPerMonthEuro;
+    memcpy(candidate.tariffSchedules, carried.tariffSchedules, sizeof candidate.tariffSchedules);
+  }
 
   if (formGet(body, "saveCoredump", text, sizeof text))
   {
@@ -1732,64 +1656,9 @@ static const char* applySettingsFromForm(const char* body, char* errText, size_t
     *ringSyncFields[index].target = (uint16_t)minutes;
   }
 
-  //-- Manual tariff prices (the import and export price of both energy
-  //-- tariffs and the gas price): an unusable value becomes 0.0 (out of
-  //-- range or not a number), which simply earns nothing until it is
-  //-- corrected.
-  candidate.tariff1ImportPricePerKwh =
-      formGet(body, "tariff1", text, sizeof text) ? parseTariffPrice(text) : 0.0f;
-  candidate.tariff2ImportPricePerKwh =
-      formGet(body, "tariff2", text, sizeof text) ? parseTariffPrice(text) : 0.0f;
-  candidate.tariff1ExportPricePerKwh =
-      formGet(body, "tariff1Export", text, sizeof text) ? parseTariffPrice(text) : 0.0f;
-  candidate.tariff2ExportPricePerKwh =
-      formGet(body, "tariff2Export", text, sizeof text) ? parseTariffPrice(text) : 0.0f;
-  candidate.tariffGasPricePerM3 =
-      formGet(body, "tariffGas", text, sizeof text) ? parseTariffPrice(text) : 0.0f;
-
-  //-- Scheduled tariff price changes ("Effective from"): one rate plus an
-  //-- effective instant per price. A date demands a usable rate (the save is
-  //-- refused otherwise); an empty date clears the schedule. A change whose
-  //-- instant has already arrived is applied right after the save, so the
-  //-- fresh configuration the SPA reads back already shows the swapped prices.
-  if (!applyTariffSchedule(&candidate, body, "tariff1From", "tariff1Scheduled",
-                           LOGGER_TARIFF_SCHEDULE_IMPORT1, "Tariff 1 Delivered", errText, errSize))
-  {
-    return errText;
-  }
-
-  if (!applyTariffSchedule(&candidate, body, "tariff2From", "tariff2Scheduled",
-                           LOGGER_TARIFF_SCHEDULE_IMPORT2, "Tariff 2 Delivered", errText, errSize))
-  {
-    return errText;
-  }
-
-  if (!applyTariffSchedule(&candidate, body, "tariff1ExportFrom", "tariff1ExportScheduled",
-                           LOGGER_TARIFF_SCHEDULE_EXPORT1, "Tariff 1 Received", errText, errSize))
-  {
-    return errText;
-  }
-
-  if (!applyTariffSchedule(&candidate, body, "tariff2ExportFrom", "tariff2ExportScheduled",
-                           LOGGER_TARIFF_SCHEDULE_EXPORT2, "Tariff 2 Received", errText, errSize))
-  {
-    return errText;
-  }
-
-  if (!applyTariffSchedule(&candidate, body, "tariffGasFrom", "tariffGasScheduled",
-                           LOGGER_TARIFF_SCHEDULE_GAS, "Tariff Gas", errText, errSize))
-  {
-    return errText;
-  }
-
-  //-- Fixed monthly network and transport costs: an unusable value becomes
-  //-- 0.0, which simply earns nothing in the Costs presentation.
-  candidate.networkCostsPerMonthEuro =
-      formGet(body, "networkCosts", text, sizeof text) ? parseNetworkCosts(text) : 0.0f;
-
   //-- Dynamic tariffs switch: 1 lets the tariff table price the ring
-  //-- records (manual prices as the fallback), 0 or an absent field always
-  //-- uses the manual prices.
+  //-- records (contract prices as the fallback), 0 or an absent field always
+  //-- uses the contract.
   if (formGet(body, "dynamicTariffs", text, sizeof text))
   {
     candidate.dynamicTariffsEnabled = (text[0] == '1');
@@ -4213,8 +4082,9 @@ static const ApiV3Entry apiV3Entries[] = {
     {"POST", "/api/v3/contract",
      "validate a candidate document (?validateOnly=1) or save it (?generation=N); the body is "
      "the energyContract.ini document itself"},
-    {"POST", "/api/v3/contract/seed",
-     "build the contract from the legacy tariff settings and save it (?generation=N)"},
+    {"POST", "/api/v3/contract/migration",
+     "accept or dismiss the contract preserved by the price migration "
+     "(?action=accept|dismiss&generation=N)"},
     {"GET", "/api/v3/help?doc=contractHelp_en|contractHelp_nl",
      "the contract help document as markdown (text/markdown; the volume copy when the "
      "storage volume carries one, else the built-in default)"},
@@ -5502,7 +5372,7 @@ static void webCloseFn(httpd_handle_t handle, int sockfd)
 //-- Energy contract (the SPA's Settings panel)
 //-- --------------------------------------------------------------------------
 
-//-- The generation token of concurrent edits: every save or seed through
+//-- The generation token of concurrent edits: every save or review through
 //-- the API bumps it, the GET hands the current value to every open page,
 //-- and a save carrying a stale token is refused before anything is
 //-- written. The token is boot-local: after a restart every page re-reads
@@ -5580,6 +5450,75 @@ static esp_err_t sendContractIniDownload(httpd_req_t* req)
   esp_err_t result = httpd_resp_send(req, ini, (int)iniLength);
   free(ini);
   return result;
+}
+
+//-- The migration block of the contract GET: "review" while a preserved
+//-- document awaits the operator, with the effective terms of both (import T1,
+//-- T2, export T1, T2, gas, fixed costs per month) and that document.
+static void appendContractMigrationJson(stringBuilder* sb)
+{
+  char* ini = webAllocate(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+  size_t length = 0u;
+  bool failed = loggerContractMigrationFailed();
+  bool review = !failed && loggerSettingsPricingMigrated() && (ini != NULL) &&
+                loggerContractImportedRead(ini, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &length);
+
+  sbAppendFmt(sb, ",\"migration\":{\"state\":\"%s\"",
+              failed ? "failed" : (review ? "review" : "none"));
+
+  loggerContract* imported = review ? webAllocateZeroed(1u, sizeof(loggerContract)) : NULL;
+
+  if (imported != NULL)
+  {
+    loggerContractParseResult parse;
+    bool ok = (loggerContractParse(ini, length, imported, &parse) == ESP_OK) && parse.ok;
+    int64_t now = (int64_t)time(NULL);
+    loggerContractTerms terms[2];
+    int future = 0;
+
+    loggerContractLock();
+    loggerContractTermsAt(loggerContractActive(), now, &terms[0]);
+    loggerContractUnlock();
+    loggerContractTermsAt(ok ? imported : NULL, now, &terms[1]);
+
+    for (uint8_t index = 0; ok && (index < imported->revisionCount); index++)
+    {
+      future += (imported->revisions[index].hasEffectiveFrom &&
+                 (imported->revisions[index].effectiveFromUnix > now))
+                    ? 1
+                    : 0;
+    }
+
+    static const char* const names[2] = {"live", "offered"};
+
+    for (int side = 0; side < 2; side++)
+    {
+      sbAppendFmt(sb, ",\"%s\":[", names[side]);
+
+      for (int index = 0; index < LOGGER_CONTRACT_TERMS; index++)
+      {
+        const char* separator = (index > 0) ? "," : "";
+
+        if (isnan(terms[side].value[index]))
+        {
+          sbAppendFmt(sb, "%snull", separator);
+        }
+        else
+        {
+          sbAppendFmt(sb, "%s%.6f", separator, terms[side].value[index]);
+        }
+      }
+
+      sbAppend(sb, "]");
+    }
+
+    sbAppendFmt(sb, ",\"valid\":%s,\"futureRevisions\":%d,\"ini\":", ok ? "true" : "false", future);
+    sbAppendJsonString(sb, ini);
+    free(imported);
+  }
+
+  sbAppend(sb, "}");
+  free(ini);
 }
 
 //-- The GET: the stored document raw, its parse verdict, the activation
@@ -5697,7 +5636,9 @@ static esp_err_t handleApiV3ContractGet(httpd_req_t* req)
     }
   }
 
-  sbAppend(&sb, "]}");
+  sbAppend(&sb, "]");
+  appendContractMigrationJson(&sb);
+  sbAppend(&sb, "}");
 
   if (sb.overflow)
   {
@@ -5829,6 +5770,10 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
     return sendError(req, 500, "the contract could not be written");
   }
 
+  //-- A contract the operator saves is authoritative: the legacy settings no
+  //-- longer migrate over it.
+  (void)loggerSettingsSetPricingMigrated();
+
   //-- The activation state follows the saved document.
   loggerContractState state;
   loggerContractLoadState(&state);
@@ -5866,24 +5811,27 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
   return sendJson(req, answer);
 }
 
-//-- The seed action: builds the document from the current legacy NVS tariff
-//-- settings (the one initial revision with the configured channels at
-//-- their stored prices, the combined network amount as one recurring
-//-- charge), validates it and saves it like any other document. The legacy
-//-- pricing keeps running until the save installs the new contract.
-static esp_err_t handleApiV3ContractSeedPost(httpd_req_t* req)
+//-- Ends the migration review (?action=accept|dismiss&generation=N). Accept
+//-- makes the preserved document the contract; it prices what is measured from
+//-- now on, stored amounts stay. Either way the file is kept as
+//-- energyContract.original.ini.
+static esp_err_t handleApiV3ContractMigrationPost(httpd_req_t* req)
 {
   const char* query = strchr(req->uri, '?');
   char generationText[16] = {0};
+  char action[8] = {0};
 
   if (query != NULL)
   {
     formGet(query + 1, "generation", generationText, sizeof generationText);
+    formGet(query + 1, "action", action, sizeof action);
   }
 
-  if (generationText[0] == '\0')
+  bool accept = (strcmp(action, "accept") == 0);
+
+  if (!accept && (strcmp(action, "dismiss") != 0))
   {
-    return sendError(req, 400, "the seed needs the generation token");
+    return sendError(req, 400, "the action must be accept or dismiss");
   }
 
   char* end = NULL;
@@ -5895,74 +5843,59 @@ static esp_err_t handleApiV3ContractSeedPost(httpd_req_t* req)
     return sendError(req, 409, "the contract was changed since this page loaded");
   }
 
-  char* seed = webAllocate(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+  char* ini = webAllocate(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+  size_t length = 0u;
 
-  if (seed == NULL)
+  if (ini == NULL)
   {
     return sendError(req, 500, "out of memory");
   }
 
-  size_t seedLength = 0u;
-
-  if (loggerContractSeedFromLegacy(seed, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &seedLength) !=
-      ESP_OK)
+  if (!loggerSettingsPricingMigrated() ||
+      !loggerContractImportedRead(ini, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &length))
   {
-    free(seed);
-    return sendError(req, 500, "the seed document could not be built");
+    free(ini);
+    return sendError(req, 409, "there is no imported contract to review");
   }
 
-  loggerContract* model = webAllocateZeroed(1u, sizeof(loggerContract));
-
-  if (model == NULL)
+  if (accept)
   {
-    free(seed);
-    return sendError(req, 500, "out of memory");
-  }
+    loggerContract* model = webAllocateZeroed(1u, sizeof(loggerContract));
+    loggerContractParseResult parse;
 
-  loggerContractParseResult parse;
-  esp_err_t parsed = loggerContractParse(seed, seedLength, model, &parse);
-  free(seed);
+    if (model == NULL)
+    {
+      free(ini);
+      return sendError(req, 500, "out of memory");
+    }
 
-  if ((parsed != ESP_OK) || !parse.ok)
-  {
+    bool ok = (loggerContractParse(ini, length, model, &parse) == ESP_OK) && parse.ok;
+    esp_err_t saved = ok ? loggerContractSave(model) : ESP_ERR_INVALID_ARG;
     free(model);
-    return sendError(req, 500, "the seed document did not validate");
+
+    if (saved != ESP_OK)
+    {
+      free(ini);
+      return sendError(req, ok ? 500 : 400,
+                       ok ? "the contract could not be written"
+                          : "the imported document does not validate");
+    }
   }
 
-  esp_err_t saved = loggerContractSave(model);
+  free(ini);
 
-  if (saved != ESP_OK)
+  if (loggerContractImportedResolve() != ESP_OK)
   {
-    LOGGER_LOGE(tag, "contract seed save failed: %s", esp_err_to_name(saved));
-    free(model);
-    return sendError(req, 500, "the seeded contract could not be written");
+    return sendError(req, 500, "the imported document could not be renamed");
   }
 
-  loggerContractState state;
-  loggerContractLoadState(&state);
-  const loggerContractRevision* active = loggerContractActiveRevisionAt(model, (int64_t)time(NULL));
-
-  if (active != NULL)
+  if (accept)
   {
-    strcpy(state.activeRevision, active->id);
+    loggerTariffsPricingRequestReload();
+    loggerEventsLog("contract", "imported contract accepted");
   }
-
-  state.watermarkUnix = (int64_t)time(NULL);
-  loggerContractSaveState(&state);
-
-  //-- The pricing worker swaps in the seeded document at its next
-  //-- reading-queue drain, exactly like a save.
-  loggerTariffsPricingRequestReload();
 
   contractGeneration++;
-
-  LOGGER_LOGI(tag, "contract seeded from the legacy settings (generation %lu)",
-              (unsigned long)contractGeneration);
-
-  loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
-                            "api: energy contract seeded from the legacy settings");
-
-  free(model);
 
   char answer[96];
   snprintf(answer, sizeof answer, "{\"ok\":true,\"generation\":%lu}",
@@ -6378,11 +6311,12 @@ esp_err_t loggerWebStart(void)
 
   //-- The energy contract: the GET answers the stored document with its
   //-- parse verdict and activation state, the POST validates a candidate
-  //-- (?validateOnly=1) or saves it (?generation=N), the seed action builds
-  //-- the document from the legacy tariff settings.
+  //-- (?validateOnly=1) or saves it (?generation=N), the migration action
+  //-- accepts or dismisses the preserved document.
   registerUri(server, "/api/v3/contract", HTTP_GET, false, handleApiV3ContractGet);
   registerUri(server, "/api/v3/contract", HTTP_POST, false, handleApiV3ContractPost);
-  registerUri(server, "/api/v3/contract/seed", HTTP_POST, false, handleApiV3ContractSeedPost);
+  registerUri(server, "/api/v3/contract/migration", HTTP_POST, false,
+              handleApiV3ContractMigrationPost);
   registerUri(server, "/api/v3/help", HTTP_GET, false, handleApiV3HelpGet);
 
   registerUri(server, "/ws", HTTP_GET, true, handleWebSocket);

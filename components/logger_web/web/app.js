@@ -180,13 +180,6 @@ function bindElements()
                "inpRfsSyncMonths", "rfsWearEstimateMonths", "inpDynamicTariffs",
                "inpSaveCoredump",
                "dynOffLabel", "dynOnLabel",
-               "inpTariff1", "inpTariff2", "inpTariff1Export", "inpTariff2Export",
-               "inpTariffGas", "inpNetworkCosts",
-               "inpTariff1Scheduled", "inpTariff1From",
-               "inpTariff2Scheduled", "inpTariff2From",
-               "inpTariff1ExportScheduled", "inpTariff1ExportFrom",
-               "inpTariff2ExportScheduled", "inpTariff2ExportFrom",
-               "inpTariffGasScheduled", "inpTariffGasFrom",
                "saveSettings", "telegramState", "showTelegram",
                "telegramDetail", "recordMeta", "recordNotes", "summaryTable", "rawView", "footerInfo",
                "powerPanel", "powerTelegram", "powerRows",
@@ -224,7 +217,9 @@ function bindElements()
                "contractGasMode", "contractGasRate", "contractGasRateRow",
                "contractImportModeHint", "contractExportModeHint", "contractGasModeHint",
                "contractBuild", "contractIni", "contractValidate",
-               "contractDownload", "contractSeed", "contractMessage",
+               "contractDownload", "contractMessage",
+               "contractReview", "contractReviewText", "contractReviewDownload",
+               "contractReviewDismiss", "contractReviewAccept",
                "contractHelp", "contractHelpModal", "contractHelpClose",
                "contractHelpBody", "contractHelpMessage",
                "waitingModal"];
@@ -1521,14 +1516,14 @@ const contractModeHintText =
   {
     fixed1: "Every imported kilowatt-hour is charged with Import rate 1, no matter which register (T1 or T2) it ran through: Import € = (ΔT1 + ΔT2) × rate 1. The meter's tariff indicator plays no role in pricing.",
     fixed2: "Each import register is charged with its own rate: Import € = ΔT1 × rate 1 + ΔT2 × rate 2. Rate 1 prices register 1-0:1.8.1 (tariff 1), rate 2 prices register 1-0:1.8.2 (tariff 2). The tariff indicator only shows which tariff is active now — it never re-prices stored history.",
-    dynamic: "No manual import rate is used: every priced slice takes the import price of the tariff-table interval that is active at that moment (the schedule published over MQTT or POST /api/v3/newTariffs). A slice the table does not cover falls back to the manual Tariff 1 Delivered price of the Tariffs settings."
+    dynamic: "No rate is entered here: every priced slice takes the import price of the tariff-table interval that is active at that moment (the schedule published over MQTT or POST /api/v3/newTariffs). A slice the table does not cover is left unpriced unless the plan carries a fallback rate."
   },
   contractExportMode:
   {
     none: "The revision gets no export plan: exported kilowatt-hours earn no credit and the export amount stays 0 (the console logs this once per boot).",
     fixed1: "Every exported kilowatt-hour is credited with Export rate 1: Export € = (ΔErT1 + ΔErT2) × rate 1 — a credit; a negative rate turns it into a charge.",
     fixed2: "Each export register is credited with its own rate: Export € = ΔErT1 × rate 1 + ΔErT2 × rate 2. Rate 1 prices register 1-0:2.8.1, rate 2 prices register 1-0:2.8.2.",
-    dynamic: "No manual export rate is used: every priced slice takes the export price of the tariff-table interval that is active at that moment. A slice the table does not cover falls back to the manual Tariff 1 Received price of the Tariffs settings."
+    dynamic: "No rate is entered here: every priced slice takes the export price of the tariff-table interval that is active at that moment. A slice the table does not cover is left unpriced unless the plan carries a fallback rate."
   },
   contractGasMode:
   {
@@ -1606,20 +1601,22 @@ function contractRender(data)
   if (!contract.busy)
   {
     el.contractIni.value = data.ini || "";
+    contract.storedIni = data.ini || "";
     contractRestoreBasicSetup(data);
   }
 
   contract.loaded = true;
+  contractRenderReview(data.migration);
   renderTariffContractNotice();
 }
 
 //-- Restores the Contract group's basic setup from the stored document
 //-- (issue #72): the currency, the active revision's effective-from, the
 //-- three plan drop-downs and the rate inputs. The plans are read from
-//-- the ini text this panel (and the device's Seed) writes: a "register"
+//-- the ini text this panel (and the price migration) writes: a "register"
 //-- plan carries its registers in order, a "fixed" plan its rateId and a
 //-- "dynamic" plan no rates at all. A channel's mode follows the plan's
-//-- shape, not its id — a seeded "ImportFixed" in register mode with two
+//-- shape, not its id — an "ImportFixed" plan in register mode with two
 //-- registers is the dual mode. The restore runs only on an explicit
 //-- load (the busy guard above), so it never clobbers an in-flight edit.
 function contractRestoreBasicSetup(data)
@@ -1729,11 +1726,8 @@ function contractRestoreBasicSetup(data)
   contractUpdateBasicVisibility();
 }
 
-//-- The Tariffs-group notice (issue #6, wording of issue #70): an installed
-//-- energy contract no longer prices the records - the group's own live
-//-- prices do, in both dynamic-tariff states. The notice names the active
-//-- revision and states that the contract is a stored document; it stays
-//-- hidden while no contract is installed.
+//-- The Tariffs-group notice: the contract holds the prices, and an imported
+//-- contract may await its review.
 function renderTariffContractNotice()
 {
   if (!el.tariffContractNotice)
@@ -1741,19 +1735,11 @@ function renderTariffContractNotice()
     return;
   }
 
-  if (!contract.installed)
-  {
-    el.tariffContractNotice.hidden = true;
-    el.tariffContractNotice.textContent = "";
-    return;
-  }
-
-  const revision = contract.activeRevisionId ? (" (" + contract.activeRevisionId + ")") : "";
-  el.tariffContractNotice.textContent =
-      "An energy contract" + revision + " is installed and stored on the device. The " +
-      "records are priced with the manual prices below (and their Effective-from " +
-      "changes) in both dynamic-tariff states; the contract document is kept for " +
-      "export and audit and does not price the records.";
+  const revision = contract.activeRevisionId ? (" (revision " + contract.activeRevisionId + ")") : "";
+  el.tariffContractNotice.textContent = (contract.installed
+      ? "Prices and fixed costs come from the energy contract" + revision + "."
+      : "No energy contract is installed: only dynamic tariffs are priced.") +
+      (contract.reviewPending ? " An imported contract awaits your review in the Contract group." : "");
   el.tariffContractNotice.hidden = false;
 }
 
@@ -1780,6 +1766,7 @@ function refreshTariffContractNotice()
         contract.installed = !!data.installed;
         const active = (data.revisions || []).find((revision) => revision.active);
         contract.activeRevisionId = active ? active.id : (data.state.activeRevision || "");
+        contract.reviewPending = !!data.migration && (data.migration.state === "review");
         renderTariffContractNotice();
       });
     })
@@ -1939,50 +1926,106 @@ function contractDownload()
   URL.revokeObjectURL(url);
 }
 
-//-- The Seed button: builds the document from the current Tariffs settings
-//-- on the device and saves it (the legacy pricing keeps running until the
-//-- save installs the contract).
-function contractSeed()
+//-- The review of a contract the price migration set aside: what it would
+//-- change, then accept it or keep the current prices.
+function contractRenderReview(migration)
 {
-  if (contract.busy)
+  const state = (migration && migration.state) || "none";
+  contract.review = (state === "review") ? migration : null;
+  contract.reviewPending = (contract.review !== null);
+  el.contractReview.hidden = (state === "none");
+  el.contractReviewDownload.hidden = (contract.review === null);
+  el.contractReviewDismiss.hidden = (contract.review === null);
+  el.contractReviewAccept.hidden = (contract.review === null) || !migration.valid;
+
+  if (state === "failed")
+  {
+    el.contractReviewText.textContent =
+        "The price migration could not be stored. The previous settings are kept and the " +
+        "device tries again after a restart.";
+    return;
+  }
+
+  if (contract.review === null)
   {
     return;
   }
 
-  if (!window.confirm("Build the contract from the current Tariffs settings and save it? " +
-                      "The legacy pricing keeps running until the save installs it."))
+  if (!migration.valid)
+  {
+    el.contractReviewText.textContent =
+        "The contract that was on the device does not parse and is not used.";
+    return;
+  }
+
+  const names = ["Import T1", "Import T2", "Export T1", "Export T2", "Gas", "Fixed costs/month"];
+  const show = (value) => (value === null) ? "none" : String(value);
+  const differences = names
+      .map((name, index) => (migration.live[index] === migration.offered[index]) ? "" :
+           name + ": now " + show(migration.live[index]) + ", imported " +
+           show(migration.offered[index]))
+      .filter((line) => line !== "");
+
+  if (migration.futureRevisions > 0)
+  {
+    differences.push("Scheduled revisions in the imported contract: " +
+                     migration.futureRevisions);
+  }
+
+  el.contractReviewText.textContent =
+      "Your previous settings are the contract now. The contract that was already on the " +
+      "device differs and is not used until you accept it. " +
+      (differences.join("; ") || "Rates of this moment are equal.") +
+      ". Accepting replaces the current contract for what is measured from then on.";
+}
+
+function contractReviewResolve(action)
+{
+  if (contract.busy || (contract.review === null) ||
+      ((action === "accept") &&
+       !window.confirm("Replace the current prices with the imported contract?")))
   {
     return;
   }
 
   contract.busy = true;
-  contractMessage("Seeding from the current rates...");
-
-  fetch("/api/v3/contract/seed?generation=" + contract.generation,
+  fetch("/api/v3/contract/migration?action=" + action + "&generation=" + contract.generation,
         {method: "POST", cache: "no-store"})
-    .then((response) =>
+    .then((response) => response.json().then((data) =>
     {
-      return response.json().then((data) =>
+      if (!response.ok)
       {
-        if (!response.ok)
-        {
-          throw new Error(data.error || ("HTTP " + response.status));
-        }
-
-        return data;
-      });
-    })
+        throw new Error(data.error || ("HTTP " + response.status));
+      }
+    }))
     .then(() =>
     {
       contract.busy = false;
-      contractMessage("Seeded. Reloading...");
       loadContract();
     })
     .catch((error) =>
     {
       contract.busy = false;
-      contractMessage("Seed refused: " + error.message);
+      contractMessage("Refused: " + error.message);
+      loadContract();
     });
+}
+
+function contractReviewDownload()
+{
+  if (contract.review === null)
+  {
+    return;
+  }
+
+  const url = URL.createObjectURL(new Blob([contract.review.ini], {type: "text/plain"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "energyContract.imported.ini";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 }
 
 //-- The Build INI button: assembles a minimal document from the basic setup
@@ -2207,13 +2250,20 @@ function contractBuildDocument()
   return true;
 }
 
-//-- The Contract group's share of the bottom [Save]: rebuilds the document
-//-- from the basic setup fields and saves it beside the settings POST of
-//-- the same button press. A build that misses a required field reports
-//-- itself in the contract message and skips the contract save; the
-//-- settings save of the press is unaffected.
+//-- The basic setup writes one revision without charges: saving it over a
+//-- document with more would lose them (the revision editor is issue #187,
+//-- step 4), so such a document is left alone.
 function contractSaveFromSettings()
 {
+  const stored = contract.storedIni || "";
+
+  if (/^\[Charge\./m.test(stored) || ((stored.match(/^\[Revision\./gm) || []).length > 1))
+  {
+    contractMessage("The contract is unchanged: it holds recurring costs or several revisions " +
+                    "that this basic setup cannot keep.");
+    return;
+  }
+
   if (contractBuildDocument())
   {
     contractSave();
@@ -2662,124 +2712,6 @@ function updateRfsWearEstimate()
   });
 }
 
-// Clamps one manual tariff price to the device bounds and writes the
-// accepted value back into the field.
-function clampTariff(input)
-{
-  let value = parseFloat(input.value);
-
-  if (!Number.isFinite(value))
-  {
-    value = 0;
-  }
-
-  if (value < -5)
-  {
-    value = -5;
-  }
-
-  if (value > 5)
-  {
-    value = 5;
-  }
-
-  input.value = String(value);
-  return value;
-}
-
-// Clamps the fixed monthly network and transport amount to the device
-// bounds (0 .. 1000 EUR) and writes the accepted value back into the
-// field.
-function clampNetworkCosts(input)
-{
-  let value = parseFloat(input.value);
-
-  if (!Number.isFinite(value))
-  {
-    value = 0;
-  }
-
-  if (value < 0)
-  {
-    value = 0;
-  }
-
-  if (value > 1000)
-  {
-    value = 1000;
-  }
-
-  input.value = String(value);
-  return value;
-}
-
-// Formats a UTC epoch second as the "YYYY-MM-DDTHH:MM" a datetime-local
-// field holds, in the browser's local time: the schedule travels as an
-// absolute instant and comes back as the local time it was set to. Empty
-// when the instant is absent or unusable.
-function epochToDatetimeLocalText(epochSeconds)
-{
-  if (!Number.isFinite(epochSeconds) || (epochSeconds <= 0))
-  {
-    return "";
-  }
-
-  const date = new Date(epochSeconds * 1000);
-
-  if (Number.isNaN(date.getTime()))
-  {
-    return "";
-  }
-
-  const pad = (value) => String(value).padStart(2, "0");
-
-  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
-         "T" + pad(date.getHours()) + ":" + pad(date.getMinutes());
-}
-
-// Reads a datetime-local field back as a UTC epoch second: the absolute
-// instant the browser converts the local date-time to (a date-time without
-// an offset is local time). 0 when the field is empty or unusable, which
-// means no scheduled change.
-function datetimeLocalToEpochSeconds(value)
-{
-  const text = (value || "").trim();
-
-  if (text === "")
-  {
-    return 0;
-  }
-
-  const date = new Date(text);
-
-  if (Number.isNaN(date.getTime()))
-  {
-    return 0;
-  }
-
-  return Math.floor(date.getTime() / 1000);
-}
-
-// The five scheduled tariff changes ("Effective from"), each as its rate
-// field, its date field, the two config keys the schedule travels under and
-// the English name for the rejection message. Built on call because the
-// element bindings only exist after bindElements ran.
-function tariffScheduleFields()
-{
-  return [
-    {rate: el.inpTariff1Scheduled, from: el.inpTariff1From,
-     scheduledKey: "tariff1Scheduled", fromKey: "tariff1From", label: "Tariff 1 Delivered"},
-    {rate: el.inpTariff2Scheduled, from: el.inpTariff2From,
-     scheduledKey: "tariff2Scheduled", fromKey: "tariff2From", label: "Tariff 2 Delivered"},
-    {rate: el.inpTariff1ExportScheduled, from: el.inpTariff1ExportFrom,
-     scheduledKey: "tariff1ExportScheduled", fromKey: "tariff1ExportFrom", label: "Tariff 1 Received"},
-    {rate: el.inpTariff2ExportScheduled, from: el.inpTariff2ExportFrom,
-     scheduledKey: "tariff2ExportScheduled", fromKey: "tariff2ExportFrom", label: "Tariff 2 Received"},
-    {rate: el.inpTariffGasScheduled, from: el.inpTariffGasFrom,
-     scheduledKey: "tariffGasScheduled", fromKey: "tariffGasFrom", label: "Tariff Gas"},
-  ];
-}
-
 function renderSettings(message)
 {
   state.config = message;
@@ -2866,48 +2798,13 @@ function renderSettings(message)
   el.inpFixedIp.value = (settings && settings.fixedIpLastOctet) ? String(settings.fixedIpLastOctet) : "0";
 
   // Meter store and tariffs prefill from storage: the three per-ring sync
-  // intervals, the manual tariff prices (the import and export price of both
-  // energy tariffs and the gas price) and the dynamic tariffs switch.
+  // intervals and the dynamic tariffs switch.
   el.inpRfsSyncHours.value =
       (settings && settings.rfsSyncHoursMinutes) ? String(settings.rfsSyncHoursMinutes) : "10";
   el.inpRfsSyncDays.value =
       (settings && settings.rfsSyncDaysMinutes) ? String(settings.rfsSyncDaysMinutes) : "60";
   el.inpRfsSyncMonths.value =
       (settings && settings.rfsSyncMonthsMinutes) ? String(settings.rfsSyncMonthsMinutes) : "360";
-  el.inpTariff1.value =
-      (settings && Number.isFinite(settings.tariff1ImportPricePerKwh)) ? String(settings.tariff1ImportPricePerKwh) : "0";
-  el.inpTariff2.value =
-      (settings && Number.isFinite(settings.tariff2ImportPricePerKwh)) ? String(settings.tariff2ImportPricePerKwh) : "0";
-  el.inpTariff1Export.value =
-      (settings && Number.isFinite(settings.tariff1ExportPricePerKwh)) ? String(settings.tariff1ExportPricePerKwh) : "0";
-  el.inpTariff2Export.value =
-      (settings && Number.isFinite(settings.tariff2ExportPricePerKwh)) ? String(settings.tariff2ExportPricePerKwh) : "0";
-  el.inpTariffGas.value =
-      (settings && Number.isFinite(settings.tariffGasPricePerM3)) ? String(settings.tariffGasPricePerM3) : "0";
-
-  // The scheduled tariff changes ("Effective from"): only a pending schedule
-  // (a non-zero effective instant) fills both fields — the rate it takes over
-  // at and the local date-time it arrives at. An empty date means no change
-  // is scheduled, so both fields stay empty.
-  tariffScheduleFields().forEach((entry) =>
-  {
-    const fromEpoch = (settings && Number.isFinite(settings[entry.fromKey])) ? settings[entry.fromKey] : 0;
-    const scheduledRate = (settings && Number.isFinite(settings[entry.scheduledKey])) ? settings[entry.scheduledKey] : 0;
-
-    if (fromEpoch > 0)
-    {
-      entry.rate.value = String(scheduledRate);
-      entry.from.value = epochToDatetimeLocalText(fromEpoch);
-    }
-    else
-    {
-      entry.rate.value = "";
-      entry.from.value = "";
-    }
-  });
-
-  el.inpNetworkCosts.value =
-      (settings && Number.isFinite(settings.networkCostsPerMonthEuro)) ? String(settings.networkCostsPerMonthEuro) : "0";
   el.inpDynamicTariffs.checked = !!(settings && settings.dynamicTariffsEnabled);
   updateDynamicTariffsLabels();
   updateRfsWearEstimate();
@@ -3048,66 +2945,14 @@ function saveSettings(event)
 
   el.inpFixedIp.value = String(fixedIp);
 
-  // The three per-ring rfs sync intervals and the manual tariff prices (the
-  // import and export price of both energy tariffs and the gas price) are
-  // clamped to the published bounds; the wear estimates follow the values
-  // that will be applied. The switch position maps to the stored
-  // dynamicTariffsEnabled flag.
+  // The three per-ring rfs sync intervals are clamped to the published
+  // bounds; the wear estimates follow the values that will be applied. The
+  // switch position maps to the stored dynamicTariffsEnabled flag.
   const rfsSyncHours = clampRfsSync(el.inpRfsSyncHours);
   const rfsSyncDays = clampRfsSync(el.inpRfsSyncDays);
   const rfsSyncMonths = clampRfsSync(el.inpRfsSyncMonths);
   updateRfsWearEstimate();
-  const tariff1 = clampTariff(el.inpTariff1);
-  const tariff2 = clampTariff(el.inpTariff2);
-  const tariff1Export = clampTariff(el.inpTariff1Export);
-  const tariff2Export = clampTariff(el.inpTariff2Export);
-  const tariffGas = clampTariff(el.inpTariffGas);
-  const networkCosts = clampNetworkCosts(el.inpNetworkCosts);
   const dynamicTariffs = el.inpDynamicTariffs.checked ? "1" : "0";
-
-  // The scheduled tariff changes ("Effective from"): a date demands a usable
-  // rate (the save is refused otherwise, so a schedule can never go pending
-  // without a price); an empty date clears the schedule and nothing travels.
-  // The instant rides as the UTC epoch second the browser converts the local
-  // date-time to, and the rate is clamped to the device bounds like the live
-  // prices.
-  let scheduleError = "";
-  let scheduleBody = "";
-
-  tariffScheduleFields().forEach((entry) =>
-  {
-    const fromText = (entry.from.value || "").trim();
-
-    if (fromText === "")
-    {
-      return;
-    }
-
-    const fromEpoch = datetimeLocalToEpochSeconds(fromText);
-    const rateText = (entry.rate.value || "").trim();
-
-    if (rateText === "")
-    {
-      scheduleError = entry.label + ": a scheduled rate is required with the effective date";
-      return;
-    }
-
-    if (!Number.isFinite(parseFloat(rateText)))
-    {
-      scheduleError = entry.label + ": the scheduled rate is not a usable price";
-      return;
-    }
-
-    const clampedRate = clampTariff(entry.rate);
-    scheduleBody += "&" + entry.scheduledKey + "=" + encodeURIComponent(clampedRate) +
-                    "&" + entry.fromKey + "=" + encodeURIComponent(fromEpoch);
-  });
-
-  if (scheduleError !== "")
-  {
-    el.settingsMessage.textContent = "Rejected: " + scheduleError + ". The active configuration is preserved.";
-    return;
-  }
 
   const body = "cmd=save" +
                "&rxGpio=" + encodeURIComponent(rxGpio) +
@@ -3141,15 +2986,8 @@ function saveSettings(event)
                "&rfsSyncHours=" + encodeURIComponent(rfsSyncHours) +
                "&rfsSyncDays=" + encodeURIComponent(rfsSyncDays) +
                "&rfsSyncMonths=" + encodeURIComponent(rfsSyncMonths) +
-               "&tariff1=" + encodeURIComponent(tariff1) +
-               "&tariff2=" + encodeURIComponent(tariff2) +
-               "&tariff1Export=" + encodeURIComponent(tariff1Export) +
-               "&tariff2Export=" + encodeURIComponent(tariff2Export) +
-               "&tariffGas=" + encodeURIComponent(tariffGas) +
-               "&networkCosts=" + encodeURIComponent(networkCosts) +
                "&dynamicTariffs=" + dynamicTariffs +
-               "&saveCoredump=" + (el.inpSaveCoredump.checked ? "1" : "0") +
-               scheduleBody;
+               "&saveCoredump=" + (el.inpSaveCoredump.checked ? "1" : "0");
 
   wsSend(body);
 
@@ -8230,7 +8068,7 @@ const tariffsView = {intervals: [], currency: "EUR", mode: "table",
 // recently expired records come back into the table and the graph — and
 // runs a year ahead so it reaches the last stored interval whatever the
 // supplier posted. The walk returns every interval overlapping the window.
-// The graph's lighter reference lines need the fixed manual prices, so the
+// The graph's lighter reference lines need the contract prices, so the
 // view asks for the config frame as well (state.config rides along and the
 // Settings view refreshes it the same way). Plain HTTP like the API view:
 // no WebSocket command answers the schedule itself.
@@ -8238,7 +8076,7 @@ function refreshTariffs()
 {
   setTariffsState("Reading the tariff schedule from /api/v3/tariffs...");
 
-  //-- The graph draws the fixed manual prices (Tariff 1/2 Delivered,
+  //-- The graph draws the contract prices (Tariff 1/2 Delivered,
   // Tariff 1/2 Received and Tariff Gas Delivered) as lighter reference
   // lines; the config frame carries them and keeps them current.
   wsSend("cmd=config");
@@ -8279,7 +8117,7 @@ function refreshTariffs()
 
 // The schedule's last boundary: the newest finite end across all intervals
 // and its ISO text. The present at or past it means the dynamic prices are
-// over and the fixed manual prices take over — the graph then rides them
+// over and the contract prices take over — the graph then rides them
 // alone. Returns -Infinity and "" when no interval carries a parsable end.
 function tariffsLastEnd(intervals)
 {
@@ -8303,7 +8141,7 @@ function tariffsLastEnd(intervals)
 // Puts the view in the presentation its radio group selects: the table rows
 // or the graph canvas, both drawn from the cached schedule. The table empties
 // when no dynamic price is stored at all or the present lies at or past the
-// last interval's end; in that ended state the graph keeps the fixed manual
+// last interval's end; in that ended state the graph keeps the contract
 // prices as its only lines instead of vanishing (the user ruling of
 // 10-12-2026), while the table has no fixed-price rows to show.
 function showTariffsView()
@@ -8340,7 +8178,7 @@ function showTariffsView()
                       : "The dynamic price schedule ended at " + formatTariffDateTime(lastEnd.lastEndIso) +
                         " — the fixed prices are used from now on.");
 
-    //-- Once the dynamic schedule is over the graph keeps the fixed manual
+    //-- Once the dynamic schedule is over the graph keeps the contract
     // prices as its only lines (the user ruling of 10-12-2026): the expired
     // dynamic step lines must not ride along, and this redraw clears any
     // canvas left over from before the schedule ended.
@@ -8356,7 +8194,7 @@ function showTariffsView()
   {
     setTariffsState(intervals.length + ((intervals.length === 1) ? " interval" : " intervals") +
                     " plotted · prices in " + tariffsView.currency +
-                    " per kWh (import and export) and per m³ (gas) · the fixed manual prices" +
+                    " per kWh (import and export) and per m³ (gas) · the contract prices" +
                     " ride as lighter lines · read at " + new Date().toLocaleTimeString("en-GB"));
 
     drawTariffsGraph();
@@ -8455,7 +8293,7 @@ const TARIFF_TICK_STEPS_MS = [15 * 60e3, 30 * 60e3, 3600e3, 2 * 3600e3, 3 * 3600
                               30 * 86400e3];
 
 //-- The graph's series colours: the dynamic step lines ride the established
-//-- red/green/blue of the period graphs, the fixed manual prices the same
+//-- red/green/blue of the period graphs, the contract prices the same
 //-- hues in lighter shades (Tariff 1 and Tariff 2 get one shade each).
 const TARIFF_GRAPH_COLORS =
 {
@@ -8726,7 +8564,7 @@ function drawTariffsGraph()
                     .filter((record) => Number.isFinite(record.startMs) && Number.isFinite(record.endMs));
 
   //-- Once the dynamic schedule is over (the present at or past the newest
-  // stored end) the graph rides the fixed manual prices alone: the expired
+  // stored end) the graph rides the contract prices alone: the expired
   // dynamic step lines are left out and the y scale and the legend follow
   // (the user ruling of 10-12-2026).
   const lastEnd = tariffsLastEnd(tariffsView.intervals);
@@ -9433,7 +9271,9 @@ function boot()
   el.contractBuild.addEventListener("click", contractBuild);
   el.contractValidate.addEventListener("click", contractValidate);
   el.contractDownload.addEventListener("click", contractDownload);
-  el.contractSeed.addEventListener("click", contractSeed);
+  el.contractReviewDownload.addEventListener("click", contractReviewDownload);
+  el.contractReviewDismiss.addEventListener("click", () => contractReviewResolve("dismiss"));
+  el.contractReviewAccept.addEventListener("click", () => contractReviewResolve("accept"));
 
   // The contract help popup: [Help] opens it, the language radios reload
   // the document in the chosen language, [Close], the dim overlay and the

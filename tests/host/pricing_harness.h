@@ -35,6 +35,14 @@ static time_t testTime(time_t* out)
 #define PRICING_SOURCE "../../components/logger_tariffs/logger_pricing.c"
 #endif
 
+#ifdef SABOTAGE_OLD
+//-- The engine of step 1 still promoted tariff schedules.
+static int loggerSettingsApplyDueTariffSchedules(void)
+{
+  return 0;
+}
+#endif
+
 #include PRICING_SOURCE
 #include "logger_store_amend.h"
 #include "ring_file_store.h"
@@ -129,9 +137,46 @@ esp_err_t loggerSettingsLoad(loggerSettingsConfig* out)
   return ESP_OK;
 }
 
-int loggerSettingsApplyDueTariffSchedules(void)
+//-- The migration itself is covered by test_contract_migration.c; here only
+//-- its outcome is staged.
+static loggerContractMigrateResult migrationResult = LOGGER_CONTRACT_MIGRATE_NONE;
+static int migrationMarks;
+
+loggerContractMigrateResult loggerContractMigrate(int64_t nowUnix, loggerContract* model)
 {
-  return 0;
+  (void)nowUnix;
+  model->revisionCount = 0;
+
+  if (migrationResult != LOGGER_CONTRACT_MIGRATE_NONE)
+  {
+    bool installed = false;
+    loggerContractParseResult result;
+    assert(loggerContractLoad(model, &installed, &result) == ESP_OK);
+  }
+
+  return migrationResult;
+}
+
+esp_err_t loggerSettingsSetPricingMigrated(void)
+{
+  migrationMarks++;
+  migrationResult = LOGGER_CONTRACT_MIGRATE_NONE;
+  return ESP_OK;
+}
+
+void loggerEventsLog(const char* subsystem, const char* format, ...)
+{
+  (void)subsystem;
+  (void)format;
+}
+
+//-- The month containing an instant; the billing terms are the resolver's.
+void loggerContractTermsAt(const loggerContract* contract, int64_t instant,
+                           loggerContractTerms* out)
+{
+  (void)contract;
+  (void)instant;
+  memset(out, 0, sizeof *out);
 }
 
 static loggerTariffInterval feedIntervals[8];

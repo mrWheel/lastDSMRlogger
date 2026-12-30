@@ -195,11 +195,15 @@ typedef struct
                             loggerStorePeriodAmountKind_t kind);
 
   //-- The open period's accrued fixed costs (NAN: leave the row's nc).
-  //-- False: the network setting still provides nc. Amend lock held.
+  //-- False: the row keeps its nc. Amend lock held.
   bool (*getOpenFixedCosts)(loggerMeterRing_t ring, uint64_t ringKey, double* outEuro);
 
   //-- The fixed costs of a whole period for an imported row without nc.
   bool (*periodFixedCosts)(loggerMeterRing_t ring, uint64_t ringKey, double* outEuro);
+
+  //-- The import, export and gas price at the start of a period, for imported
+  //-- rows without amounts. False when one of them is unavailable.
+  bool (*periodRates)(loggerMeterRing_t ring, uint64_t ringKey, float rates[3]);
 } loggerStorePricingHooks;
 
 //-- Registers (or with NULL, unregisters) the pricing hooks used for every

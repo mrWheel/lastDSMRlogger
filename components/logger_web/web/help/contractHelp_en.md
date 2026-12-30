@@ -21,9 +21,17 @@ of electricity, the gas rate, the fixed charges and the currency.
 
 - **Installed: yes** — every euro amount in the hours, days and months
   rings is calculated from the contract.
-- **Installed: no** — the logger prices with the **Tariffs** settings
-  instead: the manual Tariff 1/2 prices, the dynamic tariff switch and
-  the monthly network amount.
+- **Installed: no** — only the dynamic tariff feed can price (when
+  **Dynamic Tariffs** is on). Everything else is left unpriced, never
+  counted as zero cost.
+
+The contract is the only place for fixed prices and recurring costs. The
+former price and network-cost fields of the **Tariffs** settings are gone:
+on the first start with this firmware they were turned into the contract.
+If a contract already on the device differed from them, this panel shows
+**Imported contract**: it is not used until you press **Accept imported
+contract**; **Keep current prices** dismisses it. The file is kept either
+way.
 
 A contract never changes stored history: when you save one, the pricing
 engine picks it up **from the next reading on**; periods that are already
@@ -95,11 +103,6 @@ it, then **[Validate]** and **[Save]**.
   panel reloads the current document (repeat the save then).
 - **Download .ini** — saves the document box as `energyContract.ini` on
   your computer.
-- **Seed from current rates** — builds the document from the current
-  **Tariffs** settings (Tariff 1/2 Delivered and Received, Tariff Gas,
-  and the monthly network amount as a recurring charge) and saves it.
-  The legacy pricing keeps running until the save installs the contract;
-  review every figure before saving.
 
 ## 4. The plan drop-downs and what each choice calculates
 
@@ -109,7 +112,7 @@ it, then **[Validate]** and **[Save]**.
 |---|---|---|
 | Fixed single rate | One rate for the whole channel | Import € = (ΔT1 + ΔT2) × rate 1 — every imported kWh, whatever register it ran through |
 | Fixed dual rate (T1 + T2) | One rate per register | Import € = ΔT1 × rate 1 + ΔT2 × rate 2 — rate 1 prices `1-0:1.8.1`, rate 2 prices `1-0:1.8.2` |
-| Dynamic tariff feed | The tariff table prices the channel | Every priced slice takes the import price of the tariff-table interval active at that instant; a slice the table does not cover falls back to the manual **Tariff 1 Delivered** price of the Tariffs settings |
+| Dynamic tariff feed | The tariff table prices the channel | Every priced slice takes the import price of the tariff-table interval active at that instant; a slice the table does not cover uses the fallback rate of the plan, and without one stays unpriced |
 
 ### Electricity export plan
 
@@ -118,7 +121,7 @@ it, then **[Validate]** and **[Save]**.
 | No export | The channel stays unpriced | Exported kWh earn no credit; the export amount stays 0 |
 | Fixed single rate | One rate for the whole channel | Export € = (ΔErT1 + ΔErT2) × rate 1 — a credit; a negative rate turns it into a charge |
 | Fixed dual rate (T1 + T2) | One rate per register | Export € = ΔErT1 × rate 1 + ΔErT2 × rate 2 |
-| Dynamic tariff feed | The tariff table prices the channel | Every priced slice takes the export price of the active interval; uncovered slices fall back to the manual **Tariff 1 Received** price |
+| Dynamic tariff feed | The tariff table prices the channel | Every priced slice takes the export price of the active interval; uncovered slices use the fallback rate of the plan, and without one stay unpriced |
 
 ### Gas plan
 
@@ -159,11 +162,8 @@ The rings store **amounts, never prices**: the €/kWh columns of the
 tables are back-calculated (amount ÷ kWh) for display.
 
 The contract prices the rings — the stored amounts behind Show RingFile,
-the graphs, the editor and the all-in total. Three things stay on the
-**Tariffs** settings: the dynamic fallback prices above, the ring's
-**Netw.** column (the monthly network amount prorated: full per month,
-one thirtieth per day, one thirtieth of a day per hour) and the TFT
-panel's live `Cost kWh` line.
+the graphs, the editor, the all-in total and the **Netw.** column, which
+holds the recurring charges accrued over the period.
 
 ## 6. Charges and the all-in amount
 
@@ -187,8 +187,8 @@ The **all-in amount** of a period follows one formula:
 
 **all-in = Import − Export + Gas + the charge accrual**
 
-(the contract's prorated recurring charges; the legacy monthly network
-amount when no contract runs). The graphs' Costs presentation shows it
+(the recurring charges accrued for the period). The graphs' Costs
+presentation shows it
 next to the derived rates: the effective import rate (Import ÷ gross
 import kWh), the all-in electricity rate (all-in ÷ gross import kWh) and
 the effective gas price (Gas ÷ m³).
