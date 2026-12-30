@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.5.15";
+static const char* PROG_VERSION = "v1.5.16";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -568,6 +568,8 @@ static void startSmbShare(void)
   config.share_name = "DSMRLOGGER";
   config.mount_point = mountPoint;
   config.read_only = false;
+  //-- Dot files (.DS_Store, ._name) never reach the volume.
+  config.discard_hidden_files = true;
 
   esp_err_t result = smb_server_start(&config);
 
