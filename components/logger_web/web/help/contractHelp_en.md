@@ -279,7 +279,7 @@ At least one revision is needed, and no two may start at the same moment.
 
 ### [Rate.<id>]
 
-- `unitRate`: -10000..10000. Always give it: without it the rate is 0.
+- `unitRate`: -10000..10000. Required: a rate without it is refused.
 - `rateUnit`: `kwh` (default), `mwh`, `m3` or `therm`. Electricity uses
   `kwh` or `mwh`; a gas rate must match the gas billing unit (`kwh` and `mwh`
   convert into each other), otherwise gas stays unpriced.

@@ -297,7 +297,7 @@ ingaan.
 
 ### [Rate.<id>]
 
-- `unitRate`: -10000..10000. Vul het altijd in: zonder is het tarief 0.
+- `unitRate`: -10000..10000. Verplicht: een tarief zonder wordt geweigerd.
 - `rateUnit`: `kwh` (standaard), `mwh`, `m3` of `therm`. Elektriciteit
   gebruikt `kwh` of `mwh`; een gastarief moet bij de gaseenheid passen (`kwh`
   en `mwh` worden in elkaar omgerekend), anders blijft gas ongeprijsd.

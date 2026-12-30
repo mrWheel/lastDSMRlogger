@@ -848,7 +848,8 @@ static bool isValidId(const char* value)
 {
   size_t length = strlen(value);
 
-  if ((length == 0) || (length > LOGGER_CONTRACT_ID_MAX))
+  //-- The id buffers hold the terminator too.
+  if ((length == 0) || (length >= LOGGER_CONTRACT_ID_MAX))
   {
     return false;
   }
@@ -2773,7 +2774,13 @@ static bool validateModel(ParseState* state)
                        "indexed prices are not supported by this firmware version");
     }
 
-    if ((entry->hasRateFloor || entry->hasRateCap) && (entry->rateFloor > entry->rateCap))
+    //-- A rate without an amount must never price as zero.
+    if (enabled && !entry->hasUnitRate)
+    {
+      return rejectObj(state, SEC_RATE, rate, "unitRate is required");
+    }
+
+    if (entry->hasRateFloor && entry->hasRateCap && (entry->rateFloor > entry->rateCap))
     {
       return rejectObj(state, SEC_RATE, rate, "rateFloor must not exceed rateCap");
     }

@@ -383,6 +383,30 @@ static int report(int argc, char** argv)
   return 0;
 }
 
+//-- A rate needs an amount, a floor may stand without a cap, and an id
+//-- that does not fit its buffer is refused.
+static void testRateAndIdRules(void)
+{
+  static loggerContract contract;
+  loggerContractParseResult report;
+  char text[1024];
+  const char* form = "[Contract]\nschemaVersion = 1\ncontractCurrency = EUR\n"
+                     "[Revision.A]\neffectiveFrom = 2027-01-01 00:00\nimportPlan = P\n"
+                     "[Plan.P]\nchannel = import\npricingMode = fixed\nrateId = %s\n"
+                     "[Rate.%s]\n%srateUnit = kwh\npriceBasis = finalGross\ntaxTreatment = gross\n";
+  const char* fits = "R234567890123456789012345678901"; //-- 31 characters
+  const char* tooLong = "R2345678901234567890123456789012";
+
+  snprintf(text, sizeof text, form, fits, fits, "unitRate = 0.2\n");
+  assert(loggerContractParse(text, strlen(text), &contract, &report) == ESP_OK && report.ok);
+  snprintf(text, sizeof text, form, "R", "R", "");
+  assert(loggerContractParse(text, strlen(text), &contract, &report) == ESP_OK && !report.ok);
+  snprintf(text, sizeof text, form, "R", "R", "unitRate = 0.2\nrateFloor = 0.1\n");
+  assert(loggerContractParse(text, strlen(text), &contract, &report) == ESP_OK && report.ok);
+  snprintf(text, sizeof text, form, tooLong, tooLong, "unitRate = 0.2\n");
+  assert(loggerContractParse(text, strlen(text), &contract, &report) == ESP_OK && !report.ok);
+}
+
 int main(int argc, char** argv)
 {
   setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
@@ -402,6 +426,7 @@ int main(int argc, char** argv)
   testInvalidDocuments();
   testTombstoneValidation();
   testVat();
+  testRateAndIdRules();
   puts("contract edit: ok");
   return 0;
 }
