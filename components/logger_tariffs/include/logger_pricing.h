@@ -148,6 +148,10 @@ bool loggerTariffsPricingPeriodFixedCosts(loggerMeterRing_t ring, uint64_t key, 
 //-- registers and the gas price at the start of a period (imports).
 bool loggerTariffsPricingPeriodRates(loggerMeterRing_t ring, uint64_t key, float rates[3]);
 
+//-- Flags a period whose imported amounts were derived from the contract, or
+//-- had no price for part of the use.
+void loggerTariffsPricingMarkImported(loggerMeterRing_t ring, uint64_t key, bool unpriced);
+
 //-- --------------------------------------------------------------------------
 //-- Lifecycle
 //-- --------------------------------------------------------------------------

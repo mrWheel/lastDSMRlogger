@@ -68,6 +68,7 @@ editor_fns = "\n".join(
 consumption_fn = definition(
     "static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* relativePath,"
 )
+amount_fn = definition("static float importedAmount(float quantity, float rate, bool* unpriced)\n{")
 pair_fn = definition("static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending,")
 zero_fn = definition("static void zeroPendingImportAmounts(ImportPendingRow* pending)\n{")
 next_fn = definition("static uint64_t importNextPeriodKey(loggerMeterRing_t ring, uint64_t key)\n{")
@@ -113,8 +114,16 @@ static void* storeAllocateZeroed(size_t count, size_t size) { return calloc(coun
 static float importedFixedCosts(loggerMeterRing_t ring, uint64_t stamp) {
   (void)ring; (void)stamp; return 0.0f;
 }
+static bool noPrice;
 static void importedRates(loggerMeterRing_t ring, uint64_t stamp, float rates[3]) {
   (void)ring; (void)stamp; rates[0] = 3.0f; rates[1] = 2.0f; rates[2] = 5.0f;
+  if (noPrice) { rates[0] = NAN; rates[1] = NAN; rates[2] = NAN; }
+}
+//-- How the imported rows were marked.
+static unsigned markedEstimated;
+static unsigned markedUnpriced;
+static void markImportedRow(loggerMeterRing_t ring, uint64_t stamp, bool unpriced) {
+  (void)ring; (void)stamp; markedEstimated++; markedUnpriced += unpriced ? 1u : 0u;
 }
 typedef struct {
   bool valid;
@@ -123,6 +132,8 @@ typedef struct {
   bool missingImport;
   bool missingExport;
   bool missingGas;
+  bool derived;
+  bool unpriced;
   char keyText[STORE_IMPORT_LINE_BYTES];
 } ImportPendingRow;
 typedef struct {
@@ -134,13 +145,15 @@ typedef struct {
   bool missingImport;
   bool missingExport;
   bool missingGas;
+  bool unpriced;
   char keyText[STORE_IMPORT_LINE_BYTES];
 } ConsumptionImportRow;
 static unsigned writes;
 static loggerMeterRecord imported[STORE_IMPORT_MAX_ROWS];
 static esp_err_t storeImportedRow(uint64_t stamp, const loggerMeterRecord* record,
                                   const char* key, loggerStoreImportResult* result) {
-  (void)stamp; (void)key; (void)result;
+  (void)stamp; (void)key;
+  result->bucketsWritten++;
   imported[writes] = *record;
   writes++;
   return ESP_OK;
@@ -149,7 +162,7 @@ static const char* populateModeName(loggerPopulateMode_t mode) { (void)mode; ret
 '''
 
 tests = r'''
-static void reset(void) { writes = 0; }
+static void reset(void) { writes = 0; markedEstimated = 0; markedUnpriced = 0; }
 static esp_err_t run(const char* name, const char* text, loggerMeterRing_t ring,
                      loggerStoreImportResult* result) {
   FILE* file = fopen(name, "w");
@@ -230,6 +243,19 @@ static void expectConsumptionAccepted(const char* name, const char* text, unsign
   esp_err_t outcome = runConsumption(name, text, LOGGER_RING_HOURS, &result);
   if (outcome != ESP_OK || writes != expectedWrites) {
     printf("%s: outcome=%d writes=%u error=%s\n", name, outcome, writes, result.firstError);
+    exit(1);
+  }
+}
+static void expectExistingConsumption(const char* path, loggerMeterRing_t ring, unsigned rows) {
+  loggerStoreImportResult result;
+  loggerMeterRecord anchor = {0};
+  reset();
+  memset(&result, 0, sizeof result);
+  esp_err_t outcome =
+      importConsumptionRingFile(ring, path, LOGGER_POPULATE_MERGE, false, &anchor, &result);
+  if (outcome != ESP_OK || writes != rows) {
+    printf("%s: outcome=%d writes=%u expected=%u error=%s\n", path, outcome, writes, rows,
+           result.firstError);
     exit(1);
   }
 }
@@ -356,12 +382,24 @@ int main(void) {
                             "YYMMDDHH;Import T1;Import T2;Export T1;Export T2;Gas consumption;ti;te;tg;nc\n"
                             "26122710;0;0;0;0;0;1;1;1;1\n"
                             "26122711;bad;2;3;4;5;2;2;2;2\n");
-  expectExistingLegacy("RINGhours.csv", LOGGER_RING_HOURS, 49u);
-  expectExistingLegacy("RINGdays.csv", LOGGER_RING_DAYS, 32u);
-  expectExistingLegacy("RINGmonths.csv", LOGGER_RING_MONTHS, 25u);
-  expectExistingLegacy("storage-hours.csv", LOGGER_RING_HOURS, 49u);
-  expectExistingLegacy("storage-days.csv", LOGGER_RING_DAYS, 32u);
-  expectExistingLegacy("storage-months.csv", LOGGER_RING_MONTHS, 25u);
+  //-- Amounts left blank: the contract prices them (estimated), or without a
+  //-- price they are flagged; supplied amounts are kept and unflagged.
+  const char* blanks =
+      "YYMMDDHH;Import T1;Import T2;Export T1;Export T2;Gas consumption;ti;te;tg;nc\n"
+      "26122710;0;0;0;0;0;1;1;1;1\n"
+      "26122711;1;2;0;0;4;;;;1\n";
+  expectConsumptionAccepted("blank-amounts.csv", blanks, 2);
+  assert(markedEstimated == 1 && markedUnpriced == 0);
+  assert(imported[1].tariffAmountImportEuro == 9.0f && imported[1].tariffAmountGasEuro == 20.0f);
+  assert(imported[0].tariffAmountImportEuro == 1.0f);
+  noPrice = true;
+  expectConsumptionAccepted("blank-unpriced.csv", blanks, 2);
+  assert(markedEstimated == 1 && markedUnpriced == 1);
+  assert(imported[1].tariffAmountImportEuro == 0.0f && imported[0].tariffAmountImportEuro == 1.0f);
+  noPrice = false;
+  expectExistingConsumption("RINGhours.csv", LOGGER_RING_HOURS, 73u);
+  expectExistingConsumption("RINGdays.csv", LOGGER_RING_DAYS, 47u);
+  expectExistingConsumption("RINGmonths.csv", LOGGER_RING_MONTHS, 37u);
   expectExistingLegacy("asset-RINGhours.csv", LOGGER_RING_HOURS, 49u);
   expectExistingLegacy("asset-RINGdays.csv", LOGGER_RING_DAYS, 32u);
   expectExistingLegacy("asset-RINGmonths.csv", LOGGER_RING_MONTHS, 25u);
@@ -375,8 +413,6 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="lastdsmr-csv-") as directory:
     for name in ("RINGhours.csv", "RINGdays.csv", "RINGmonths.csv"):
         (Path(directory) / name).write_bytes((repo / "storageImage" / name).read_bytes())
-    for name in ("hours.csv", "days.csv", "months.csv"):
-        (Path(directory) / ("storage-" + name)).write_bytes((repo / "storageImage" / name).read_bytes())
     for name in ("RINGhours.csv", "RINGdays.csv", "RINGmonths.csv", "RINGmonths-norm.csv"):
         (Path(directory) / ("asset-" + name)).write_bytes((repo / "assets" / name).read_bytes())
     (Path(directory) / "asset-preHours.csv").write_bytes((repo / "assets" / "preHours.csv").read_bytes())
@@ -393,6 +429,8 @@ with tempfile.TemporaryDirectory(prefix="lastdsmr-csv-") as directory:
         + number_fn
         + "\n"
         + next_fn
+        + "\n"
+        + amount_fn
         + "\n"
         + pair_fn
         + "\n"

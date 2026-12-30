@@ -1456,6 +1456,8 @@ function showSettingsGroup(group)
   {
     section.hidden = (section.dataset.group !== group);
   });
+  //-- The revision editor has its own Save; this one stores no contract.
+  el.saveSettings.hidden = (group === "contract");
   refreshCustomSelects();
 }
 
@@ -2542,7 +2544,7 @@ function contractAddClicked()
 function contractDeleteRevision(revision, until)
 {
   if (contract.busy || !window.confirm(
-      "Delete revision " + revision.id + ", in effect from " +
+      "Delete revision " + revision.id + (revision.scheduled ? ", scheduled from " : ", in effect from ") +
       (revision.effectiveFrom || "the beginning") + " until " + until + "?\n\nIts rate " +
       "definitions are removed. Stored amounts and history remain. Download the .ini first " +
       "to keep a backup."))
@@ -2609,8 +2611,8 @@ function contractRenderRevisions(revisions)
       remove.textContent = "Delete";
       remove.disabled = !revision.deletable;
       remove.title = revision.deletable
-          ? "Delete this historical revision"
-          : "Only a revision that ended at least one year ago can be deleted";
+          ? (revision.scheduled ? "Delete this scheduled revision" : "Delete this historical revision")
+          : "Only a scheduled revision or one that ended at least one year ago can be deleted";
       remove.addEventListener("click", () => contractDeleteRevision(revision, until));
 
       actions.appendChild(edit);
@@ -6229,9 +6231,6 @@ function renderPeriodGraphTable(viewId)
     // (amount ÷ kWh), which is the manual price under a fixed tariff and
     // the energy-weighted mean of the intervals under a variable one; a
     // dash when the direction saw no kWh.
-    // The network share prints over four decimals: the day's or hour's
-    // prorated slice of the monthly amount is small and the columns are
-    // read against the Total, where it is part of the sum.
     const cells = [
       periodMarkedLabel(periodGraphTableLabel(config.ring, record.key), record),
       (typeof record.used === "number") ? record.used.toFixed(3) : "-",
@@ -6242,7 +6241,7 @@ function renderPeriodGraphTable(viewId)
       graphCellNumber(periodTariffEuroPerKwh(record.te, record.returned), 4),
       (typeof record.gas === "number") ? record.gas.toFixed(3) : "-",
       graphCellNumber(costs.gas, 2),
-      graphCellNumber(costs.netw, 4),
+      graphCellNumber(costs.netw, 2),
       graphCellNumber(costs.total, 2),
     ];
 
@@ -10155,7 +10154,7 @@ function boot()
   });
 
   // [Add Tariffs] fills the editable unit rates of records that store no
-  // tariff amounts, using the fixed prices from Settings.
+  // tariff amounts, using the current prices of the energy contract.
   el.ringEditAddTariffs.addEventListener("click", () =>
   {
     ringEditAddTariffs();

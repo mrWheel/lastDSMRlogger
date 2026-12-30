@@ -128,6 +128,8 @@ typedef struct
   double gasEuro;
   bool setFixedCosts; //-- replace nc with fixedCostsEuro (not an addition)
   double fixedCostsEuro;
+  bool setGasCounter; //-- replace the row's gas counter; never creates a row
+  double gasCounterM3;
 } loggerStorePeriodAmounts;
 
 //-- Which of the three period amounts one operation names. The open-period
@@ -202,8 +204,12 @@ typedef struct
   bool (*periodFixedCosts)(loggerMeterRing_t ring, uint64_t ringKey, double* outEuro);
 
   //-- The import, export and gas price at the start of a period, for imported
-  //-- rows without amounts. False when one of them is unavailable.
+  //-- rows without amounts. False when one of them is unavailable (NAN).
   bool (*periodRates)(loggerMeterRing_t ring, uint64_t ringKey, float rates[3]);
+
+  //-- Marks a period whose imported amounts were derived (estimated) or had no
+  //-- price for part of the use (unpriced).
+  void (*markImported)(loggerMeterRing_t ring, uint64_t ringKey, bool unpriced);
 } loggerStorePricingHooks;
 
 //-- Registers (or with NULL, unregisters) the pricing hooks used for every

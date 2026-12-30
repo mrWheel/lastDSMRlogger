@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 128
+Buildnumber: 129
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-30
@@ -55,10 +55,11 @@ What the logger offers, in short — every topic is covered in its own section:
   (section 6);
 - **MQTT** — the newest accepted telegram published on an interval, the
   dynamic tariff schedule subscribed retained (section 6);
-- **Dynamic pricing** — every minute of use valued against the Tariffs-group
-  prices you enter (the dynamic tariff schedule stays published and
-  queryable; the `tools/` scripts turn a day-ahead feed into a tariff
-  document) (section 6, `dynamicPricing.md`, `how2GetTariffs.md`);
+- **Contract pricing** — every minute of use valued against the energy
+  contract (`energyContract.ini`, dated revisions), or against the dynamic
+  tariff feed while **Dynamic Tariffs** is on; recurring costs accrue into the
+  Fixed costs column (section 6, `contractPricing.md`, `dynamicPricing.md`,
+  `how2GetTariffs.md`, examples in `examples/`);
 - **Meter store and history editor** — three ring files (hours, days,
   months) with `ring2csv` and exact-API-JSON `ring2json` exports and `populate`
   import from CSV or JSON, plus an in-browser editor (the **Edit** view header
@@ -481,24 +482,39 @@ restart, with the popup saying so.
   group); the former price and network-cost settings were removed and are
   turned into the contract once, on the first start with this firmware
   (section *Migration to contract pricing*).
-  A **Contract** group holds the energy-contract panel: the installed state,
-  the active revision and the revision summary; and a basic setup (contract
-  currency, effective from, the import/export/gas plan drop-downs — each
-  with a hint row explaining the chosen option's calculation — and the rate
-  fields the choice needs) that builds a minimal `energyContract.ini`. The
-  document box itself stays hidden while **Validate** and **Download .ini**
-  act on it (a save on a stale generation is refused and the panel reloads
-  the current document). The single **Save** button below the groups is the
-  contract's Save on this group too; it leaves a document with recurring
-  charges or several revisions unchanged, because the basic setup cannot
-  keep them. It sticks to the bottom of the settings view so every group
-  reaches it without scrolling. The panel's **[Help]** button opens the
-  contract help document in English or Dutch — the storage-volume copy when
-  the volume carries one, else the built-in default that ships with the
-  firmware. The installed contract, plus the dynamic feed when enabled,
-  prices the records. Save validates and applies the complete configuration
-  as one operation and stores it in NVS; on any failure the active
-  configuration is preserved and the reason is shown.
+  A **Contract** group holds the revision manager: the active revision, the
+  next change, the prices of this moment and a table of all revisions
+  (Effective from/until, status) with **Edit** and **Delete**, plus **Add
+  revision**, **Validate**, **Import .ini**, **Download .ini** and **Help**
+  (English or Dutch). The editor has its own **Save** and **Cancel**; the
+  settings **Save** is hidden on this group. Saving a setting elsewhere never
+  touches the contract.
+
+  *Prices.* Per channel: the dynamic price covering the moment when **Dynamic
+  Tariffs** is on, else the active revision's rate (T1/T2 where configured),
+  else unpriced — never zero. Zero and negative prices are prices. Revisions
+  take effect by themselves at their local start time. Stored amounts are
+  never recalculated; a row with use and no price is marked ⚠.
+
+  *Editing and deleting.* A scheduled revision can be changed or deleted
+  freely (it disappears; the previous one continues). A historical revision
+  can be deleted once it ended at least one calendar year ago and leaves a
+  *Removed* interval. The active revision and more recent history cannot be
+  deleted. All deletion needs a synchronised clock. The same rule applies to
+  an imported or loaded document that leaves revisions out (web Import, the
+  migration's Accept, telnet `contract load`), which also may not move a
+  started revision into the future. A file copied over `energyContract.ini`
+  through the SMB share is not checked.
+
+  *Recurring costs.* Daily or monthly charges of the revision in effect,
+  negative credits included, prorated per local day or period, also without
+  telegrams. 75.00 per month for 1–7 January and 44.08 for 8–31 January is
+  51.06.
+
+  *Examples.* [`examples/energyContract.single.ini`](examples/energyContract.single.ini)
+  (one revision) and
+  [`examples/energyContract.multi.ini`](examples/energyContract.multi.ini)
+  (three dated revisions). Their values are illustrations, not supplier rates.
 
   *Migration to contract pricing.* The legacy settings (five prices, pending
   "effective from" changes, network amount) become the contract: revision R1
@@ -550,7 +566,7 @@ restart, with the popup saying so.
   meter counters (kWh and m³), the three tariff amounts (EUR) per
   direction of the energy — *Import* (what the used energy costs), *Export*
   (what the delivered-back energy earns) and *Gas* — fictional billing cents
-  while no tariff calculator runs — and the stored *Netw. €* figure.
+  while no tariff calculator runs — and the stored *Fixed costs €* figure.
   `cmd=ringfile&ring=<period>` on the WebSocket, `GET /api/v3/ringfile` with
   the optional `?ring=` query serve the same JSON.
 - **Events**: the complete persistent serious-event log from `GET /api/v3/events`.
@@ -603,7 +619,7 @@ restart, with the popup saying so.
   per retained period: period, then each electricity quantity followed by
   its own money column and the tariff that valued it — *Import (kWh)*,
   *Import (€)* and *Import (€/kWh)*, *Export (kWh)*, *Export (€)* and
-  *Export (€/kWh)* — then *Gas (m³)*, *Gas (€)*, *Netw. (€)* and
+  *Export (€/kWh)* — then *Gas (m³)*, *Gas (€)*, *Fixed costs (€)* and
   *Total (€)*. The money columns print the EUR amounts stored with the
   record (the tariff calculator valued every minute of the period against
   the tariff active at that instant); the two electricity tariff columns
@@ -627,12 +643,10 @@ restart, with the popup saying so.
   stores with the record minus the stored export EUR amount — what the used
   energy cost, the delivered-back energy netted out as a credit), the
   *Gas* amount (the stored gas EUR
-  amount), *Netw.* (the network and transport amount stored with the
-  record: the Settings month amount as saved when the record was written)
-  and their
-  *Total* (Energy plus Gas plus Netw. — the very rule the
-  Hours and Days *Total (€)* columns share), each month paired
-  with the same month one year back, and an
+  amount), *Fixed costs* (the recurring contract costs accrued over the month)
+  and their *Total* (Energy plus Gas plus Fixed costs — the rule the Hours and
+  Days *Total (€)* columns, the API's `allin` and the CSV/JSON exports share),
+  each month paired with the same month one year back, and an
   **Average monthly amount** row: the left half averages the twelve complete
   months immediately before the open month — the open month left out of both
   the sum and the divisor, the divisor being the months the ring actually
@@ -699,7 +713,7 @@ restart, with the popup saying so.
   **graph** draws the same window as step lines — dynamic import/export/gas
   in clear colours (red, green — dashed, so a schedule publishing one price
   for both directions keeps its import line visible — and blue) plus the
-  five manual fixed prices as lighter reference lines (fixed import T1/T2
+  contract's current prices as lighter reference lines (fixed import T1/T2
   solid, fixed export T1/T2 dashed so an identical fixed import price stays
   visible underneath, fixed gas) — with a wrapping legend, a price scale and
   time labels, and scales with the window and the canvas size. Hovering the
@@ -712,7 +726,7 @@ restart, with the popup saying so.
   stored end. The view reads `GET /api/v3/tariffs?from=<now-7d>&to=<now+366d>&resolution=raw`
   over plain HTTP when the view opens and on **Refresh** (like the API
   view the tariff table needs no WebSocket command; the graph's fixed
-  reference lines come from the `config` frame), so it always shows
+  reference lines come from the `config` frame, derived from the contract), so it always shows
   what the tariff store holds right now.
 
 On-device TFT debug lines show the parserDSMR version, the active browser
@@ -883,7 +897,7 @@ proxy, are refused.
 |GET    |`/api/v3/ringfile?ring=hours\|days\|months` |Records of one meter ring (hours by default), newest first, with cumulative readings, consumption deltas, amounts and editor row pins |
 |POST   |`/api/v3/ringfile`                      |Imports a complete `"type":"ringfile"` JSON document with overwrite semantics; any other JSON body applies pinned consumption/amount edits like `/api/v3/ringedit`; a binary body replaces the selected ring with a complete raw `.rfs` upload |
 |GET    |`/api/v3/events`                        |Complete persistent serious-event log, oldest first, with timestamp, subsystem and reason |
-|GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and network costs (`nc`) stored with the period, oldest first |
+|GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and fixed costs (`nc`) stored with the period, their total (`allin`) and the `est`, `unpriced` and `dyn` flags, oldest first |
 |GET    |`/api/v3/actualgraph`                   |Rolling table of the newest ~100 accepted telegrams: delivered and returned watts per phase, held gas m³/h and sample time, oldest first |
 |GET    |`/api/v3/store`                         |Console `filesystem list` command as JSON: every LittleFS volume file with its size, plus capacity, used and free bytes |
 |GET    |`/api/v3/csv?ring=hours\|days\|months`  |Console `ring2csv` content as a `text/csv` download: English consumption columns and per-period deltas, re-importable through populate with the latest-telegram anchor (the download lists oldest first while the volume file lists newest first), without touching the volume; bounded chunked streaming from a consistent ring snapshot |
@@ -895,7 +909,8 @@ proxy, are refused.
 |GET    |`/api/v3/tariffs?from=<utc>&to=<utc>&resolution=raw\|hour\|day\|month` |Stored intervals (`raw`) or time-weighted price averages for the UTC range; gas prices only come back with `raw` — averaged buckets do not carry them |
 |POST   |`/api/v3/newTariffs`                    |Accepts the shared newTariff schedule JSON document (the exact same format as on the MQTT topic); invalid documents answer 400 with the validator's reason |
 |GET    |`/api/v3/contract`                      |The stored energy contract (`energyContract.ini`) with its parse verdict and activation state: installed flag, generation, revisions with their effective-from instants and states |
-|POST   |`/api/v3/contract`                      |Validates a candidate document (`?validateOnly=1`) or saves it (`?generation=N`); a stale generation answers 409, a document that does not parse answers 400 with the validator's reason |
+|POST   |`/api/v3/contract`                      |Validates a candidate document (`?validateOnly=1`) or saves it (`?generation=N`). A stale generation or a document that drops a revision answers 409; `?replace=1` (import) allows dropping scheduled revisions and those that ended at least one year ago. A document that does not parse answers `ok:false` with line and reason |
+|POST   |`/api/v3/contract/delete?revision=ID&generation=N` |Deletes a scheduled revision, or one that ended at least one calendar year ago; 404 unknown id, 409 refused |
 |POST   |`/api/v3/contract/migration`            |Ends the review of a contract preserved by the price migration (`?action=accept|dismiss&generation=N`); `GET /api/v3/contract` reports it under `migration` |
 |GET    |`/api/v3/help?doc=contractHelp_en\|contractHelp_nl` |The contract help document as markdown (`text/markdown`): the storage-volume copy when the volume carries one (upload it through the SMB share to customise it), else the built-in default that ships with the firmware — the text behind the SPA's Contract panel [Help] popup |
 
@@ -1369,7 +1384,7 @@ for the input file, relative to the volume root (typically `RINGmonths.csv` or
 The ring files carry a record layout marker on the volume (the tariff
 amounts moved from one per tariff — `t1`, `t2` — to one per direction of the
 energy — `ti`, `te`, `tg` — so the old amounts would read back under the
-wrong heading, and every record later grew the prorated `nc` network costs
+wrong heading, and every record later grew the `nc` fixed costs
 field). A volume whose marker names another layout rebuilds its
 three rings empty once, and the log asks for a repopulate; a retained file
 whose header disagrees with the current record size rebuilds the same way.
@@ -1408,7 +1423,12 @@ not cumulative meter readings, and all five must be present exactly once:
 |`ti`            |import amount (used)       |€   |
 |`te`            |export amount (returned)   |€   |
 |`tg`            |gas amount                 |€   |
-|`nc`            |network costs              |€   |
+|`nc`            |fixed costs                |€   |
+
+A blank or missing `ti`, `te` or `tg` is priced with the contract's rates at
+the start of that period (T1/T2 averaged) and the row is flagged estimated;
+where the contract has no price the amount is 0 and the row is flagged
+unpriced (⚠). Supplied amounts are kept unchanged.
 
 Legacy files whose quantity columns are named by OBIS code (with or without
 the `*255` method suffix) remain accepted as cumulative-reading imports for

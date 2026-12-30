@@ -1001,6 +1001,13 @@ footer
   padding: 16px;
 }
 
+/* A disabled button must not look usable. */
+button:disabled
+{
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 :is(button, select):focus-visible
 {
   outline: 2px solid var(--accent);

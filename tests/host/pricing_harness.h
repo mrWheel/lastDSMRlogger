@@ -59,6 +59,8 @@ static const uint32_t capacity[LOGGER_RING_COUNT] = {73u, 47u, 37u};
 static const char* schema[LOGGER_RING_COUNT] = {"YYMMDDhh", "YYMMDD", "YYMM"};
 static int lockDepth;
 static int wakes;
+//-- The meter's newest gas counter, as a snapshot reads it.
+static float testGasCounterM3;
 
 //-- ---- the store side the engine calls ----
 
@@ -409,7 +411,7 @@ static void snapshot(uint64_t now)
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
     uint64_t key = periodKeyFor(ring, now);
-    loggerMeterRecord record = {0};
+    loggerMeterRecord record = {.gasDeliveredM3 = testGasCounterM3};
     assert(loggerStoreUpsertOpenRow(handles[ring], &hooks, ring, key, (20u * modulus[ring]) + key,
                                     stampFor(ring, key), &record) == ESP_OK);
   }

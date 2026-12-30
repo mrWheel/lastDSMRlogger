@@ -976,12 +976,53 @@ bool loggerTariffsPricingPeriodRates(loggerMeterRing_t ring, uint64_t key, float
 
   for (int index = 0; index < 3; index++)
   {
-    bool known = !isnan(values[index]);
-    rates[index] = known ? (float)values[index] : 0.0f;
-    complete = complete && known;
+    rates[index] = (float)values[index];
+    complete = complete && !isnan(values[index]);
   }
 
   return complete;
+}
+
+static void ensureAuxLoaded(void);
+
+void loggerTariffsPricingMarkImported(loggerMeterRing_t ring, uint64_t key, bool unpriced)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (pricingMutex == NULL))
+  {
+    return;
+  }
+
+  const uint8_t flags =
+      (uint8_t)(LOGGER_PRICING_AUX_ESTIMATED | (unpriced ? LOGGER_PRICING_AUX_UNPRICED : 0u));
+
+  xSemaphoreTake(pricingMutex, portMAX_DELAY);
+  ensureAuxLoaded();
+
+  PricingRing* state = &pricingRings[ring];
+
+  if (state->openValid && (state->open.key == key))
+  {
+    state->open.estimated = true;
+    state->open.priceFlags |= (uint8_t)(flags & PRICING_PRICE_FLAGS);
+  }
+
+  if (auxRecords != NULL)
+  {
+    const loggerPricingAuxRecord* slot = auxFind((uint8_t)ring, (uint32_t)key);
+    loggerPricingAuxRecord record = {.ring = (uint8_t)ring, .key = (uint32_t)key};
+
+    if (slot != NULL)
+    {
+      record = *slot;
+    }
+
+    record.flags |= flags;
+    auxUpsert(&record);
+    //-- Written with the next reading: an import marks many rows at once.
+    auxDirty = true;
+  }
+
+  xSemaphoreGive(pricingMutex);
 }
 
 //-- The auxiliary record of one ring period for the web layer (false when
@@ -1462,6 +1503,72 @@ static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, dou
   }
 }
 
+//-- A gas reading arrives after its capture time, so the snapshot of a period
+//-- that ended since the previous reading holds an older counter while the
+//-- amount above was booked in that period. Each such row gets the counter at
+//-- its period end, split by elapsed time like the amount.
+static void settleGasCounters(uint64_t fromUnix, uint64_t toUnix, uint64_t frameUnix,
+                              int64_t beforeMilliM3, int64_t deltaMilliM3)
+{
+  if ((deltaMilliM3 <= 0) || (toUnix <= fromUnix) || (fromUnix < PRICING_CLOCK_FLOOR) ||
+      !storeLocked)
+  {
+    return;
+  }
+
+  //-- What each ring can still hold: 73 hours, 47 days, 37 months.
+  static const uint64_t kept[LOGGER_RING_COUNT] = {73ULL * 3600ULL, 47ULL * 86400ULL,
+                                                   37ULL * 31ULL * 86400ULL};
+
+  for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+  {
+    const uint64_t openKey = periodKeyFor(ring, frameUnix);
+    uint64_t cursor = fromUnix;
+
+    if ((frameUnix > kept[ring]) && (cursor < (frameUnix - kept[ring])))
+    {
+      cursor = frameUnix - kept[ring];
+    }
+
+    for (;;)
+    {
+      const uint64_t boundary = nextLocalHourBoundary(cursor);
+
+      if ((boundary <= cursor) || (boundary > frameUnix))
+      {
+        break;
+      }
+
+      cursor = boundary;
+
+      const uint64_t key = periodKeyFor(ring, boundary - 1u);
+
+      if ((key == 0u) || (key == openKey) || (key == periodKeyFor(ring, boundary)))
+      {
+        continue;
+      }
+
+      int64_t share = deltaMilliM3;
+
+      if (boundary < toUnix)
+      {
+        share = llround((double)deltaMilliM3 * (double)(boundary - fromUnix) /
+                        (double)(toUnix - fromUnix));
+      }
+
+      const loggerStorePeriodAmounts counter = {
+          .setGasCounter = true, .gasCounterM3 = (double)(beforeMilliM3 + share) / 1000.0};
+      esp_err_t result = loggerStoreAmendPeriod(ring, key, &counter);
+
+      if ((result != ESP_OK) && (result != ESP_ERR_NOT_FOUND))
+      {
+        LOGGER_LOGW(tag, "ring %d period %llu kept its gas counter: %s", (int)ring,
+                    (unsigned long long)key, esp_err_to_name(result));
+      }
+    }
+  }
+}
+
 //-- --------------------------------------------------------------------------
 //-- Reading feed (the receiver hook)
 //-- --------------------------------------------------------------------------
@@ -1856,6 +1963,8 @@ static void processReading(const loggerTelegramReading* reading)
   if (anyGas)
   {
     priceGap(fromGas, gasTime, 0.0, 0.0, 0.0, 0.0, (double)deltaGas, dynamicEnabled);
+    settleGasCounters(fromGas, gasTime, reading->timeUnix, reading->gasMilliM3 - deltaGas,
+                      deltaGas);
   }
 
   finishReading();

@@ -2447,6 +2447,15 @@ static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, co
       sbAppend(sb, ",\"gaseff\":null");
     }
 
+    //-- A row with use but no amount and no record of its pricing was never
+    //-- priced: marked for display, the stored zeros stay.
+    if (!haveAux && ((usedKwh > 0.0f) || (returnedKwh > 0.0f) || (gasM3 > 0.0f)) &&
+        (newer->tariffAmountImportEuro == 0.0f) && (newer->tariffAmountExportEuro == 0.0f) &&
+        (newer->tariffAmountGasEuro == 0.0f))
+    {
+      sbAppend(sb, ",\"unpriced\":true");
+    }
+
     if (haveAux)
     {
       sbAppendFmt(sb, ",\"cov\":%" PRIu32 ",\"est\":%s", aux.coveredSec,
@@ -4083,7 +4092,8 @@ static const ApiV3Entry apiV3Entries[] = {
      "validate a candidate document (?validateOnly=1) or save it (?generation=N); the body is "
      "the energyContract.ini document itself"},
     {"POST", "/api/v3/contract/delete?revision=<id>&generation=<n>",
-     "delete a revision that ended at least one calendar year ago; stored amounts stay"},
+     "delete a scheduled revision or one that ended at least one calendar year ago; stored amounts "
+     "stay"},
     {"POST", "/api/v3/contract/migration",
      "accept or dismiss the contract preserved by the price migration "
      "(?action=accept|dismiss&generation=N)"},
@@ -5687,10 +5697,20 @@ static void findDroppedRevision(const loggerContract* candidate, char* missing, 
   free(ini);
 }
 
-//-- Writes a validated model and lets everything that depends on it follow.
-static esp_err_t installContract(const loggerContract* model)
+//-- The answer of a save that the retention rule refuses.
+static esp_err_t sendProtectedRevision(httpd_req_t* req, const char* id)
 {
-  esp_err_t saved = loggerContractSave(model);
+  char message[160];
+  snprintf(message, sizeof message,
+           "revision '%s' must stay: it took effect and has not ended at least one year ago", id);
+  return sendError(req, 409, message);
+}
+
+//-- Writes a validated model and lets everything that depends on it follow.
+//-- ESP_ERR_NOT_ALLOWED names the protected revision in kept.
+static esp_err_t installContract(const loggerContract* model, char* kept, size_t keptSize)
+{
+  esp_err_t saved = loggerContractSaveOperator(model, (int64_t)time(NULL), kept, keptSize);
 
   if (saved != ESP_OK)
   {
@@ -5871,9 +5891,15 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
     }
   }
 
-  esp_err_t saved = installContract(model);
+  char kept[LOGGER_CONTRACT_ID_MAX];
+  esp_err_t saved = installContract(model, kept, sizeof kept);
   free(model);
   free(body);
+
+  if (saved == ESP_ERR_NOT_ALLOWED)
+  {
+    return sendProtectedRevision(req, kept);
+  }
 
   if (saved != ESP_OK)
   {
@@ -5885,8 +5911,8 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
   return sendContractGeneration(req);
 }
 
-//-- Removes one historical revision (?revision=ID&generation=N) under the
-//-- retention rule. Stored amounts are not touched.
+//-- Removes one scheduled or historical revision (?revision=ID&generation=N)
+//-- under the retention rule. Stored amounts are not touched.
 static esp_err_t handleApiV3ContractDeletePost(httpd_req_t* req)
 {
   const char* query = strchr(req->uri, '?');
@@ -5939,17 +5965,20 @@ static esp_err_t handleApiV3ContractDeletePost(httpd_req_t* req)
     if (removed != ESP_OK)
     {
       status = (removed == ESP_ERR_NOT_FOUND) ? 404 : 409;
-      problem = (removed == ESP_ERR_NOT_FOUND)
-                    ? "no such revision"
-                    : "only a revision that ended at least one year ago can be deleted";
+      problem =
+          (removed == ESP_ERR_NOT_FOUND)
+              ? "no such revision"
+              : "only a scheduled revision or one that ended at least one year ago can be deleted";
     }
     else
     {
       //-- The result must still be a valid document before it replaces one.
       int written = loggerContractWrite(model, ini, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
 
+      char kept[LOGGER_CONTRACT_ID_MAX];
+
       if ((written <= 0) || (loggerContractParse(ini, (size_t)written, model, &parse) != ESP_OK) ||
-          !parse.ok || (installContract(model) != ESP_OK))
+          !parse.ok || (installContract(model, kept, sizeof kept) != ESP_OK))
       {
         status = 500;
         problem = "the contract could not be written";
@@ -6028,8 +6057,16 @@ static esp_err_t handleApiV3ContractMigrationPost(httpd_req_t* req)
     }
 
     bool ok = (loggerContractParse(ini, length, model, &parse) == ESP_OK) && parse.ok;
-    esp_err_t saved = ok ? loggerContractSave(model) : ESP_ERR_INVALID_ARG;
+    char kept[LOGGER_CONTRACT_ID_MAX];
+    esp_err_t saved = ok ? loggerContractSaveOperator(model, (int64_t)time(NULL), kept, sizeof kept)
+                         : ESP_ERR_INVALID_ARG;
     free(model);
+
+    if (saved == ESP_ERR_NOT_ALLOWED)
+    {
+      free(ini);
+      return sendProtectedRevision(req, kept);
+    }
 
     if (saved != ESP_OK)
     {
@@ -6081,6 +6118,7 @@ static bool isShippedHelpCopy(const char* text, size_t length)
   } shipped[] = {
       {16385u, 0x208fd85du}, {16448u, 0x712e95b1u}, {16501u, 0x5e66fd44u}, {16503u, 0x86c4e93cu},
       {17839u, 0xd3d28c98u}, {17944u, 0xce971540u}, {18005u, 0x1f32d422u}, {18007u, 0xef15cd46u},
+      {15320u, 0xeb805bf0u}, {16841u, 0x3bd956e1u},
   };
   uint32_t hash = 0x811C9DC5u;
 

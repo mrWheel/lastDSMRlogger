@@ -32,12 +32,24 @@ esp_err_t loggerStoreAmendRow(ringFileHandle_t* handle, uint64_t usedKey, uint64
       entry.meter.networkCostsEuro = (float)delta->fixedCostsEuro;
     }
 
+    if (delta->setGasCounter)
+    {
+      entry.meter.gasDeliveredM3 = (float)delta->gasCounterM3;
+    }
+
     return ringFileUpdateByKey(handle, usedKey, entry.keys.timeStamp, &entry.meter);
   }
 
   if ((result != RING_FILE_STORE_ERR_KEY_NOT_FOUND) && (result != RING_FILE_STORE_ERR_RING_EMPTY))
   {
     return result;
+  }
+
+  //-- A counter correction alone is for a row that exists.
+  if (delta->setGasCounter && !delta->setFixedCosts && (delta->importEuro == 0.0) &&
+      (delta->exportEuro == 0.0) && (delta->gasEuro == 0.0))
+  {
+    return ESP_OK;
   }
 
   ringFileIterator_t iterator = {0};

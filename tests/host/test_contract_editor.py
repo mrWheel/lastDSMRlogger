@@ -157,6 +157,11 @@ with tempfile.TemporaryDirectory() as directory:
          "-lm", "-o", "check"], cwd=work, check=True)
     cases = [("source.ini", 2027, 6), ("edited.ini", 2026, 6), ("edited.ini", 2027, 6),
              ("added.ini", 2027, 6), ("added.ini", 2028, 6), ("fresh.ini", 2026, 6)]
+    # The documented examples parse and price as they say.
+    for name in ("single", "multi"):
+        (work / f"{name}.ini").write_text((repo / f"examples/energyContract.{name}.ini").read_text())
+
+    cases += [("single.ini", 2027, 6), ("multi.ini", 2026, 6), ("multi.ini", 2027, 6)]
     out = subprocess.run(["./check"] + [str(item) for case in cases for item in case],
                          cwd=work, check=True, capture_output=True, text=True).stdout.split("\n")
 
@@ -168,6 +173,9 @@ expected = [
     "0.200000 0.200000 0.050000 0.050000 1.200000 1.200000 75.0000",
     "0.400000 0.400000 - - - - -5.0000",
     "0.121000 0.200000 - - 1.500000 1.500000 1.0849",
+    "0.250000 0.250000 0.050000 0.050000 1.200000 1.200000 75.0000",
+    "0.184690 0.184690 0.184690 0.184690 1.205910 1.205910 75.0000",
+    "0.253720 0.307990 0.002000 0.002000 1.734680 1.734680 44.0800",
 ]
 for case, line, want in zip(cases, out, expected):
     assert line.strip() == want, f"{case}: {line.strip()} != {want}"

@@ -3,19 +3,22 @@
 //-- File: logger_contract_edit.c - revision retention and removal
 //-- Date: 2026-12-30 · Build: 1
 //--
-//-- The backend rules of issue #187, section 6. Pure functions on a model: no
-//-- clock, no files, no locking. The caller saves the changed model, which is
-//-- atomic, so a refused or failed removal leaves the document as it was.
+//-- The backend rules of issue #187, section 6. The model functions are pure: no
+//-- clock, no files, no locking. loggerContractSaveOperator() applies the same
+//-- retention rule to a whole replacement document before it is written; the
+//-- write is atomic, so a refused or failed change leaves the document as it was.
 //-- ==========================================================================
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+#include "esp_heap_caps.h"
 #include "logger_contract.h"
 
-//-- A clock before this was never set.
-#define EDIT_CLOCK_FLOOR 1600000000LL
+//-- A clock before this was never set (the tariffs' own floor).
+#define EDIT_CLOCK_FLOOR 1700000000LL
 
 static int64_t revisionStart(const loggerContractRevision* revision)
 {
@@ -56,17 +59,17 @@ static int neighbourRevision(const loggerContract* contract, int index, int dire
   return best;
 }
 
-bool loggerContractRevisionDeletable(const loggerContract* contract, const char* id,
-                                     int64_t nowUnix)
+//-- Scheduled: it starts after nowUnix, so it was never in effect.
+static bool isFuture(const loggerContractRevision* revision, int64_t nowUnix)
 {
-  if ((contract == NULL) || (id == NULL) || (nowUnix < EDIT_CLOCK_FLOOR))
-  {
-    return false;
-  }
+  return revisionStart(revision) > nowUnix;
+}
 
-  const int index = findRevision(contract, id);
-
-  if ((index < 0) || contract->revisions[index].removed)
+//-- The retention rule: the effective end lies at least one calendar year
+//-- before nowUnix. Also asked for a coverage tombstone.
+static bool retentionExpired(const loggerContract* contract, int index, int64_t nowUnix)
+{
+  if (nowUnix < EDIT_CLOCK_FLOOR)
   {
     return false;
   }
@@ -86,6 +89,119 @@ bool loggerContractRevisionDeletable(const loggerContract* contract, const char*
   parts.tm_isdst = -1;
 
   return (int64_t)mktime(&parts) <= nowUnix;
+}
+
+bool loggerContractRevisionDeletable(const loggerContract* contract, const char* id,
+                                     int64_t nowUnix)
+{
+  if ((contract == NULL) || (id == NULL))
+  {
+    return false;
+  }
+
+  const int index = findRevision(contract, id);
+
+  if ((index < 0) || contract->revisions[index].removed || (nowUnix < EDIT_CLOCK_FLOOR))
+  {
+    return false;
+  }
+
+  //-- A document keeps at least one revision.
+  return (contract->revisionCount > 1) && (isFuture(&contract->revisions[index], nowUnix) ||
+                                           retentionExpired(contract, index, nowUnix));
+}
+
+const char* loggerContractProtectedDrop(const loggerContract* installed,
+                                        const loggerContract* candidate, int64_t nowUnix)
+{
+  for (int index = 0; index < installed->revisionCount; index++)
+  {
+    const loggerContractRevision* revision = &installed->revisions[index];
+    const int kept = findRevision(candidate, revision->id);
+
+    //-- What was never in effect may go; an unset clock cannot tell.
+    if ((nowUnix >= EDIT_CLOCK_FLOOR) && isFuture(revision, nowUnix))
+    {
+      continue;
+    }
+
+    //-- Turning a revision into a tombstone drops it just the same, and so
+    //-- does rescheduling one that already started into the future (where it
+    //-- could then be deleted).
+    bool dropped =
+        (kept < 0) || (candidate->revisions[kept].removed && !revision->removed) ||
+        ((nowUnix >= EDIT_CLOCK_FLOOR) && isFuture(&candidate->revisions[kept], nowUnix));
+
+    if (dropped && !retentionExpired(installed, index, nowUnix))
+    {
+      return revision->id;
+    }
+  }
+
+  return NULL;
+}
+
+//-- The stored document, which may differ from the model in force (a file
+//-- copied over the share and then loaded), is protected as well.
+static void storedProtectedDrop(const loggerContract* candidate, int64_t nowUnix, char* kept,
+                                size_t keptSize)
+{
+  char* text = heap_caps_malloc(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, MALLOC_CAP_SPIRAM);
+  loggerContract* stored = heap_caps_calloc(1, sizeof *stored, MALLOC_CAP_SPIRAM);
+
+  text = (text != NULL) ? text : malloc(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+  stored = (stored != NULL) ? stored : calloc(1, sizeof *stored);
+
+  loggerContractParseResult parse;
+  size_t length = 0u;
+
+  if ((text == NULL) || (stored == NULL))
+  {
+    //-- Without the memory to check, nothing may be dropped.
+    snprintf(kept, keptSize, "?");
+  }
+  else if (loggerContractReadRaw(text, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &length) &&
+           (loggerContractParse(text, length, stored, &parse) == ESP_OK) && parse.ok)
+  {
+    const char* id = loggerContractProtectedDrop(stored, candidate, nowUnix);
+
+    if (id != NULL)
+    {
+      snprintf(kept, keptSize, "%s", id);
+    }
+  }
+
+  free(stored);
+  free(text);
+}
+
+esp_err_t loggerContractSaveOperator(const loggerContract* contract, int64_t nowUnix, char* kept,
+                                     size_t keptSize)
+{
+  if ((contract == NULL) || (kept == NULL) || (keptSize == 0u))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  kept[0] = '\0';
+
+  loggerContractLock();
+  const loggerContract* active = loggerContractActive();
+  const char* id = (active != NULL) ? loggerContractProtectedDrop(active, contract, nowUnix) : NULL;
+
+  if (id != NULL)
+  {
+    snprintf(kept, keptSize, "%s", id);
+  }
+
+  loggerContractUnlock();
+
+  if (kept[0] == '\0')
+  {
+    storedProtectedDrop(contract, nowUnix, kept, keptSize);
+  }
+
+  return (kept[0] == '\0') ? loggerContractSave(contract) : ESP_ERR_NOT_ALLOWED;
 }
 
 //-- --------------------------------------------------------------------------
@@ -293,9 +409,19 @@ esp_err_t loggerContractDeleteRevision(loggerContract* contract, const char* id,
     return ESP_ERR_INVALID_STATE;
   }
 
+  loggerContractRevision released = contract->revisions[index];
+
+  //-- A scheduled revision never priced anything: it goes completely and the
+  //-- one before it simply continues.
+  if (isFuture(&released, nowUnix))
+  {
+    dropRevision(contract, index);
+    sweepReleased(contract, &released);
+    return ESP_OK;
+  }
+
   //-- The revision becomes a coverage tombstone: its start stays, so the one
   //-- before it does not stretch over the removed interval.
-  loggerContractRevision released = contract->revisions[index];
   loggerContractRevision* tombstone = &contract->revisions[index];
   tombstone->importPlan[0] = '\0';
   tombstone->exportPlan[0] = '\0';

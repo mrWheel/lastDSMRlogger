@@ -655,16 +655,31 @@ esp_err_t loggerContractCopyFile(const char* from, const char* to);
 //-- Revision retention and removal
 //-- --------------------------------------------------------------------------
 
-//-- True for a revision whose effective end lies at least one calendar year
-//-- before nowUnix. False for an unset clock.
+//-- True for a scheduled revision (starts after nowUnix) and for one whose
+//-- effective end lies at least one calendar year before nowUnix. False for the
+//-- only revision and for an unset clock.
 bool loggerContractRevisionDeletable(const loggerContract* contract, const char* id,
                                      int64_t nowUnix);
 
-//-- Removes a deletable revision, leaving a coverage tombstone where an earlier
-//-- revision would otherwise stretch over it, and the definitions only it used.
+//-- Removes a deletable revision and the definitions only it used. A historical
+//-- one leaves a coverage tombstone where an earlier revision would otherwise
+//-- stretch over it; a scheduled one goes completely.
 //-- ESP_ERR_NOT_FOUND for an unknown id, ESP_ERR_INVALID_STATE when the
 //-- retention rule forbids it; the model is then untouched.
 esp_err_t loggerContractDeleteRevision(loggerContract* contract, const char* id, int64_t nowUnix);
+
+//-- The first revision (or tombstone) of installed that candidate drops although
+//-- the retention rule protects it; NULL when none. Scheduled revisions may be
+//-- dropped; moving a started one into the future counts as dropping it. nowUnix
+//-- before the clock floor protects everything.
+const char* loggerContractProtectedDrop(const loggerContract* installed,
+                                        const loggerContract* candidate, int64_t nowUnix);
+
+//-- The save of every operator path: loggerContractSave(), refused with
+//-- ESP_ERR_NOT_ALLOWED (the protected id in kept) when the document would
+//-- drop a protected revision of the contract in force or of the stored file.
+esp_err_t loggerContractSaveOperator(const loggerContract* contract, int64_t nowUnix, char* kept,
+                                     size_t keptSize);
 
 //-- The first revision id of installed that candidate lacks, NULL when none.
 const char* loggerContractMissingRevision(const loggerContract* installed,

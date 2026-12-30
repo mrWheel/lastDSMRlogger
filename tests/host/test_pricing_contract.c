@@ -325,6 +325,22 @@ static void testFixedCosts(void)
   }
 }
 
+//-- Section 9: a row imported without amounts is marked, also across a restart.
+static void testMarkImported(void)
+{
+  freshLogger();
+  const uint64_t when = at(2026, 6, 1, 12, 0);
+  const uint64_t key = periodKeyFor(LOGGER_RING_DAYS, when);
+  loggerPricingAuxRecord record;
+
+  loggerTariffsPricingMarkImported(LOGGER_RING_DAYS, key, false);
+  assert(loggerTariffsPricingGetAux(LOGGER_RING_DAYS, key, &record));
+  assert(record.flags == LOGGER_PRICING_AUX_ESTIMATED);
+  loggerTariffsPricingMarkImported(LOGGER_RING_DAYS, key, true);
+  assert(loggerTariffsPricingGetAux(LOGGER_RING_DAYS, key, &record));
+  assert((record.flags & LOGGER_PRICING_AUX_UNPRICED) != 0u);
+}
+
 //-- AT10: the upgrade takes over a row that holds the whole prorated month.
 static void testUpgrade(void)
 {
@@ -410,6 +426,7 @@ int main(void)
   testBoundaries();
   testFixedCosts();
   testUpgrade();
+  testMarkImported();
   testMigratedAccrual();
 #endif
   closeRings();

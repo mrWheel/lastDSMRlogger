@@ -638,14 +638,38 @@ static void importedRates(loggerMeterRing_t ring, uint64_t timeStamp, float rate
 {
   uint64_t ringKey = 0u;
 
-  rates[0] = 0.0f;
-  rates[1] = 0.0f;
-  rates[2] = 0.0f;
+  rates[0] = NAN;
+  rates[1] = NAN;
+  rates[2] = NAN;
 
   if ((pricingHooks.periodRates == NULL) || !meterRingKey(&rings[ring], timeStamp, &ringKey) ||
       !pricingHooks.periodRates(ring, ringKey, rates))
   {
     LOGGER_LOGW(tag, "import: no complete contract price for a period, amounts left at zero");
+  }
+}
+
+//-- The amount of an imported quantity without one: an unknown price adds
+//-- nothing and flags the row, unless there was nothing to price.
+static float importedAmount(float quantity, float rate, bool* unpriced)
+{
+  if (isnan(rate))
+  {
+    *unpriced = *unpriced || (quantity > 0.0f);
+    return 0.0f;
+  }
+
+  return quantity * rate;
+}
+
+//-- Records that a row's amounts are not the measured ones.
+static void markImportedRow(loggerMeterRing_t ring, uint64_t timeStamp, bool unpriced)
+{
+  uint64_t ringKey = 0u;
+
+  if ((pricingHooks.markImported != NULL) && meterRingKey(&rings[ring], timeStamp, &ringKey))
+  {
+    pricingHooks.markImported(ring, ringKey, unpriced);
   }
 }
 
@@ -3445,6 +3469,8 @@ typedef struct
   bool missingImport;
   bool missingExport;
   bool missingGas;
+  bool derived;  //-- an amount was computed here
+  bool unpriced; //-- part of its use had no price
   char keyText[STORE_IMPORT_LINE_BYTES];
 } ImportPendingRow;
 
@@ -3460,7 +3486,8 @@ typedef struct
 static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending,
                                bool* currentMissingImport, bool* currentMissingExport,
                                bool* currentMissingGas, loggerMeterRecord* current,
-                               uint64_t currentTimeStamp)
+                               uint64_t currentTimeStamp, bool* currentDerived,
+                               bool* currentUnpriced)
 {
   uint64_t pendingKey = 0u;
   uint64_t currentKey = 0u;
@@ -3520,9 +3547,12 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
   //-- rates (gas carries a single rate).
   float rates[3];
   importedRates(ring, pendingIsNewer ? pending->timeStamp : currentTimeStamp, rates);
-  float importEuro = (usedT1 + usedT2) * rates[0];
-  float exportEuro = (returnedT1 + returnedT2) * rates[1];
-  float gasEuro = gasM3 * rates[2];
+  bool importUnpriced = false;
+  bool exportUnpriced = false;
+  bool gasUnpriced = false;
+  float importEuro = importedAmount(usedT1 + usedT2, rates[0], &importUnpriced);
+  float exportEuro = importedAmount(returnedT1 + returnedT2, rates[1], &exportUnpriced);
+  float gasEuro = importedAmount(gasM3, rates[2], &gasUnpriced);
 
   if (pendingIsNewer)
   {
@@ -3530,18 +3560,24 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
     {
       pending->record.tariffAmountImportEuro = importEuro;
       pending->missingImport = false;
+      pending->derived = true;
+      pending->unpriced = pending->unpriced || importUnpriced;
     }
 
     if (pending->missingExport)
     {
       pending->record.tariffAmountExportEuro = exportEuro;
       pending->missingExport = false;
+      pending->derived = true;
+      pending->unpriced = pending->unpriced || exportUnpriced;
     }
 
     if (pending->missingGas)
     {
       pending->record.tariffAmountGasEuro = gasEuro;
       pending->missingGas = false;
+      pending->derived = true;
+      pending->unpriced = pending->unpriced || gasUnpriced;
     }
   }
   else
@@ -3550,18 +3586,24 @@ static void completeImportPair(loggerMeterRing_t ring, ImportPendingRow* pending
     {
       current->tariffAmountImportEuro = importEuro;
       *currentMissingImport = false;
+      *currentDerived = true;
+      *currentUnpriced = *currentUnpriced || importUnpriced;
     }
 
     if (*currentMissingExport)
     {
       current->tariffAmountExportEuro = exportEuro;
       *currentMissingExport = false;
+      *currentDerived = true;
+      *currentUnpriced = *currentUnpriced || exportUnpriced;
     }
 
     if (*currentMissingGas)
     {
       current->tariffAmountGasEuro = gasEuro;
       *currentMissingGas = false;
+      *currentDerived = true;
+      *currentUnpriced = *currentUnpriced || gasUnpriced;
     }
   }
 }
@@ -3947,14 +3989,23 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
       ImportPendingRow* row = &rows[index];
       ImportPendingRow* next = &rows[index + 1u];
       completeImportPair(ring, row, &next->missingImport, &next->missingExport, &next->missingGas,
-                         &next->record, next->timeStamp);
+                         &next->record, next->timeStamp, &next->derived, &next->unpriced);
     }
 
     for (uint32_t index = 0u; index < rowCount; index++)
     {
+      //-- A blank nothing could explain stays without a price.
+      rows[index].unpriced = rows[index].unpriced || rows[index].missingImport ||
+                             rows[index].missingExport || rows[index].missingGas;
       zeroPendingImportAmounts(&rows[index]);
+      const uint32_t written = result->bucketsWritten;
       (void)storeImportedRow(rows[index].timeStamp, &rows[index].record, rows[index].keyText,
                              result);
+
+      if ((result->bucketsWritten != written) && (rows[index].derived || rows[index].unpriced))
+      {
+        markImportedRow(ring, rows[index].timeStamp, rows[index].unpriced);
+      }
     }
   }
 
@@ -3991,6 +4042,7 @@ typedef struct
   bool missingImport;
   bool missingExport;
   bool missingGas;
+  bool unpriced; //-- part of its use had no price
   char keyText[STORE_IMPORT_LINE_BYTES];
 } ConsumptionImportRow;
 
@@ -4494,7 +4546,7 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
   for (uint32_t index = 0u; index < rowCount; index++)
   {
     ConsumptionImportRow* row = &rows[index];
-    float rates[3] = {0.0f, 0.0f, 0.0f};
+    float rates[3] = {NAN, NAN, NAN};
 
     if (row->missingImport || row->missingExport || row->missingGas)
     {
@@ -4503,25 +4555,34 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
 
     if (row->missingImport)
     {
-      row->record.tariffAmountImportEuro =
-          editorRound2((row->consumption[0] + row->consumption[1]) * rates[0]);
+      row->record.tariffAmountImportEuro = editorRound2(
+          importedAmount(row->consumption[0] + row->consumption[1], rates[0], &row->unpriced));
     }
 
     if (row->missingExport)
     {
-      row->record.tariffAmountExportEuro =
-          editorRound2((row->consumption[2] + row->consumption[3]) * rates[1]);
+      row->record.tariffAmountExportEuro = editorRound2(
+          importedAmount(row->consumption[2] + row->consumption[3], rates[1], &row->unpriced));
     }
 
     if (row->missingGas)
     {
-      row->record.tariffAmountGasEuro = editorRound2(row->consumption[4] * rates[2]);
+      row->record.tariffAmountGasEuro =
+          editorRound2(importedAmount(row->consumption[4], rates[2], &row->unpriced));
     }
   }
 
   for (uint32_t index = 0u; index < rowCount; index++)
   {
-    (void)storeImportedRow(rows[index].timeStamp, &rows[index].record, rows[index].keyText, result);
+    const ConsumptionImportRow* row = &rows[index];
+    const uint32_t written = result->bucketsWritten;
+    (void)storeImportedRow(row->timeStamp, &row->record, row->keyText, result);
+
+    if ((result->bucketsWritten != written) &&
+        (row->missingImport || row->missingExport || row->missingGas))
+    {
+      markImportedRow(ring, row->timeStamp, row->unpriced);
+    }
   }
 
   LOGGER_LOGI(

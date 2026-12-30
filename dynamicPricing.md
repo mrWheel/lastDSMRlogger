@@ -1,7 +1,7 @@
 # Dynamic pricing with lastDSMRlogger
 
 fileVersion: [9] - 09-12-2026 - 22:03
-Buildnumber: 9 - Last update-date: 2026-12-30
+Buildnumber: 10 - Last update-date: 2026-12-30
 
 Who is this for: users who want the logger to show real energy costs (and the
 current kWh price) instead of fixed contract rates, and who are comfortable
@@ -47,6 +47,11 @@ flash volume and uses it to price the energy your meter reports.
   stored with the record. The **€/kWh** columns are back-calculated (stored
   amount ÷ kWh): under a variable tariff that is the energy-weighted mean of
   the intervals in the period.
+- A feed price is the final variable price: supplier markup, energy tax and
+  VAT included. The contract adds nothing to it; recurring costs apply as
+  always. A feed currency other than the contract's is refused.
+- Electricity import, export and gas are resolved separately: a missing export
+  or gas price falls back to the contract without affecting the others.
 - Stored amounts are never repriced. All prices are per kWh (gas per m³); the
   export price is the net compensation per delivered-back kWh.
 
@@ -427,7 +432,7 @@ A refused submission never applies partially.
 | `the batch overlaps a stored interval`           | New boundaries intersect stored ones while shifted; align them to the stored grid (a re-run on the same quarter-hour grid replaces instead of refuses) |
 | `currency must be a three-letter code`           | `currency` missing or not exactly three letters                                                          |
 | `every interval must carry at least one price`   | Interval without any of the three price fields                                                           |
-| Prices never change the € columns                | **Dynamic Tariffs** switch off in Settings → Tariffs, or table covers nothing for that period (manual fallback prices used) |
+| Prices never change the € columns                | **Dynamic Tariffs** switch off in Settings → Tariffs, or table covers nothing for that period (contract prices used) |
 | MQTT re-applies old prices after a reboot        | A stale retained message: always publish retained on every change, or stop using retained — do not mix retained MQTT with one-off HTTP POSTs |
 
 ## 10. Where to go next

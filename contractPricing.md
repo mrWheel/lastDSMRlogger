@@ -1,9 +1,9 @@
 # Contract-based pricing (issue #187): design note
 
-Buildnumber: 4 - Last update-date: 2026-12-30
+Buildnumber: 5 - Last update-date: 2026-12-30
 
 `energyContract.ini` becomes the only source of baseline prices and recurring
-costs. The work is split in five steps; steps 1 to 4 are implemented.
+costs. The work was split in five steps.
 
 ## 1. The resolver (step 1, done)
 
@@ -154,16 +154,29 @@ load with a usable clock, until the NVS key `priceMigr` is set.
   import confirms that with `?replace=1`.
 - `POST /api/v3/contract/delete?revision=&generation=`
   (`logger_contract_edit.c`): effective end at least one calendar year ago,
-  clock synchronised.
+  clock synchronised; or a scheduled revision (start after now), which goes
+  without a tombstone.
+- `loggerContractSaveOperator()` applies the same rule to every revision a
+  replacement drops (web save/import, migration accept, telnet `contract
+  load`), against the model in force and the stored file, and refuses to move a
+  started revision into the future. The one-time migration itself is exempt: it
+  copies the previous document aside first.
 - Coverage tombstone: `[Revision.<id>]` with `effectiveFrom` and
   `removed = true`. Adjacent tombstones merge; a deleted first revision is
   removed. A tombstone uses one of the eight revision slots.
 - Help: a volume copy equal to a text shipped by earlier firmware no longer
   overrides the built-in one; `storageImage/` no longer carries help files.
 
-## 5. Documentation and device test (step 5)
+## 5. Gas rows, imports and documentation (step 5)
 
-Complete README, projectPrompt, tariffs, dynamicPricing and the contract help,
-add single- and multi-revision example files, and test on the ESP32-S3:
-migration, reboot/OTA, MQTT/HTTP feed, editor, heap and stack high-water marks,
-P1 reception.
+- Gas amounts are booked at the capture time, the snapshot's counter at the
+  reception time. `settleGasCounters()` writes the counter at each period end
+  that lies between two readings into that period's row. Rows written by
+  earlier firmware are not repaired.
+- Imported rows without amounts are flagged estimated, or unpriced, in
+  `pricing.aux`. A graph row with use, no amount and no record at all is shown
+  as unpriced.
+- Examples: `examples/energyContract.single.ini` and `.multi.ini`.
+
+To test on the ESP32-S3: migration, reboot/OTA, MQTT/HTTP feed, editor, heap
+and stack high-water marks, P1 reception.

@@ -108,9 +108,10 @@ static void testRetention(void)
   assert(loggerContractRevisionDeletable(&contract, "B", at(2027, 1, 8, 0)));
   assert(!loggerContractRevisionDeletable(&contract, "B", at(2027, 1, 8, 0) - 1));
 
-  //-- Active, scheduled, unknown and an unset clock.
+  //-- Active, unknown and an unset clock. D is scheduled: it may go.
   assert(!loggerContractRevisionDeletable(&contract, "C", at(2027, 2, 1, 0)));
-  assert(!loggerContractRevisionDeletable(&contract, "D", at(2027, 2, 1, 0)));
+  assert(loggerContractRevisionDeletable(&contract, "D", at(2027, 2, 1, 0)));
+  assert(!loggerContractRevisionDeletable(&contract, "D", 1000));
   assert(!loggerContractRevisionDeletable(&contract, "Z", at(2030, 1, 1, 0)));
   assert(!loggerContractRevisionDeletable(&contract, "B", 1000));
 
@@ -159,6 +160,32 @@ static void testDeletion(void)
   assert(loggerContractFindRate(&contract, "RA") != NULL);
 }
 
+//-- A scheduled revision goes completely: no tombstone, the one before it
+//-- continues, and only what it alone used goes with it.
+static void testDeleteScheduled(void)
+{
+  const int64_t now = at(2025, 6, 1, 0);
+  parse(fixture, &contract);
+
+  //-- At this time B is in effect, C and D are scheduled.
+  assert(loggerContractDeleteRevision(&contract, "B", now) == ESP_ERR_INVALID_STATE);
+  assert(loggerContractDeleteRevision(&contract, "C", now) == ESP_OK);
+  roundTrip();
+  assert(contract.revisionCount == 3);
+  assert(strstr(text, "removed = true") == NULL);
+  assert(loggerContractFindPlan(&contract, "PC") == NULL);
+  assert(loggerContractFindRate(&contract, "RA") != NULL);
+  assert(contract.chargeCount == 2);
+  assert(fabs(importPrice(at(2026, 6, 1, 12)) - 0.30) < 1e-9);
+  assert(fabs(fixedFor(2026, 6) - 20.0) < 1e-9);
+
+  //-- The only revision stays, scheduled or not.
+  parse("[Contract]\nschemaVersion = 1\n[Revision.A]\neffectiveFrom = 2030-01-01 00:00\n"
+        "importPlan = P\n" PLAN("P", "R") RATE("R", "0.2"),
+        &contract);
+  assert(!loggerContractRevisionDeletable(&contract, "A", now));
+}
+
 static void testMergedTombstones(void)
 {
   parse("[Contract]\nschemaVersion = 1\n"
@@ -187,6 +214,80 @@ static void testKeepsRevisions(void)
   assert(strcmp(loggerContractMissingRevision(&contract, &other), "D") == 0);
 }
 
+//-- A replacement document (the .ini import, ?replace=1) obeys the retention
+//-- rule for every revision it drops.
+static void testReplacementRetention(void)
+{
+  parse(fixture, &contract);
+  const int64_t now = at(2027, 6, 1, 0);
+  char kept[LOGGER_CONTRACT_ID_MAX];
+  char stored[LOGGER_CONTRACT_FILE_MAX_BYTES + 1];
+  size_t length = 0u;
+
+  remove("energyContract.ini");
+  assert(loggerContractSaveOperator(&contract, now, kept, sizeof kept) == ESP_OK);
+
+  //-- A ended 2025 and may go; B ended 2026-01-08; C is active.
+  const char* const dropped[] = {"B", "C"};
+
+  for (int index = 0; index < 2; index++)
+  {
+    parse(fixture, &other);
+
+    for (int revision = 0; revision < other.revisionCount; revision++)
+    {
+      if (strcmp(other.revisions[revision].id, dropped[index]) == 0)
+      {
+        other.revisions[revision] = other.revisions[--other.revisionCount];
+      }
+    }
+
+    //-- B's retention ends 2027-01-08; before that it stays.
+    const int64_t when = (index == 0) ? at(2027, 1, 7, 0) : now;
+    assert(loggerContractSaveOperator(&other, when, kept, sizeof kept) == ESP_ERR_NOT_ALLOWED);
+    assert(strcmp(kept, dropped[index]) == 0);
+  }
+
+  //-- From here C is in effect and D scheduled.
+  const int64_t then = at(2027, 2, 1, 0);
+
+  //-- Marking the active revision removed drops it too.
+  parse(fixture, &other);
+  other.revisions[2].removed = true;
+  assert(strcmp(loggerContractProtectedDrop(&contract, &other, then), "C") == 0);
+
+  //-- Rescheduling the active revision into the future would make it
+  //-- deletable: refused like a drop.
+  parse(fixture, &other);
+  other.revisions[2].effectiveFromUnix = at(2028, 1, 1, 0);
+  assert(strcmp(loggerContractProtectedDrop(&contract, &other, then), "C") == 0);
+
+  //-- An unset clock protects even an expired revision, and a scheduled one.
+  parse(fixture, &other);
+  other.revisionCount--;
+  assert(loggerContractSaveOperator(&other, 1000, kept, sizeof kept) == ESP_ERR_NOT_ALLOWED);
+  assert(strcmp(kept, "D") == 0);
+  parse(fixture, &other);
+  other.revisions[0] = other.revisions[--other.revisionCount];
+  assert(loggerContractSaveOperator(&other, 1000, kept, sizeof kept) == ESP_ERR_NOT_ALLOWED);
+
+  //-- Nothing was written by a refusal.
+  assert(loggerContractReadRaw(stored, sizeof stored, &length));
+  parse(stored, &other);
+  assert(other.revisionCount == 4);
+
+  //-- A scheduled revision may be changed, or dropped by a replacement.
+  other.revisions[3].effectiveFromUnix = at(2029, 1, 1, 0);
+  assert(loggerContractProtectedDrop(&contract, &other, then) == NULL);
+  other.revisionCount--;
+  assert(loggerContractSaveOperator(&other, then, kept, sizeof kept) == ESP_OK);
+
+  //-- So may an expired one.
+  other.revisions[0] = other.revisions[--other.revisionCount];
+  assert(loggerContractSaveOperator(&other, now, kept, sizeof kept) == ESP_OK);
+  remove("energyContract.ini");
+}
+
 static void testTombstoneValidation(void)
 {
   loggerContractParseResult result;
@@ -194,6 +295,34 @@ static void testTombstoneValidation(void)
                     "importPlan = P\n" PLAN("P", "R") RATE("R", "0.2");
   assert(loggerContractParse(bad, strlen(bad), &contract, &result) == ESP_OK);
   assert(!result.ok);
+}
+
+//-- AT16: a document that is wrong anywhere is refused whole.
+static void testInvalidDocuments(void)
+{
+  static const char* const bad[] = {
+      "[Contract]\nschemaVersion = 2\n",
+      "[Contract]\nschemaVersion = 1\n[Revision.A]\neffectiveFrom = 2027-02-30 00:00\n"
+      "importPlan = P\n" PLAN("P", "R") RATE("R", "0.2"),
+      "[Contract]\nschemaVersion = 1\n[Revision.A]\neffectiveFrom = 2027-01-01 00:00\n"
+      "importPlan = P\n[Revision.B]\neffectiveFrom = 2027-01-01 00:00\nimportPlan = P\n" PLAN(
+          "P", "R") RATE("R", "0.2"),
+      "[Contract]\nschemaVersion = 1\n[Revision.A]\nimportPlan = Missing\n",
+      "[Contract]\nschemaVersion = 1\n[Revision.A]\nimportPlan = P\n" PLAN("P", "Missing"),
+      "[Contract]\nschemaVersion = 1\n[Revision.A]\nimportPlan = P\n" PLAN("P", "R")
+          RATE("R", "cheap")};
+
+  for (size_t index = 0; index < sizeof bad / sizeof bad[0]; index++)
+  {
+    loggerContractParseResult result;
+    assert(loggerContractParse(bad[index], strlen(bad[index]), &other, &result) == ESP_OK);
+
+    if (result.ok)
+    {
+      fprintf(stderr, "accepted invalid document %zu\n", index);
+      assert(!result.ok);
+    }
+  }
 }
 
 //-- VAT is added to a retail price and to a charge with 'add'; a recurring
@@ -268,6 +397,9 @@ int main(int argc, char** argv)
   testDeletion();
   testMergedTombstones();
   testKeepsRevisions();
+  testReplacementRetention();
+  testDeleteScheduled();
+  testInvalidDocuments();
   testTombstoneValidation();
   testVat();
   puts("contract edit: ok");

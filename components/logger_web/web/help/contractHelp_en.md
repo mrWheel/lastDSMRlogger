@@ -1,7 +1,7 @@
 <!--
 fileVersion: [2] - 28-12-2026 - 09:25
 
-Buildnumber: 3
+Buildnumber: 4
 Last update-date: 2026-12-30
 -->
 
@@ -44,8 +44,17 @@ Files the contract puts on the volume:
   kept beside the new one until the new one is durable.
 - `contract.state` — which revision is active and how far the pricing
   has caught up.
-- `pricing.aux` — per-period coverage, the estimated flag, the currency
-  and the recurring-charge accrual behind the all-in amount.
+- `pricing.aux` — per-period coverage, the price flags (estimated,
+  unpriced, dynamic) and the currency.
+- `fixed.state` — the fixed costs accrued in the open periods.
+
+### Which price applies
+
+Per channel: a dynamic feed price when **Dynamic Tariffs** is on and the
+feed covers the moment, else the rate of the active revision, else
+**unpriced**. A feed price of zero or below is a price. Feed prices are
+final amounts: the contract adds nothing to them. With the switch off the
+feed is ignored. Recurring costs apply either way.
 
 ## 2. The three channels and the meter registers
 
@@ -88,10 +97,13 @@ until** (the start of the next one) and status: *Historical*, *Active*,
   other revisions are copied first, so other revisions do not change. Stored
   amounts are never recalculated; for a price change from a date, add a
   revision.
-- **Delete** — only for a revision that ended at least one calendar year
-  ago, with a synchronised clock. Its rate definitions are removed; stored
-  history stays. The interval is kept as *Removed* so that no earlier
-  revision stretches over it. Download the `.ini` first.
+- **Delete** — two kinds of revision can go, with a synchronised clock:
+  a **Scheduled** one (it never took effect; it disappears and the revision
+  before it simply continues), and a historical one that **ended at least one
+  calendar year ago** (the interval is kept as *Removed*, so that no earlier
+  revision stretches over it). The active revision and more recent history
+  stay. Definitions only that revision used are removed; stored amounts stay.
+  Download the `.ini` first.
 
 ### VAT
 
@@ -105,7 +117,8 @@ prices and fallback rates already include VAT.
 - **Validate** — checks the open revision, or else the stored document,
   without saving.
 - **Import .ini** — replaces the whole document after validation and a
-  confirmation.
+  confirmation. It may only leave out revisions that **Delete** would accept;
+  it may not move a revision that already started into the future.
 - **Download .ini** — saves the stored document as `energyContract.ini`.
 
 When another page saved in between, a save is refused; close the editor and
@@ -125,7 +138,7 @@ open the revision again.
 
 | Choice | What it means | How the export amount is calculated |
 |---|---|---|
-| No export | The channel stays unpriced | Exported kWh earn no credit; the export amount stays 0 |
+| No export | The channel has no price | Exported kWh earn no credit; the period is marked unpriced (⚠) |
 | Fixed single rate | One rate for the whole channel | Export € = (ΔErT1 + ΔErT2) × rate 1 — a credit; a negative rate turns it into a charge |
 | Fixed dual rate (T1 + T2) | One rate per register | Export € = ΔErT1 × rate 1 + ΔErT2 × rate 2 |
 | Dynamic tariff feed | The tariff table prices the channel | Every priced slice takes the export price of the active interval; uncovered slices use the fallback rate of the plan, and without one stay unpriced |
@@ -134,11 +147,13 @@ open the revision again.
 
 | Choice | What it means | How the gas amount is calculated |
 |---|---|---|
-| No gas | The channel stays unpriced | The gas amount stays 0, whatever the meter reports |
+| No gas | The channel has no price | No gas amount; a period with gas use is marked unpriced (⚠) |
 | Fixed single rate (per m³) | One rate per cubic metre | Gas € = Δm³ × rate — the full document can add a volume correction factor and a billing-unit conversion |
+| Dynamic tariff feed | The tariff table prices the channel | Gas € = Δm³ × the gas price of the active interval |
 
-A channel whose revision has no plan keeps its amount at **0** — the
-console reports this once per boot ("contract prices no import yet").
+The feed is used only while **Dynamic Tariffs** is on, and then also for
+channels with a fixed rate. Without any price the amount is not counted and
+the period is marked unpriced.
 
 ## 5. How a telegram becomes a euro amount
 
@@ -165,12 +180,20 @@ console reports this once per boot ("contract prices no import yet").
    unknown (a gap longer than two minutes is allocated proportionally to
    its elapsed seconds) or when a fallback price stood in.
 
+A gas reading arrives some time after its capture time. The amount is booked
+at the capture time, and the gas counter of a period that ended in between is
+corrected too, so m³ and euros stand in the same row.
+
 The rings store **amounts, never prices**: the €/kWh columns of the
 tables are back-calculated (amount ÷ kWh) for display.
 
 The contract prices the rings — the stored amounts behind Show RingFile,
-the graphs, the editor, the all-in total and the **Netw.** column, which
-holds the recurring charges accrued over the period.
+the graphs, the editor, the all-in total and the **Fixed costs** column, which
+holds the recurring charges accrued over the period, also while no telegrams
+arrive. Calendar-day proration gives every local day the same share (23 and
+25 hour days included): 75.00 a month for 7 days and 44.08 for 24 days of
+January is 51.06. A row marked ⚠ has use without a price; its amounts are
+never recalculated.
 
 ## 6. Charges and the all-in amount
 
@@ -209,15 +232,16 @@ a revision without `effectiveFrom` runs from the beginning of time.
 
 - A revision ahead of now shows as *(scheduled)* and takes over by
   itself at its instant.
-- Superseded revisions stay in the document: the history priced with
-  them stays explainable.
+- Superseded revisions stay in the document until you delete them: the
+  history priced with them stays explainable.
 - `effectiveFrom` is a local time ("YYYY-MM-DD HH:mm") in the billing
   timezone; an ambiguous autumn hour needs `effectiveOffsetMinutes`, a
   spring-forward hour does not exist and is refused.
 
 ## 8. The INI document (advanced editing)
 
-The document box holds the full document. Sections and their keys:
+The `.ini` file holds the full document (download, edit, import). Sections
+and their keys:
 
 ### [Contract]
 
@@ -262,7 +286,7 @@ The document box holds the full document. Sections and their keys:
   kWh; the gas billing unit keeps its own scale)
 - `priceBasis` — `market`, `retail` or `finalGross`:
   - `finalGross` — the number **is** the final payable rate (what the
-    basic setup writes);
+    editor writes for VAT included);
   - `retail` — an ex-tax subtotal: VAT is added unless
     `taxTreatment = gross` or the VAT is already included;
   - `market` — refused by this firmware version for any enabled plan.
@@ -331,4 +355,5 @@ The **[Help]** popup shows `contractHelp_en.md` and `contractHelp_nl.md`
 from the **root of the storage volume** when those files are there —
 upload your own copies through the SMB share `DSMRLOGGER` to customise
 the text (no re-flash needed). While the volume carries no copy, the
-popup shows the built-in default that ships with the firmware.
+popup shows the built-in default that ships with the firmware. A copy that is
+identical to a text of earlier firmware is ignored.

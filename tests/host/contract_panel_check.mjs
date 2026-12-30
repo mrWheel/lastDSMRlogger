@@ -121,6 +121,13 @@ const button = (row, name) => rows[row].all("BUTTON").find((b) => b.textContent 
 assert.strictEqual(button(0, "Delete").disabled, false);
 assert.strictEqual(button(1, "Delete").disabled, true);
 
+// The settings Save does not save the contract: hidden on that tab only.
+run('showSettingsGroup("contract")');
+assert.strictEqual(el("saveSettings").hidden, true);
+run('showSettingsGroup("p1port")');
+assert.strictEqual(el("saveSettings").hidden, false);
+run('showSettingsGroup("contract")');
+
 // Edit R2, add VAT to the rate.
 button(1, "Edit").click();
 assert.strictEqual(el("contractEditor").hidden, false);
@@ -167,6 +174,15 @@ button(0, "Delete").click();
 await tick();
 assert.strictEqual(posts[0].url, "/api/v3/contract/delete?revision=R1&generation=4");
 assert.match(questions.at(-1), /Delete revision R1.*until 2027-01-01 00:00/s);
+
+// A scheduled revision the device marks deletable can be deleted.
+context.frame.revisions[1].deletable = true;
+run("contractRender(frame)");
+posts.length = 0;
+button(1, "Delete").click();
+await tick();
+assert.strictEqual(posts[0].url, "/api/v3/contract/delete?revision=R2&generation=4");
+assert.match(questions.at(-1), /Delete revision R2, scheduled from/);
 
 // Import: a file lacking a revision is named in the question and sent with replace.
 posts.length = 0;
