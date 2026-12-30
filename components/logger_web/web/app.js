@@ -1745,7 +1745,11 @@ function contractChannelForm(doc, revision, channel)
 
   if (mode === "dynamic")
   {
+    //-- The contract rate for when the feed has no price (final, VAT included).
+    const used = contractGet(plan, "missingPricePolicy").toLowerCase() === "fallback";
     form.mode = "dynamic";
+    form.rates[0] = {value: used ? contractGet(plan, "fallbackUnitRate") : "",
+                     addVat: false, vat: ""};
   }
   else if (mode === "fixed")
   {
@@ -1888,6 +1892,11 @@ function contractNewPlan(doc, revision, channel, after)
     {
       contractSet(plan, "rateId", contractNewRate(doc, name, after.rates[0], unit));
     }
+    else if (after.mode === "dynamic")
+    {
+      contractSet(plan, "missingPricePolicy", "fallback");
+      contractSet(plan, "fallbackUnitRate", after.rates[0].value);
+    }
     else if (after.mode === "dual")
     {
       const registers = [];
@@ -1922,6 +1931,13 @@ function contractApplyRates(doc, revision, channel, after, before)
   const plan = contractSection(doc, "Plan", planId);
   const changedSlot = (slot) =>
       JSON.stringify(after.rates[slot]) !== JSON.stringify(before.rates[slot]);
+
+  if (after.mode === "dynamic")
+  {
+    contractSet(plan, "missingPricePolicy", "fallback");
+    contractSet(plan, "fallbackUnitRate", after.rates[0].value);
+    return;
+  }
 
   if (after.mode === "single")
   {
@@ -2045,7 +2061,7 @@ function contractApplyForm(doc, revisionId, after)
     {
       contractNewPlan(doc, revision, channel, next);
     }
-    else if (((next.mode === "single") || (next.mode === "dual")) &&
+    else if (((next.mode === "single") || (next.mode === "dual") || (next.mode === "dynamic")) &&
              (JSON.stringify(next.rates) !== JSON.stringify(old.rates)))
     {
       contractApplyRates(doc, revision, channel, next, old);
@@ -2069,10 +2085,22 @@ function contractFormProblem(form)
     const used = (entry.mode === "single") ? [entry.rates[0]]
                  : (entry.mode === "dual") ? entry.rates.filter((rate) => rate.value !== "") : [];
 
-    if (((entry.mode === "single") && (entry.rates[0].value === "")) ||
-        ((entry.mode === "dual") && (used.length === 0)))
+    if (entry.mode === "none")
     {
-      return "Enter the " + channel.name + " rate.";
+      return "Choose a plan for " + channel.name + " (a rate of 0 is allowed).";
+    }
+
+    if ((entry.mode === "dynamic") && (entry.rates[0].value === ""))
+    {
+      return "Enter the " + channel.name + " contract rate for when the feed has no price " +
+             "(0 is allowed).";
+    }
+
+    if (((entry.mode === "single") && (entry.rates[0].value === "")) ||
+        ((entry.mode === "dual") && (used.length !== 2)))
+    {
+      return "Enter the " + channel.name + " rate" + ((entry.mode === "dual") ? "s T1 and T2" : "") +
+             " (0 is allowed).";
     }
 
     if (used.some((rate) => rate.addVat && !vatKnown(rate.vat)))
@@ -2228,7 +2256,9 @@ function contractRateRows(container, label, rate)
 function contractChannelRows(container, channel, entry)
 {
   const titles = {import: "Electricity import", export: "Electricity export", gas: "Gas"};
-  const options = [["none", "No plan"], ["single", "Fixed single rate"]];
+  //-- Only a revision that lacks a plan offers the empty choice.
+  const options = (entry.mode === "none") ? [["none", "Choose a plan"]] : [];
+  options.push(["single", "Fixed single rate"]);
 
   if (channel.name !== "gas")
   {
@@ -2263,6 +2293,15 @@ function contractChannelRows(container, channel, entry)
       const tariff = (count === 2) ? (" T" + (slot + 1)) : "";
       readers.push(contractRateRows(group, titles[channel.name] + tariff + " rate (per " + unit +
                                     ")", entry.rates[slot]));
+    }
+
+    if (mode.value === "dynamic")
+    {
+      const own = contractInput("number",
+                                (entry.mode === "dynamic") ? entry.rates[0].value : "", "");
+      contractRow(group, titles[channel.name] + " contract rate (per " + unit + ", incl. VAT)", own,
+                  "Used whenever the feed has no price, also with Dynamic Tariffs off.");
+      readers.push(() => ({value: own.value.trim(), addVat: false, vat: ""}));
     }
 
     initializeCustomSelects();
@@ -2458,7 +2497,7 @@ function contractStore(ini, query, question)
     {
       if (!verdict.ok)
       {
-        throw new Error(verdict.problem + " (line " + verdict.line + ")");
+        throw new Error(verdict.problem + (verdict.line ? (" (line " + verdict.line + ")") : ""));
       }
 
       if (question && !window.confirm(question))
@@ -2867,7 +2906,7 @@ function contractValidate()
       contract.busy = false;
       contractMessage(data.ok
           ? "The document parses and validates."
-          : ("Refused: " + data.problem + " (line " + data.line + ")."));
+          : ("Refused: " + data.problem + (data.line ? (" (line " + data.line + ")") : "") + "."));
     })
     .catch((error) =>
     {

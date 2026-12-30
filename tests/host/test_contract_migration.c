@@ -143,6 +143,15 @@ static loggerContractTerms termsAt(const loggerContract* contract, int64_t when)
   return terms;
 }
 
+//-- The migrated document has a price everywhere (issue #189).
+static void checkComplete(const loggerContract* contract)
+{
+  for (uint8_t index = 0; index < contract->revisionCount; index++)
+  {
+    assert(loggerContractRevisionLacks(contract, &contract->revisions[index]) == 0u);
+  }
+}
+
 static void checkDeviceTerms(const loggerContract* contract, int64_t when)
 {
   const double expected[LOGGER_CONTRACT_TERMS] = {0.18469, 0.18416, 0.18469,
@@ -185,6 +194,7 @@ static void testDeviceFixture(void)
   assert(loggerContractMigrate(now, &model) == LOGGER_CONTRACT_MIGRATE_COMMIT);
   checkDeviceTerms(&model, now);
   checkDeviceTerms(&model, at(2025, 1, 1, 0, 0));
+  checkComplete(&model);
   loadStored();
   checkDeviceTerms(&stored, now);
 
@@ -264,6 +274,7 @@ static void testSchedules(void)
 
   assert(loggerContractMigrate(now, &model) == LOGGER_CONTRACT_MIGRATE_COMMIT);
   assert(model.revisionCount == 4);
+  checkComplete(&model);
   assert(!exists(IMPORTED));
   near(termsAt(&model, due - 60).value[1], 0.18416);
   near(termsAt(&model, now).value[1], 0.20);

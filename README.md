@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 130
+Buildnumber: 131
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-30
@@ -492,7 +492,9 @@ restart, with the popup saying so.
 
   *Prices.* Per channel: the dynamic price covering the moment when **Dynamic
   Tariffs** is on, else the active revision's rate (T1/T2 where configured),
-  else unpriced — never zero. Zero and negative prices are prices. Revisions
+  A tariff always applies: **Save** and import refuse a revision without a
+  price for import, export or gas (0 is a price), and a dynamic plan needs a
+  contract rate for the moments without a feed price. Zero and negative prices are prices. Revisions
   take effect by themselves at their local start time. Stored amounts are
   never recalculated; a row with use and no price is marked ⚠.
 
@@ -1339,10 +1341,9 @@ a dual-register contract plan prices each register's own counter. The
 amounts accumulate inside the current period; a new period starts from
 nothing, and a reboot inside an open period continues the amounts the ring
 already holds for that period (the store hands the stored row to the
-calculator on the period's first snapshot since boot — energy used while the
-logger was down is not priced and is simply lost, and the row only carries
-what reached storage at the last ring synchronisation, so a reboot can also
-drop the few minutes that were still staged); counter jumps (a meter
+calculator on the period's first snapshot since boot). Energy used while the
+logger was down, or priced but not yet synchronised, is priced at the first
+reading after the start (marked estimated, never twice); counter jumps (a meter
 replacement, or a meter that never published a telegram) move the baseline
 instead of producing a giant amount.
 

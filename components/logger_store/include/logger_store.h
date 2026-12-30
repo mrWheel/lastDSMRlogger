@@ -130,6 +130,10 @@ typedef struct
   double fixedCostsEuro;
   bool setGasCounter; //-- replace the row's gas counter; never creates a row
   double gasCounterM3;
+  //-- Electricity counters to replace (bit 0 import T1, 1 import T2, 2 export
+  //-- T1, 3 export T2); a missing row is created.
+  uint8_t electricMask;
+  double electricKwh[4];
 } loggerStorePeriodAmounts;
 
 //-- Which of the three period amounts one operation names. The open-period
@@ -210,6 +214,9 @@ typedef struct
   //-- Marks a period whose imported amounts were derived (estimated) or had no
   //-- price for part of the use (unpriced).
   void (*markImported)(loggerMeterRing_t ring, uint64_t ringKey, bool unpriced);
+
+  //-- The ring is about to commit its staged rows.
+  void (*beforeSync)(loggerMeterRing_t ring);
 } loggerStorePricingHooks;
 
 //-- Registers (or with NULL, unregisters) the pricing hooks used for every

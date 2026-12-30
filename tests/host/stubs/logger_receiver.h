@@ -11,4 +11,6 @@ typedef struct
   int64_t gasMilliM3;
   bool hasGasTime;
   uint64_t gasTimeUnix;
+  uint32_t meterId;
+  uint32_t gasMeterId;
 } loggerTelegramReading;

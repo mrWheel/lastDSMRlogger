@@ -5705,7 +5705,8 @@ static esp_err_t sendProtectedRevision(httpd_req_t* req, const char* id)
 }
 
 //-- Writes a validated model and lets everything that depends on it follow.
-//-- ESP_ERR_NOT_ALLOWED names the protected revision in kept.
+//-- ESP_ERR_NOT_ALLOWED names the protected revision in kept,
+//-- ESP_ERR_NOT_SUPPORTED the missing price.
 static esp_err_t installContract(const loggerContract* model, char* kept, size_t keptSize)
 {
   esp_err_t saved = loggerContractSaveOperator(model, (int64_t)time(NULL), kept, keptSize);
@@ -5857,9 +5858,27 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
 
   if (validateOnly)
   {
+    //-- The preview refuses what the save would refuse for want of a price.
+    char problem[96];
+    loggerContractLock();
+    const bool lacking = loggerContractPriceProblem(loggerContractActive(), model,
+                                                    (int64_t)time(NULL), problem, sizeof problem);
+    loggerContractUnlock();
     free(model);
     free(body);
-    return sendJson(req, "{\"ok\":true}");
+
+    if (!lacking)
+    {
+      return sendJson(req, "{\"ok\":true}");
+    }
+
+    char verdict[192];
+    stringBuilder sb;
+    sbInit(&sb, verdict, sizeof verdict);
+    sbAppend(&sb, "{\"ok\":false,\"line\":0,\"problem\":");
+    sbAppendJsonString(&sb, problem);
+    sbAppend(&sb, "}");
+    return sendJson(req, verdict);
   }
 
   //-- The concurrent-edit check: a stale token means another page saved
@@ -5889,7 +5908,7 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
     }
   }
 
-  char kept[LOGGER_CONTRACT_ID_MAX];
+  char kept[96];
   esp_err_t saved = installContract(model, kept, sizeof kept);
   free(model);
   free(body);
@@ -5897,6 +5916,11 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
   if (saved == ESP_ERR_NOT_ALLOWED)
   {
     return sendProtectedRevision(req, kept);
+  }
+
+  if (saved == ESP_ERR_NOT_SUPPORTED)
+  {
+    return sendError(req, 400, kept);
   }
 
   if (saved != ESP_OK)
@@ -6055,7 +6079,7 @@ static esp_err_t handleApiV3ContractMigrationPost(httpd_req_t* req)
     }
 
     bool ok = (loggerContractParse(ini, length, model, &parse) == ESP_OK) && parse.ok;
-    char kept[LOGGER_CONTRACT_ID_MAX];
+    char kept[96];
     esp_err_t saved = ok ? loggerContractSaveOperator(model, (int64_t)time(NULL), kept, sizeof kept)
                          : ESP_ERR_INVALID_ARG;
     free(model);
@@ -6064,6 +6088,12 @@ static esp_err_t handleApiV3ContractMigrationPost(httpd_req_t* req)
     {
       free(ini);
       return sendProtectedRevision(req, kept);
+    }
+
+    if (saved == ESP_ERR_NOT_SUPPORTED)
+    {
+      free(ini);
+      return sendError(req, 400, kept);
     }
 
     if (saved != ESP_OK)

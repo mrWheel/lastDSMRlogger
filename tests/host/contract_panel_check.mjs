@@ -53,11 +53,24 @@ const stored = `[Contract]
 schemaVersion = 1
 [Revision.R1]
 importPlan = I
+exportPlan = E
+gasPlan = G
 chargeIds = N
 [Revision.R2]
 effectiveFrom = 2027-01-01 00:00
 importPlan = I
+exportPlan = E
+gasPlan = G
 chargeIds = N
+[Plan.E]
+channel = export
+pricingMode = fixed
+rateId = A
+[Plan.G]
+channel = gas
+pricingMode = dynamic
+missingPricePolicy = fallback
+fallbackUnitRate = 1.2
 [Plan.I]
 channel = import
 pricingMode = fixed

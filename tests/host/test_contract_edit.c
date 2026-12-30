@@ -89,15 +89,27 @@ static double fixedFor(int year, int month)
 //-- A shares rate and charge with C; B has its own.
 static const char* const fixture =
     "[Contract]\nschemaVersion = 1\n"
-    "[Revision.A]\neffectiveFrom = 2024-01-01 00:00\nimportPlan = PA\nchargeIds = Shared\n"
-    "[Revision.B]\neffectiveFrom = 2025-01-01 00:00\nimportPlan = PB\nchargeIds = Own\nnote = "
+    "[Revision.A]\neffectiveFrom = 2024-01-01 00:00\nimportPlan = PA\nexportPlan = PE\ngasPlan = "
+    "PG\nchargeIds = Shared\n"
+    "[Revision.B]\neffectiveFrom = 2025-01-01 00:00\nimportPlan = PB\nexportPlan = PE\ngasPlan = "
+    "PG\nchargeIds = Own\nnote = "
     "keep\n"
-    "[Revision.C]\neffectiveFrom = 2026-01-08 00:00\nimportPlan = PC\nchargeIds = Shared\n"
-    "[Revision.D]\neffectiveFrom = 2027-03-01 00:00\nimportPlan = PA\n" PLAN("PA", "RA")
-        PLAN("PB", "RB") PLAN("PC", "RA") RATE("RA", "0.25")
-            RATE("RB", "0.30") "extra = 1\n" CHARGE("Shared", "10")
-                CHARGE("Own", "20") "[Plan.Unused]\nchannel = import\n"
-                                    "pricingMode = dynamic\n[Vendor.X]\nkept = yes\n";
+    "[Revision.C]\neffectiveFrom = 2026-01-08 00:00\nimportPlan = PC\nexportPlan = PE\ngasPlan = "
+    "PG\nchargeIds = Shared\n"
+    "[Revision.D]\neffectiveFrom = 2027-03-01 00:00\nimportPlan = PA\nexportPlan = PE\ngasPlan = "
+    "PG\n" PLAN(
+        "PA",
+        "RA") "[Plan.PE]\nchannel = export\npricingMode = fixed\nrateId = RE\n"
+              "[Plan.PG]\nchannel = gas\npricingMode = fixed\nrateId = RG\ngasBillingUnit = "
+              "m3\n" RATE(
+                  "RE",
+                  "0.05") "[Rate.RG]\nunitRate = 1.2\nrateUnit = m3\npriceBasis = "
+                          "finalGross\ntaxTreatment = gross\n" PLAN("PB", "RB") PLAN("PC", "RA")
+                              RATE("RA", "0.25") RATE("RB", "0.30") "extra = 1\n" CHARGE("Shared",
+                                                                                         "10")
+                                  CHARGE("Own",
+                                         "20") "[Plan.Unused]\nchannel = import\n"
+                                               "pricingMode = dynamic\n[Vendor.X]\nkept = yes\n";
 
 static void testRetention(void)
 {
@@ -355,6 +367,14 @@ static int report(int argc, char** argv)
     text[length] = '\0';
     parse(text, &contract);
     roundTrip();
+    //-- Every shipped and editor-written document has a price everywhere.
+    char problem[96] = "";
+
+    if (loggerContractPriceProblem(NULL, &contract, 0, problem, sizeof problem))
+    {
+      fprintf(stderr, "%s: %s\n", argv[index], problem);
+      exit(1);
+    }
 
     const int year = atoi(argv[index + 1]);
     const int month = atoi(argv[index + 2]);
@@ -407,6 +427,105 @@ static void testRateAndIdRules(void)
   assert(loggerContractParse(text, strlen(text), &contract, &report) == ESP_OK && !report.ok);
 }
 
+//-- A tariff always applies (issue #189): what lacks a price is not saved.
+#define HEAD "[Contract]\nschemaVersion = 1\n[Revision.A]\n"
+#define ALL "importPlan = I\nexportPlan = E\ngasPlan = G\n"
+#define FIXED(id, channel, rate)                                                                   \
+  "[Plan." id "]\nchannel = " channel "\npricingMode = fixed\nrateId = " rate                      \
+  "\ngasBillingUnit = m3\n"
+#define GAS_RATE "[Rate.M]\nunitRate = 1\nrateUnit = m3\npriceBasis = finalGross\n"
+#define REST FIXED("E", "export", "Z") FIXED("G", "gas", "M") RATE("Z", "0") GAS_RATE
+
+static const char* const complete = HEAD ALL FIXED("I", "import", "Z") REST;
+
+static void expectPrice(const char* document, const char* problem)
+{
+  static loggerContract candidate;
+  char reason[96] = "";
+  parse(document, &candidate);
+  const bool refused =
+      loggerContractPriceProblem(NULL, &candidate, at(2027, 1, 1, 0), reason, sizeof reason);
+
+  if ((refused != (problem != NULL)) || (refused && (strstr(reason, problem) == NULL)))
+  {
+    fprintf(stderr, "'%s' instead of '%s':\n%s\n", reason, problem ? problem : "", document);
+    exit(1);
+  }
+}
+
+static void testAlwaysAPrice(void)
+{
+  //-- 0 is a price.
+  expectPrice(complete, NULL);
+  expectPrice(HEAD "exportPlan = E\ngasPlan = G\n" REST, "import");
+  expectPrice(HEAD "importPlan = I\ngasPlan = G\n" FIXED("I", "import", "Z") REST, "export");
+  expectPrice(HEAD "importPlan = I\nexportPlan = E\n" FIXED("I", "import", "Z") REST, "gas");
+
+  //-- A dual plan needs both registers.
+  expectPrice(HEAD ALL "[Plan.I]\nchannel = import\npricingMode = register\nregisterIds = T1\n"
+                       "[Register.T1]\nregisterId = 1-0:1.8.1\nrateId = Z\n" REST,
+              "import");
+
+  //-- A dynamic plan needs its contract rate, and the policy that uses it.
+  expectPrice(HEAD ALL "[Plan.I]\nchannel = import\npricingMode = dynamic\n" REST, "import");
+  expectPrice(HEAD ALL "[Plan.I]\nchannel = import\npricingMode = dynamic\n"
+                       "fallbackUnitRate = 0.2\n" REST,
+              "import");
+  expectPrice(HEAD ALL "[Plan.I]\nchannel = import\npricingMode = dynamic\n"
+                       "missingPricePolicy = fallback\nfallbackUnitRate = 0\n" REST,
+              NULL);
+
+  //-- A rate the engine cannot convert is no price.
+  expectPrice(HEAD ALL FIXED("I", "import", "Z") FIXED("E", "export", "Z") FIXED("G", "gas", "Z")
+                  RATE("Z", "0"),
+              "gas");
+
+  //-- Time-of-use rules must cover the week, or have a fallback.
+  const char* const rules =
+      HEAD ALL "[Plan.I]\nchannel = import\npricingMode = schedule\nscheduleIds = Day,Night\n"
+               "[Schedule.Day]\nrateId = Z\nweekdays = mon,tue,wed,thu,fri,sat,sun\n"
+               "localStartTime = 07:00\nlocalEndTime = 23:00\n"
+               "[Schedule.Night]\nrateId = Z\nweekdays = mon,tue,wed,thu,fri,sat,sun\n"
+               "localStartTime = 23:00\nlocalEndTime = %s\n" REST;
+  char document[1600];
+  snprintf(document, sizeof document, rules, "07:00");
+  expectPrice(document, NULL);
+  snprintf(document, sizeof document, rules, "06:00");
+  expectPrice(document, "import");
+
+  //-- Nothing in effect today.
+  expectPrice(
+      "[Contract]\nschemaVersion = 1\n[Revision.A]\neffectiveFrom = 2030-01-01 00:00\n" ALL FIXED(
+          "I", "import", "Z") REST,
+      "in effect");
+
+  //-- The save itself refuses and writes nothing; what is already installed
+  //-- loads, and is repaired one revision at a time.
+  static loggerContract installed;
+  char kept[96];
+  remove("energyContract.ini");
+  remove("energyContract.ini.bak");
+  parse(HEAD
+        "importPlan = I\n[Revision.B]\neffectiveFrom = 2027-03-01 00:00\nimportPlan = I\n" FIXED(
+            "I", "import", "Z") REST,
+        &installed);
+  assert(loggerContractInstall(&installed) == ESP_OK);
+  assert(loggerContractSaveOperator(&installed, at(2027, 1, 1, 0), kept, sizeof kept) ==
+         ESP_ERR_NOT_SUPPORTED);
+
+  parse(HEAD ALL
+        "[Revision.B]\neffectiveFrom = 2027-03-01 00:00\nimportPlan = I\n" FIXED("I", "import", "Z")
+            REST,
+        &other);
+  assert(!loggerContractPriceProblem(&installed, &other, at(2027, 1, 1, 0), kept, sizeof kept));
+  //-- Saving it unchanged is no repair.
+  assert(loggerContractPriceProblem(&installed, &installed, at(2027, 1, 1, 0), kept, sizeof kept));
+  //-- Removing a scheduled revision stays possible.
+  memcpy(&other, &installed, sizeof other);
+  other.revisionCount = 1u;
+  assert(!loggerContractPriceProblem(&installed, &other, at(2027, 1, 1, 0), kept, sizeof kept));
+}
+
 int main(int argc, char** argv)
 {
   setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
@@ -427,6 +546,7 @@ int main(int argc, char** argv)
   testTombstoneValidation();
   testVat();
   testRateAndIdRules();
+  testAlwaysAPrice();
   puts("contract edit: ok");
   return 0;
 }

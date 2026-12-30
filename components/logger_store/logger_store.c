@@ -2070,6 +2070,16 @@ static float editorRound2(float value)
   return roundf(value * 100.0f) / 100.0f;
 }
 
+//-- Every commit of a ring's staged rows is announced first, also the ones of
+//-- the operator actions that close or replace a ring file.
+static void announceCommit(const MeterRing* active)
+{
+  if (pricingHooks.beforeSync != NULL)
+  {
+    pricingHooks.beforeSync((loggerMeterRing_t)(active - rings));
+  }
+}
+
 static bool reopenMeterRing(void* context)
 {
   return openMeterRing((MeterRing*)context);
@@ -2639,6 +2649,8 @@ static void runEditorJob(EditorJob* job)
 
   //-- The publish, still on the store task between two snapshots.
   const char* problem = "";
+
+  announceCommit(active);
 
   if (loggerStoreSwapRing(active->path, journalPath, &active->handle, reopenMeterRing, active,
                           &problem) != ESP_OK)
@@ -4997,6 +5009,7 @@ static void runImportTransaction(ImportJob* job)
 
     if (job->outcome == ESP_OK)
     {
+      announceCommit(active);
       job->outcome = loggerStoreSwapRing(active->path, importCandidate.path, &active->handle,
                                          reopenMeterRing, active, &problem);
     }
@@ -6426,6 +6439,8 @@ static void syncRing(loggerMeterRing_t ring)
     return;
   }
 
+  announceCommit(&rings[ring]);
+
   esp_err_t result = ringFileSync(rings[ring].handle);
 
   if (result != ESP_OK)
@@ -6478,6 +6493,8 @@ static esp_err_t runSystemRemove(loggerMeterRing_t ring)
 
   //-- Flush what the ring staged, then release the handle: from here on
   //-- littlefs lets both files go.
+  announceCommit(active);
+
   esp_err_t syncResult = ringFileSync(active->handle);
 
   if (syncResult != ESP_OK)
@@ -6648,6 +6665,7 @@ static esp_err_t publishUploadedRing(MeterRing* active, const char* data, size_t
 
   //-- The publication: close the live handle so littlefs lets both files
   //-- go, move the live file aside, move the uploaded file in, reopen.
+  announceCommit(active);
   (void)ringFileSync(active->handle);
   ringFileClose(active->handle);
   active->handle = NULL;

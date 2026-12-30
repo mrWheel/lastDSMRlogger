@@ -192,6 +192,12 @@ typedef struct
   //-- meter names none): it only labels the live rate, the pricing follows
   //-- the measured change in each register.
   uint8_t tariffIndicator;
+
+  //-- Hashes of the equipment identifiers of the electricity and gas meter,
+  //-- different again for test data: a counter is only compared with one from
+  //-- the same source.
+  uint32_t meterId;
+  uint32_t gasMeterId;
 } loggerTelegramReading;
 
 //-- Registers the hook the receiver calls with every accepted telegram's

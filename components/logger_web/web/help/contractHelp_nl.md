@@ -1,7 +1,7 @@
 <!--
-fileVersion: [5] - 30-12-2026 - 12:00
+fileVersion: [6] - 30-12-2026 - 18:00
 
-Buildnumber: 7
+Buildnumber: 8
 Last update-date: 2026-12-30
 -->
 
@@ -30,20 +30,35 @@ wat de logger na het opslaan waardeert.
 
 ### Welke prijs geldt
 
-Per kanaal, in deze volgorde:
+Er is altijd een prijs. De logger kijkt apart naar levering, teruglevering en
+gas:
 
-1. De prijs uit de dynamische feed, als **Dynamic Tariffs** aanstaat, de feed
-   dat moment en kanaal dekt en de feed de valuta van het contract gebruikt.
-2. Anders het tarief van de geldende revisie (of het terugvaltarief van het
-   plan).
-3. Anders **ongeprijsd**.
+1. **Dynamic Tariffs staat aan en de feed heeft een prijs voor dat moment:**
+   dan geldt de prijs uit de feed.
+2. **In alle andere gevallen:** de prijs uit je contract, van de revisie die
+   op dat moment geldt.
 
-Een feedprijs van nul of lager is een prijs. Feedprijzen zijn eindbedragen
-per kWh (gas: per m³): het contract telt er geen kostenposten en geen btw bij
-op. De feed komt ook in de plaats van vaste tarieven. Staat de schakelaar
-uit, dan wordt de feed genegeerd. Terugkerende kosten gelden in beide
-gevallen. De feed komt binnen via MQTT of de API; de weergave **Tariffs**
-toont hem.
+Valt de feed weg, of staat Dynamic Tariffs uit, dan neemt je contractprijs het
+dus vanzelf over.
+
+Goed om te weten:
+
+- **0 is een prijs**, en een negatieve prijs ook.
+- Een feedprijs is de volledige prijs per kWh of m³. De logger telt er geen
+  kosten en geen btw bij op.
+- Vaste kosten (per dag, maand of jaar) tellen altijd, met of zonder feed.
+- Een feed in een andere valuta dan je contract wordt niet gebruikt.
+
+Daarom weigeren **Save** en **Import .ini** een revisie zonder prijs voor
+levering, teruglevering of gas. Geen teruglevering of geen gas? Vul dan 0 in.
+Kies je **Dynamic tariff feed**, dan vul je ook een **contracttarief** in
+(**contract rate**), voor de momenten zonder feedprijs.
+
+Een periode krijgt alleen ⚠ (geen prijs) als er helemaal geen contract was,
+het moment vóór je eerste revisie ligt, of het contract zonder deze controle
+op de logger is gezet (een ouder contract, of een bestand dat via de
+netwerkschijf is gekopieerd). Open zo'n revisie met **Edit**, vul de prijzen
+in en sla op. Zijn er meer revisies onvolledig, herstel ze dan een voor een.
 
 ## 2. De drie kanalen en de meterregisters
 
@@ -100,7 +115,8 @@ from** (ingang), **Effective until** (de ingang van de volgende), **Status**
 - **Contract default VAT % (all revisions)**: geldt voor elke prijs met **Add
   VAT** die geen eigen percentage heeft.
 - **Electricity import plan**, **Electricity export plan** en **Gas plan**
-  (hoofdstuk 4), met hun tarieven.
+  (hoofdstuk 4), met hun tarieven. Een dynamisch plan heeft één veld: het
+  **contracttarief** (eindprijs, inclusief btw).
 - Per tarief: de prijs per kWh of per gaseenheid, **VAT** (**VAT included in
   the price**, inclusief btw, of **Add VAT to the price**, btw erbij) en bij het
   laatste **VAT %**.
@@ -118,8 +134,7 @@ genoemd en behouden; wijzig ze met **Import .ini**. Definities die ook door
 een andere revisie worden gebruikt, worden vóór een wijziging gekopieerd,
 zodat andere revisies gelijk blijven (het contract default VAT % is de
 uitzondering). Kies je een ander soort plan, dan ontstaat een nieuw plan:
-extra instellingen zoals een terugvaltarief gaan niet mee (de
-gasomrekeninstellingen wel). **Save** vraagt om bevestiging als je een al
+extra instellingen gaan niet mee (de gasomrekeninstellingen wel). **Save** vraagt om bevestiging als je een al
 ingegane revisie wijzigt, een ingang verschuift, een revisie toevoegt die in
 het verleden begint of het standaard btw-percentage wijzigt.
 
@@ -128,7 +143,7 @@ het verleden begint of het standaard btw-percentage wijzigt.
 **VAT included** betekent dat het ingevulde getal is wat je betaalt. Bij **Add
 VAT** wordt het percentage van die regel opgeteld of, als dat leeg is, het
 standaardpercentage van het contract. Prijzen uit de dynamische feed en
-terugvaltarieven zijn al inclusief btw.
+contracttarieven van een dynamisch plan zijn al inclusief btw.
 
 ### Knoppen voor het document
 
@@ -161,10 +176,9 @@ meldt de groep dat en probeert het apparaat het na een herstart opnieuw.
 
 | Keuze | Bedrag |
 |---|---|
-| No plan | Geen bedrag; een periode met verbruik op dit kanaal krijgt ⚠ |
 | Fixed single rate | (ΔT1 + ΔT2) × tarief |
-| Fixed dual rate (T1 + T2) | ΔT1 × tarief T1 + ΔT2 × tarief T2; een leeg gelaten tarief laat die kant ongeprijsd |
-| Dynamic tariff feed | De feedprijs van elk interval |
+| Fixed dual rate (T1 + T2) | ΔT1 × tarief T1 + ΔT2 × tarief T2; beide tarieven zijn nodig |
+| Dynamic tariff feed | De feedprijs; zonder feedprijs het contracttarief |
 | Advanced plan (kept as it is) | Getoond voor een plan dat de editor niet kan bewerken, zoals tijdafhankelijke regels |
 
 Bij teruglevering is het bedrag een credit (het wordt afgetrokken); een
@@ -174,23 +188,18 @@ negatief terugleveringstarief maakt er een kostenpost van.
 
 | Keuze | Bedrag |
 |---|---|
-| No plan | Geen bedrag; een periode met gasverbruik krijgt ⚠ |
 | Fixed single rate | Δm³ × tarief (met de omrekening van hoofdstuk 7) |
-| Dynamic tariff feed | Δm³ × de gasprijs van elk interval |
+| Dynamic tariff feed | Δm³ × de gasprijs uit de feed; zonder die prijs het contracttarief |
 | Advanced plan (kept as it is) | Getoond voor een plan dat de editor niet kan bewerken |
 
-De feed wordt alleen gebruikt als **Dynamic Tariffs** aanstaat. Een plan
-**Dynamic tariff feed** heeft geen eigen tarief: staat de schakelaar uit, of
-heeft de feed geen prijs, dan prijst alleen een terugvaltarief (in te stellen
-in de `.ini`).
+**Choose a plan** (kies een plan) verschijnt alleen bij een revisie die er nog
+geen heeft. De feed wordt alleen gebruikt als **Dynamic Tariffs** aanstaat.
 
 ## 5. Hoe metingen bedragen worden
 
 1. Elk geaccepteerd telegram geeft de meterstanden. Het verschil met de
-   vorige meting is het verbruik. De eerste meting na een herstart zet alleen
-   het uitgangspunt, dus verbruik terwijl de logger uit stond krijgt geen
-   bedrag. Een teller die daalt of onwaarschijnlijk springt verschuift alleen
-   het uitgangspunt.
+   vorige meting is het verbruik. Een teller die daalt of onwaarschijnlijk
+   springt verschuift alleen het uitgangspunt.
 2. Dat verbruik wordt gesplitst op elk lokaal uur, bij elke prijswijziging in
    het contract (ingang van een revisie, een gedateerde kostenpost of een
    grens van een tijdregel) en op de grenzen van dynamische intervallen, naar
@@ -202,6 +211,20 @@ in de `.ini`).
 5. Een gasmeting komt na het meetmoment binnen. Het bedrag wordt op het
    meetmoment geboekt en de gasstand van een inmiddels afgesloten periode
    wordt mee bijgewerkt.
+
+### Na een herstart of stroomuitval
+
+De logger onthoudt tot welke meterstand hij heeft gerekend. Bij de eerste
+meting na een herstart rekent hij alles af wat sindsdien is verbruikt:
+gelijkmatig verdeeld over de tijd dat hij uit stond, met de feedprijs waar een
+opgeslagen feed die tijd dekt en anders met de contractprijs van toen. Gemiste
+uren en dagen krijgen hun regels. Deze bedragen zijn schattingen en zijn zo
+gemarkeerd. Niets wordt dubbel geteld.
+
+Dit gebeurt niet bij de eerste start van deze firmware, na het wisselen tussen
+live- en testdata, na een metervervanging of als een teller onwaarschijnlijk
+is versprongen. Valt de stroom precies tijdens het opslaan weg, dan kan dat
+stuk zonder bedrag blijven.
 
 De regels bewaren **bedragen, nooit prijzen**: de €/kWh- en €/m³-kolommen
 worden teruggerekend (bedrag ÷ hoeveelheid). Opgeslagen bedragen veranderen
@@ -271,7 +294,7 @@ ingaan.
 
 - `effectiveFrom`: `YYYY-MM-DD HH:mm`
 - `effectiveOffsetMinutes`: UTC-verschuiving, -720..840
-- `importPlan`, `exportPlan`, `gasPlan`: plan-id's (weglaten voor geen plan)
+- `importPlan`, `exportPlan`, `gasPlan`: plan-id's, alle drie nodig om op te slaan
 - `chargeIds`: maximaal acht kostenpost-id's, met komma's
 - `removed = true`: een verwijderde periode; zonder plannen en kostenposten
 
@@ -285,7 +308,8 @@ ingaan.
 - `missingPricePolicy`: `pending` (standaard, blijft ongeprijsd) of
   `fallback`, met `fallbackUnitRate` (-1000..1000, eindprijs per kWh of
   gaseenheid). Gebruikt door `dynamic`- en `schedule`-plannen; zulke bedragen
-  gelden als geschat.
+  gelden als geschat. Een `dynamic`-plan heeft beide nodig om op te slaan; een
+  `schedule`-plan ook, tenzij de regels de hele week dekken.
 - Gas: `gasBillingUnit` (`kwh` standaard, `mwh`, `m3`, `therm`). Een gasplan
   per m³ moet `gasBillingUnit = m3` vermelden. Elke andere eenheid vraagt
   `gasEnergyPerCorrectedM3` (0.0001..1000, eenheden per m³).
@@ -376,7 +400,7 @@ aan en eindigen open. Een `nettingMode` anders dan 0 wordt geweigerd.
 ## 8. Bestanden en andere wegen
 
 - `energyContract.ini`: het document; `energyContract.ini.bak`: het vorige.
-- `contract.state`, `pricing.aux`, `fixed.state`: administratie van de
+- `contract.state`, `pricing.aux`, `fixed.state`, `baseline.state`: administratie van de
   prijsberekening.
 - `energyContract.imported.ini` of `energyContract.original.ini`: het bij de
   migratie apart gezette contract; `premigration-settings.ini`: de vroegere

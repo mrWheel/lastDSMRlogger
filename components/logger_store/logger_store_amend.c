@@ -14,6 +14,21 @@ typedef struct
   loggerMeterRecord meter;
 } AmendEntry;
 
+static void setElectricCounters(loggerMeterRecord* record, const loggerStorePeriodAmounts* delta)
+{
+  float* const counters[4] = {&record->energyDeliveredTariff1Kwh,
+                              &record->energyDeliveredTariff2Kwh, &record->energyReturnedTariff1Kwh,
+                              &record->energyReturnedTariff2Kwh};
+
+  for (int index = 0; index < 4; index++)
+  {
+    if ((delta->electricMask & (1u << index)) != 0u)
+    {
+      *counters[index] = (float)delta->electricKwh[index];
+    }
+  }
+}
+
 esp_err_t loggerStoreAmendRow(ringFileHandle_t* handle, uint64_t usedKey, uint64_t timeStamp,
                               const loggerStorePeriodAmounts* delta,
                               const loggerMeterRecord* fallback)
@@ -36,6 +51,8 @@ esp_err_t loggerStoreAmendRow(ringFileHandle_t* handle, uint64_t usedKey, uint64
     {
       entry.meter.gasDeliveredM3 = (float)delta->gasCounterM3;
     }
+
+    setElectricCounters(&entry.meter, delta);
 
     return ringFileUpdateByKey(handle, usedKey, entry.keys.timeStamp, &entry.meter);
   }
@@ -103,6 +120,8 @@ esp_err_t loggerStoreAmendRow(ringFileHandle_t* handle, uint64_t usedKey, uint64
   {
     record.networkCostsEuro = (float)delta->fixedCostsEuro;
   }
+
+  setElectricCounters(&record, delta);
 
   return newerThanAll ? ringFileAdd(handle, timeStamp, &record)
                       : ringFileEdit(handle, timeStamp, &record);
