@@ -187,21 +187,19 @@ typedef struct
 //-- Room for the currency name the provider hands back ("EUR" by default).
 #define LOGGER_BOARD_CURRENCY_MAX 8
 
-//-- Provider of the prices that value the energy at this very moment: the
-//-- tariff indicator is the frame's meter indicator (0 prices like tariff 1),
-//-- the two prices are EUR per kWh for the import (cost) and the export
-//-- (return) direction and currencyOut receives the active currency name.
-//-- The provider mirrors the meter store calculator's rule: the dynamic
-//-- table's prices while the dynamic tariffs switch is on and the table
-//-- covers this instant, the manual prices otherwise. The board itself
-//-- never depends on the tariff or settings components; the application
-//-- wires them together through this callback.
-typedef void (*loggerBoardTariffGetter)(uint8_t tariffIndicator, float* importPricePerKwh,
-                                        float* exportPricePerKwh, char* currencyOut,
-                                        size_t currencySize);
+//-- Provider of the effective prices of this moment: the tariff indicator is
+//-- the frame's meter indicator (0 prices like tariff 1), the two prices are
+//-- per kWh for the import (cost) and export (return) direction, NAN when
+//-- unavailable, and currencyOut receives the currency. Returns which of the
+//-- two prices are dynamic. The application wires this to the pricing engine.
+#define LOGGER_BOARD_PRICE_IMPORT_DYNAMIC 1u
+#define LOGGER_BOARD_PRICE_EXPORT_DYNAMIC 2u
+typedef uint8_t (*loggerBoardTariffGetter)(uint8_t tariffIndicator, float* importPricePerKwh,
+                                           float* exportPricePerKwh, char* currencyOut,
+                                           size_t currencySize);
 
 //-- Installs the tariff price provider the phase power screens query while
-//-- drawing (a NULL getter keeps both prices at zero on the "EUR" default).
+//-- drawing (without a getter both prices are unavailable).
 void loggerBoardSetTariffGetter(loggerBoardTariffGetter getter);
 
 //-- --------------------------------------------------------------------------

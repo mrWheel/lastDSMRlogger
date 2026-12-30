@@ -730,6 +730,22 @@ static float networkCostsForRing(loggerMeterRing_t ring, float monthlyEuro, uint
   }
 }
 
+//-- The nc of an imported row without one: the contract's fixed costs of the
+//-- period, else the prorated network setting.
+static float importedFixedCosts(loggerMeterRing_t ring, float monthlyEuro, uint64_t timeStamp)
+{
+  uint64_t ringKey = 0u;
+  double euro = 0.0;
+
+  if ((pricingHooks.periodFixedCosts != NULL) && meterRingKey(&rings[ring], timeStamp, &ringKey) &&
+      pricingHooks.periodFixedCosts(ring, ringKey, &euro))
+  {
+    return (float)euro;
+  }
+
+  return networkCostsForRing(ring, monthlyEuro, timeStamp);
+}
+
 //-- --------------------------------------------------------------------------
 //-- Ring file life cycle
 //-- --------------------------------------------------------------------------
@@ -1897,6 +1913,15 @@ static esp_err_t supplementMonthsRing(MeterRing* ring, ringFileHandle_t* handle)
     record.tariffAmountImportEuro = 0.0f;
     record.tariffAmountExportEuro = 0.0f;
     record.tariffAmountGasEuro = 0.0f;
+
+    //-- A contract's amounts are accrued, never copied to another month.
+    double unused = 0.0;
+
+    if ((pricingHooks.periodFixedCosts != NULL) &&
+        pricingHooks.periodFixedCosts(LOGGER_RING_MONTHS, anchorKey, &unused))
+    {
+      record.networkCostsEuro = 0.0f;
+    }
 
     result = ringFileEdit(handle, timeStamp, &record);
 
@@ -3958,7 +3983,7 @@ static esp_err_t importRingFile(loggerMeterRing_t ring, const char* relativePath
     if (!hasNetworkAmount)
     {
       record.networkCostsEuro =
-          networkCostsForRing(ring, settings.networkCostsPerMonthEuro, timeStamp);
+          importedFixedCosts(ring, settings.networkCostsPerMonthEuro, timeStamp);
     }
 
     if (rowCount >= STORE_IMPORT_MAX_ROWS)
@@ -4463,7 +4488,7 @@ static esp_err_t importConsumptionRingFile(loggerMeterRing_t ring, const char* r
     if (!hasNetworkAmount)
     {
       row.record.networkCostsEuro =
-          networkCostsForRing(ring, settings.networkCostsPerMonthEuro, timeStamp);
+          importedFixedCosts(ring, settings.networkCostsPerMonthEuro, timeStamp);
     }
 
     rows[rowCount++] = row;
@@ -7530,6 +7555,30 @@ esp_err_t loggerStoreAmendPeriod(loggerMeterRing_t ring, uint64_t ringKey,
   latest.networkCostsEuro = 0.0f;
 
   return loggerStoreAmendRow(rings[ring].handle, usedKey, timeStamp, delta, &latest);
+}
+
+esp_err_t loggerStoreReadPeriodFixedCosts(loggerMeterRing_t ring, uint64_t ringKey, double* outEuro)
+{
+  if ((ring >= LOGGER_RING_COUNT) || (outEuro == NULL) || (rings[ring].handle == NULL))
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  MeterRingEntry entry;
+  esp_err_t result =
+      ringFileReadByKey(rings[ring].handle, (20ULL * rings[ring].centuryModulus) + ringKey, &entry);
+
+  if ((result == RING_FILE_STORE_ERR_KEY_NOT_FOUND) || (result == RING_FILE_STORE_ERR_RING_EMPTY))
+  {
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  if (result == ESP_OK)
+  {
+    *outEuro = (double)entry.meter.networkCostsEuro;
+  }
+
+  return result;
 }
 
 //-- Replaces one amount of the current row under the access lock and drops the

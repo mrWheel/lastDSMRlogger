@@ -6,13 +6,13 @@
 //-- for the design): every accepted telegram feeds the baselines through
 //-- the receiver reading hook, each validated channel delta is calculated
 //-- once and priced in slices that split at the local hour boundaries (the
-//-- day and month boundaries travel with them). Every slice prices with
-//-- the live prices of the Tariffs settings group - the operator ruling of
-//-- 17-12-2026: the records carry the group's prices in both dynamic-
-//-- tariff states, so neither an installed contract nor the dynamic
-//-- tariff table overrides them - and fans out to the hour, day and month
-//-- bucket at once, before retention can discard anything.
-//-- at once, before retention can discard anything.
+//-- day and month boundaries travel with them), at contract price
+//-- boundaries and at dynamic interval edges. Every slice prices with
+//-- loggerContractResolvePrices and fans out to the hour, day and month
+//-- bucket at once, before retention can discard anything. A quantity
+//-- without a price adds no money and marks the period unpriced. The fixed
+//-- costs of the contract accrue into the rows' nc from a persisted
+//-- watermark, independent of telegrams.
 //--
 //-- The engine has no task of its own: the store task prices the queued
 //-- readings (loggerTariffsPricingDrain) on its stack, which is sized for the
@@ -69,7 +69,17 @@ static const char* tag = "pricing";
 //-- revision boundaries plus tariff interval boundaries. A gap wider than
 //-- the bound prices its remainder as one estimated slice instead of
 //-- walking further.
-#define PRICING_MAX_SLICES_PER_FEED 64u
+#define PRICING_MAX_SLICES_PER_FEED 512u
+//-- Hour crossings are bounded apart: each one closes a period (file writes).
+#define PRICING_MAX_HOURS_PER_FEED 64u
+
+//-- The persisted fixed-cost accrual of the open periods.
+#define PRICING_FIXED_FILE_NAME "fixed.state"
+#define PRICING_FIXED_FILE_TMP_NAME "fixed.state.tmp"
+#define PRICING_FIXED_MAGIC "FXC1"
+
+//-- The bucket flags the auxiliary record keeps.
+#define PRICING_PRICE_FLAGS (LOGGER_PRICING_AUX_UNPRICED | LOGGER_PRICING_AUX_DYNAMIC)
 
 //-- --------------------------------------------------------------------------
 //-- State
@@ -126,11 +136,6 @@ static SemaphoreHandle_t pricingMutex;
 #define PRICING_AUX_MAGIC "PAUX"
 #define PRICING_AUX_VERSION 1u
 
-//-- The recurring charge accruals of one whole-period ResolveCharges call
-//-- (at most LOGGER_CONTRACT_CHARGES_MAX lines). Static under the pricing
-//-- mutex: a task stack is too small for 16 accrual records.
-static loggerContractChargeAccrual accrualScratch[LOGGER_CONTRACT_CHARGES_MAX];
-
 static loggerPricingAuxRecord* auxRecords;
 static uint32_t auxCount;
 static bool auxLoadAttempted;
@@ -144,6 +149,30 @@ static bool storeLocked;
 //-- The contract reload request (the web save/seed path raises it, the
 //-- store task answers it at the next reading-queue drain).
 static volatile bool contractReloadRequested;
+
+//-- The open period of one ring in the fixed-cost accrual: what has accrued
+//-- over [startUnix, watermarkUnix). The row's nc is written from it, so a
+//-- repeated write never counts twice.
+typedef struct
+{
+  uint32_t key;
+  uint32_t reserved;
+  int64_t startUnix;
+  int64_t watermarkUnix;
+  double accrued;
+} FixedPeriod;
+
+typedef struct
+{
+  char magic[4];
+  uint32_t checksum;
+  FixedPeriod period[LOGGER_RING_COUNT];
+} FixedFile;
+
+static FixedFile fixedState;
+static bool fixedActive; //-- the contract owns nc from here on
+static bool fixedDamaged;
+static bool fixedLoadAttempted;
 
 //-- --------------------------------------------------------------------------
 //-- Period keys and local boundaries
@@ -331,18 +360,23 @@ typedef struct
   uint32_t checksum;
 } PricingAuxHeader;
 
-static uint32_t auxChecksum(const loggerPricingAuxRecord* records, uint32_t count)
+static uint32_t fnv1a(const void* data, size_t length)
 {
-  const uint8_t* bytes = (const uint8_t*)records;
+  const uint8_t* bytes = (const uint8_t*)data;
   uint32_t hash = 2166136261u;
 
-  for (uint32_t index = 0u; index < (count * sizeof *records); index++)
+  for (size_t index = 0u; index < length; index++)
   {
     hash ^= bytes[index];
     hash *= 16777619u;
   }
 
   return hash;
+}
+
+static uint32_t auxChecksum(const loggerPricingAuxRecord* records, uint32_t count)
+{
+  return fnv1a(records, count * sizeof *records);
 }
 
 static void auxPath(char* out, size_t outSize, const char* fileName)
@@ -535,84 +569,11 @@ static void auxUpsert(const loggerPricingAuxRecord* record)
   auxRecords[auxCount++] = *record;
 }
 
-//-- The recurring charge accrual of one period: one whole-period
-//-- ResolveCharges call (elapsed, calendar-day and complete-period
-//-- proration all resolve correctly over a whole period; a per-slice query
-//-- would multiply the day- and period-prorated charges by the slice
-//-- count). toUnix below the clock floor means the period is closed and
-//-- its end derives from the key; otherwise the query runs up to toUnix
-//-- (the open period so far). The installed contract's currency rides out
-//-- through outCurrency (empty when no contract is installed), and
-//-- outContract tells whether a contract revision ran in the queried time.
-static double chargeAccrualFor(loggerMeterRing_t ring, uint64_t key, uint64_t toUnix,
-                               char* outCurrency, bool* outContract)
-{
-  if (outContract != NULL)
-  {
-    *outContract = false;
-  }
-
-  if (outCurrency != NULL)
-  {
-    outCurrency[0] = '\0';
-  }
-
-  uint64_t fromUnix = 0u;
-
-  if (!periodStartFor(ring, key, &fromUnix))
-  {
-    return 0.0;
-  }
-
-  uint64_t endUnix = periodEndFor(ring, fromUnix);
-
-  if ((toUnix >= PRICING_CLOCK_FLOOR) && (toUnix < endUnix))
-  {
-    endUnix = toUnix;
-  }
-
-  if (endUnix <= fromUnix)
-  {
-    return 0.0;
-  }
-
-  double accrual = 0.0;
-
-  loggerContractLock();
-  const loggerContract* contract = loggerContractActive();
-
-  if (contract != NULL)
-  {
-    if ((outCurrency != NULL) && (contract->contractCurrency[0] != '\0'))
-    {
-      memcpy(outCurrency, contract->contractCurrency, 3);
-      outCurrency[3] = '\0';
-    }
-
-    uint8_t count = loggerContractResolveCharges(contract, (int64_t)fromUnix, (int64_t)endUnix,
-                                                 accrualScratch, LOGGER_CONTRACT_CHARGES_MAX);
-
-    for (uint8_t index = 0; index < count; index++)
-    {
-      accrual += accrualScratch[index].amount;
-    }
-
-    if (outContract != NULL)
-    {
-      *outContract = loggerContractActiveRevisionAt(contract, (time_t)(endUnix - 1u)) != NULL;
-    }
-  }
-
-  loggerContractUnlock();
-  return accrual;
-}
-
 //-- Builds one period's auxiliary record from its bucket: coverage,
-//-- watermarks, the estimated flag, the charge accrual over [start, toUnix)
-//-- (toUnix below the clock floor: the closed period's whole length), the
-//-- currency and the repeated-hour breakdown.
+//-- watermarks, the price flags, the currency and the repeated-hour
+//-- breakdown.
 static void auxBuildRecord(loggerMeterRing_t ring, const loggerStorePeriodBucket* bucket,
-                           uint64_t toUnix, loggerPricingAuxRecord* out)
+                           loggerPricingAuxRecord* out)
 {
   memset(out, 0, sizeof *out);
   out->ring = (uint8_t)ring;
@@ -620,22 +581,17 @@ static void auxBuildRecord(loggerMeterRing_t ring, const loggerStorePeriodBucket
   out->coveredSec = (uint32_t)bucket->coveredSec;
   out->firstUnix = (uint32_t)bucket->firstUnix;
   out->lastUnix = (uint32_t)bucket->lastUnix;
-  bool contract = false;
-  out->chargeAccrualEuro =
-      (float)chargeAccrualFor(ring, bucket->key, toUnix, out->currency, &contract);
+  out->flags = bucket->priceFlags;
 
-  if (contract)
+  loggerContractLock();
+  const loggerContract* contract = loggerContractActive();
+
+  if (contract != NULL)
   {
-    out->flags |= LOGGER_PRICING_AUX_CONTRACT;
+    memcpy(out->currency, contract->contractCurrency, 3);
   }
 
-  uint64_t startUnix = 0u;
-
-  if ((toUnix >= PRICING_CLOCK_FLOOR) && periodStartFor(ring, bucket->key, &startUnix) &&
-      (toUnix < periodEndFor(ring, startUnix)))
-  {
-    out->flags |= LOGGER_PRICING_AUX_PARTIAL;
-  }
+  loggerContractUnlock();
 
   if (bucket->estimated)
   {
@@ -666,17 +622,15 @@ static void auxClosePeriod(loggerMeterRing_t ring, const loggerStorePeriodBucket
   }
 
   loggerPricingAuxRecord record;
-  auxBuildRecord(ring, bucket, 0u, &record);
+  auxBuildRecord(ring, bucket, &record);
   auxUpsert(&record);
   auxSave();
 }
 
 //-- The open period's auxiliary record refreshed in RAM (the file write
-//-- waits for the period close): the accrual re-computed over [start, now)
-//-- and the coverage so far. A period the layer never saw gets its first
+//-- waits for the period close). A period the layer never saw gets its first
 //-- record here.
-static void auxUpdateOpen(loggerMeterRing_t ring, const loggerStorePeriodBucket* bucket,
-                          uint64_t nowUnix)
+static void auxUpdateOpen(loggerMeterRing_t ring, const loggerStorePeriodBucket* bucket)
 {
   if ((auxRecords == NULL) || (bucket->key == 0u))
   {
@@ -684,40 +638,286 @@ static void auxUpdateOpen(loggerMeterRing_t ring, const loggerStorePeriodBucket*
   }
 
   loggerPricingAuxRecord record;
-  auxBuildRecord(ring, bucket, nowUnix, &record);
+  auxBuildRecord(ring, bucket, &record);
   auxUpsert(&record);
 }
 
-//-- A period that ended while the logger was off still holds the accrual up
-//-- to its last refresh: complete it. Without a contract for it the record
-//-- waits.
-static void auxFinaliseEnded(uint64_t nowUnix)
-{
-  for (uint32_t index = 0u; (auxRecords != NULL) && (index < auxCount); index++)
-  {
-    loggerPricingAuxRecord* record = &auxRecords[index];
-    loggerMeterRing_t ring = (loggerMeterRing_t)record->ring;
-    uint64_t startUnix = 0u;
+//-- --------------------------------------------------------------------------
+//-- Fixed-cost accrual
+//-- --------------------------------------------------------------------------
 
-    if (((record->flags & LOGGER_PRICING_AUX_PARTIAL) == 0u) ||
-        !periodStartFor(ring, record->key, &startUnix) || (periodEndFor(ring, startUnix) > nowUnix))
+//-- The first instant and the end of the ring period holding an instant. The
+//-- repeated autumn hour is one period of two hours.
+static bool periodAround(loggerMeterRing_t ring, uint64_t atUnix, uint64_t* outStart,
+                         uint64_t* outEnd)
+{
+  uint64_t key = periodKeyFor(ring, atUnix);
+  uint64_t start = 0u;
+
+  if ((key == 0u) || !periodStartFor(ring, key, &start))
+  {
+    return false;
+  }
+
+  if (periodKeyFor(ring, start - 3600u) == key)
+  {
+    start -= 3600u;
+  }
+
+  uint64_t end = periodEndFor(ring, start);
+
+  while (periodKeyFor(ring, end) == key)
+  {
+    end = nextLocalHourBoundary(end);
+  }
+
+  *outStart = start;
+  *outEnd = end;
+  return true;
+}
+
+static void fixedSave(void)
+{
+  char temporaryPath[96];
+  char path[96];
+  auxPath(temporaryPath, sizeof temporaryPath, PRICING_FIXED_FILE_TMP_NAME);
+  auxPath(path, sizeof path, PRICING_FIXED_FILE_NAME);
+
+  memcpy(fixedState.magic, PRICING_FIXED_MAGIC, 4);
+  fixedState.checksum = fnv1a(fixedState.period, sizeof fixedState.period);
+
+  FILE* file = fopen(temporaryPath, "wb");
+  bool written = (file != NULL) && (fwrite(&fixedState, sizeof fixedState, 1u, file) == 1u) &&
+                 (fflush(file) == 0) && (fsync(fileno(file)) == 0);
+
+  if (file != NULL)
+  {
+    fclose(file);
+  }
+
+  if (!written || (rename(temporaryPath, path) != 0))
+  {
+    LOGGER_LOGW(tag, "fixed-cost state could not be saved");
+    remove(temporaryPath);
+  }
+}
+
+static void fixedLoad(void)
+{
+  if (fixedLoadAttempted)
+  {
+    return;
+  }
+
+  fixedLoadAttempted = true;
+
+  char path[96];
+  auxPath(path, sizeof path, PRICING_FIXED_FILE_NAME);
+  FILE* file = fopen(path, "rb");
+
+  if (file == NULL)
+  {
+    return;
+  }
+
+  fixedActive = (fread(&fixedState, sizeof fixedState, 1u, file) == 1u) &&
+                (memcmp(fixedState.magic, PRICING_FIXED_MAGIC, 4) == 0) &&
+                (fixedState.checksum == fnv1a(fixedState.period, sizeof fixedState.period));
+  fixedDamaged = !fixedActive;
+  fclose(file);
+}
+
+//-- The contract's fixed costs of [fromUnix, toUnix).
+static loggerContractFixedCosts contractFixedCosts(uint64_t fromUnix, uint64_t toUnix)
+{
+  loggerContractFixedCosts costs;
+
+  loggerContractLock();
+  loggerContractResolveFixedCosts(loggerContractActive(), (int64_t)fromUnix, (int64_t)toUnix,
+                                  &costs);
+  loggerContractUnlock();
+  return costs;
+}
+
+//-- Takes over from the prorated network setting: of the whole-period amount
+//-- an open row holds, the elapsed share has accrued; the contract accrues
+//-- from now on. A period without a row accrues from its start. After a
+//-- damaged state file the row already holds an accrual and is kept whole.
+static bool fixedTakeOver(uint64_t nowUnix)
+{
+  uint64_t start = 0u;
+  uint64_t end = 0u;
+
+  if (!periodAround(LOGGER_RING_MONTHS, nowUnix, &start, &end) ||
+      !contractFixedCosts(start, end).configured)
+  {
+    return false;
+  }
+
+  for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+  {
+    FixedPeriod* period = &fixedState.period[ring];
+
+    if (!periodAround(ring, nowUnix, &start, &end))
     {
-      continue;
+      return false;
     }
 
-    char currency[4] = "";
-    bool contract = false;
-    double accrual = chargeAccrualFor(ring, record->key, 0u, currency, &contract);
+    period->key = (uint32_t)periodKeyFor(ring, start);
+    period->startUnix = (int64_t)start;
 
-    if (contract)
+    double stored = 0.0;
+    esp_err_t result = loggerStoreReadPeriodFixedCosts(ring, period->key, &stored);
+
+    if (result == ESP_OK)
     {
-      record->chargeAccrualEuro = (float)accrual;
-      memcpy(record->currency, currency, sizeof record->currency);
-      record->flags &= (uint8_t)~LOGGER_PRICING_AUX_PARTIAL;
-      record->flags |= LOGGER_PRICING_AUX_CONTRACT;
-      auxDirty = true;
+      double share = fixedDamaged ? 1.0 : (double)(nowUnix - start) / (double)(end - start);
+      period->accrued = stored * share;
+      period->watermarkUnix = (int64_t)nowUnix;
+    }
+    else if (result == ESP_ERR_NOT_FOUND)
+    {
+      period->accrued = 0.0;
+      period->watermarkUnix = (int64_t)start;
+    }
+    else
+    {
+      return false;
     }
   }
+
+  fixedActive = true;
+  fixedSave();
+  return true;
+}
+
+//-- Accrues the fixed costs up to now and writes the final amount into the
+//-- row of every period that ended. Only the stretch past the watermark is
+//-- priced, so a changed contract never reprices what has accrued. Without an
+//-- installed contract the accrual waits. The caller holds the store amend
+//-- lock and the pricing mutex.
+static void advanceFixedCosts(uint64_t nowUnix)
+{
+  //-- Periods older than the ring retains are passed over without a write.
+  static const uint32_t horizonSec[LOGGER_RING_COUNT] = {PRICING_AUX_HOUR_RECORDS * 3600u,
+                                                         PRICING_AUX_DAY_RECORDS * 86400u,
+                                                         PRICING_AUX_MONTH_RECORDS * 31u * 86400u};
+
+  if ((loggerStoreMountPoint() == NULL) || (nowUnix < PRICING_CLOCK_FLOOR))
+  {
+    return;
+  }
+
+  fixedLoad();
+
+  loggerContractLock();
+  bool haveContract = (loggerContractActive() != NULL);
+  loggerContractUnlock();
+
+  if (!haveContract || (!fixedActive && !fixedTakeOver(nowUnix)))
+  {
+    return;
+  }
+
+  bool rotated = false;
+
+  for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
+  {
+    FixedPeriod* period = &fixedState.period[ring];
+
+    while ((int64_t)nowUnix > period->watermarkUnix)
+    {
+      uint64_t start = 0u;
+      uint64_t end = 0u;
+
+      if (!periodAround(ring, (uint64_t)period->startUnix, &start, &end))
+      {
+        break;
+      }
+
+      uint64_t from = (uint64_t)period->watermarkUnix;
+      uint64_t to = (nowUnix < end) ? nowUnix : end;
+      bool retained = (end + horizonSec[ring]) > nowUnix;
+      double step = 0.0;
+
+      //-- The difference of two amounts from the period start: complete-period
+      //-- proration only lands when the period is whole.
+      if (retained && (to > from))
+      {
+        step = contractFixedCosts(start, to).amount - contractFixedCosts(start, from).amount;
+      }
+
+      if (nowUnix < end)
+      {
+        period->accrued += step;
+        period->watermarkUnix = (int64_t)to;
+        break;
+      }
+
+      if (retained)
+      {
+        const loggerStorePeriodAmounts amounts = {.setFixedCosts = true,
+                                                  .fixedCostsEuro = period->accrued + step};
+        esp_err_t result = loggerStoreAmendPeriod(ring, period->key, &amounts);
+
+        //-- A ring that is not writable now is written by a later call.
+        if ((result != ESP_OK) && (result != ESP_ERR_NOT_FOUND))
+        {
+          break;
+        }
+      }
+
+      period->key = (uint32_t)periodKeyFor(ring, end);
+      period->startUnix = (int64_t)end;
+      period->watermarkUnix = (int64_t)end;
+      period->accrued = 0.0;
+      rotated = true;
+    }
+  }
+
+  //-- Saved at period closes only (at least hourly), to spare the flash: a
+  //-- reboot accrues the unsaved stretch again from the same contract.
+  if (rotated)
+  {
+    fixedSave();
+  }
+}
+
+bool loggerTariffsPricingGetOpenFixedCosts(loggerMeterRing_t ring, uint64_t key, double* outEuro)
+{
+  if ((outEuro == NULL) || (ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) ||
+      (pricingMutex == NULL))
+  {
+    return false;
+  }
+
+  xSemaphoreTake(pricingMutex, portMAX_DELAY);
+  advanceFixedCosts((uint64_t)time(NULL));
+
+  bool active = fixedActive;
+
+  if (active)
+  {
+    const FixedPeriod* period = &fixedState.period[ring];
+    *outEuro = (period->key == (uint32_t)key) ? period->accrued : (double)NAN;
+  }
+
+  xSemaphoreGive(pricingMutex);
+  return active;
+}
+
+bool loggerTariffsPricingPeriodFixedCosts(loggerMeterRing_t ring, uint64_t key, double* outEuro)
+{
+  uint64_t start = 0u;
+
+  if ((outEuro == NULL) || !periodStartFor(ring, key, &start))
+  {
+    return false;
+  }
+
+  loggerContractFixedCosts costs = contractFixedCosts(start, periodEndFor(ring, start));
+  *outEuro = costs.amount;
+  return costs.configured;
 }
 
 //-- The auxiliary record of one ring period for the web layer (false when
@@ -792,6 +992,7 @@ static void bucketMergeAux(loggerMeterRing_t ring, loggerStorePeriodBucket* buck
   }
 
   bucket->estimated = bucket->estimated || ((slot->flags & LOGGER_PRICING_AUX_ESTIMATED) != 0u);
+  bucket->priceFlags |= (uint8_t)(slot->flags & PRICING_PRICE_FLAGS);
 
   if (ring == LOGGER_RING_HOURS)
   {
@@ -829,6 +1030,7 @@ static void restoreOpenBucket(loggerMeterRing_t ring)
 static void amendStoredPeriod(loggerMeterRing_t ring, uint64_t key,
                               const loggerStorePeriodAmounts* amounts)
 {
+  //-- Fixed costs are written by the accrual itself, never from a bucket.
   if ((amounts->importEuro == 0.0) && (amounts->exportEuro == 0.0) && (amounts->gasEuro == 0.0))
   {
     return;
@@ -867,8 +1069,8 @@ static loggerStorePeriodBucket* bucketFor(loggerMeterRing_t ring, uint64_t key)
 
     if (state->open.coveredSec > 0u)
     {
-      //-- The finished period's auxiliary record: coverage, watermarks, the
-      //-- whole-period charge accrual and the repeated-hour breakdown.
+      //-- The finished period's auxiliary record: coverage, watermarks, price
+      //-- flags and the repeated-hour breakdown.
       auxClosePeriod(ring, &state->open);
     }
 
@@ -887,7 +1089,7 @@ static loggerStorePeriodBucket* bucketFor(loggerMeterRing_t ring, uint64_t key)
 static void accumulateSlice(loggerMeterRing_t ring, loggerStorePeriodBucket* bucket,
                             uint64_t fromUnix, uint64_t toUnix, double importEuro,
                             double exportEuro, double gasEuro, double importWh, double exportWh,
-                            double gasMilliM3, bool estimated)
+                            double gasMilliM3, bool estimated, uint8_t priceFlags)
 {
   uint64_t sliceSec = toUnix - fromUnix;
 
@@ -910,6 +1112,7 @@ static void accumulateSlice(loggerMeterRing_t ring, loggerStorePeriodBucket* buc
   }
 
   bucket->estimated = bucket->estimated || estimated;
+  bucket->priceFlags |= priceFlags;
 
   //-- The autumn repeated hour: both occurrences price into the one local
   //-- hour bucket (the same stripped key). The UTC hour the bucket's first
@@ -950,7 +1153,7 @@ static void accumulateSlice(loggerMeterRing_t ring, loggerStorePeriodBucket* buc
 //-- sticks.
 static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro, double exportEuro,
                            double gasEuro, double importWh, double exportWh, double gasMilliM3,
-                           bool estimated)
+                           bool estimated, uint8_t priceFlags)
 {
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
@@ -966,7 +1169,7 @@ static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro
     if (bucket != NULL)
     {
       accumulateSlice(ring, bucket, fromUnix, toUnix, importEuro, exportEuro, gasEuro, importWh,
-                      exportWh, gasMilliM3, estimated);
+                      exportWh, gasMilliM3, estimated, priceFlags);
       continue;
     }
 
@@ -977,7 +1180,7 @@ static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro
     late.key = key;
     bucketMergeAux(ring, &late);
     accumulateSlice(ring, &late, fromUnix, toUnix, importEuro, exportEuro, gasEuro, importWh,
-                    exportWh, gasMilliM3, estimated);
+                    exportWh, gasMilliM3, estimated, priceFlags);
 
     const loggerStorePeriodAmounts delta = {
         .importEuro = importEuro, .exportEuro = exportEuro, .gasEuro = gasEuro};
@@ -986,7 +1189,7 @@ static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro
     if (auxRecords != NULL)
     {
       loggerPricingAuxRecord record;
-      auxBuildRecord(ring, &late, 0u, &record);
+      auxBuildRecord(ring, &late, &record);
       auxUpsert(&record);
       auxDirty = true;
     }
@@ -997,61 +1200,138 @@ static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro
 //-- Prices
 //-- --------------------------------------------------------------------------
 
-//-- The prices one feed prices with: the Tariffs-group live prices of the
-//-- settings (the operator ruling of 17-12-2026 prices every record with
-//-- them, issue #70).
+//-- The dynamic interval at or next after an instant.
 typedef struct
 {
-  bool haveSettings;
-  double rateT1Import;
-  double rateT2Import;
-  double rateT1Export;
-  double rateT2Export;
-  double rateGas;
-} PriceSource;
+  int64_t at;
+  int64_t edge; //-- where this answer stops holding
+  loggerContractDynamicPrice price;
+  bool covers;
+} DynamicLookup;
 
-static bool loadPriceSource(PriceSource* out)
+static bool takeInterval(const loggerTariffInterval* interval, void* userData)
 {
-  memset(out, 0, sizeof *out);
+  DynamicLookup* lookup = (DynamicLookup*)userData;
 
+  if (interval->startEpochS > lookup->at)
+  {
+    lookup->edge = interval->startEpochS;
+    return false;
+  }
+
+  lookup->edge = interval->endEpochS;
+  lookup->covers = true;
+  lookup->price.hasPrice[LOGGER_CONTRACT_CHANNEL_IMPORT] = interval->hasImport;
+  lookup->price.hasPrice[LOGGER_CONTRACT_CHANNEL_EXPORT] = interval->hasExport;
+  lookup->price.hasPrice[LOGGER_CONTRACT_CHANNEL_GAS] = interval->hasGas;
+  lookup->price.price[LOGGER_CONTRACT_CHANNEL_IMPORT] = (double)interval->importPricePerKwh;
+  lookup->price.price[LOGGER_CONTRACT_CHANNEL_EXPORT] = (double)interval->exportPricePerKwh;
+  lookup->price.price[LOGGER_CONTRACT_CHANNEL_GAS] = (double)interval->gasPricePerM3;
+  return false;
+}
+
+//-- The effective prices at an instant and, through outEdge, the first
+//-- instant at which they may change (INT64_MAX when none before toUnix).
+static void resolveAt(uint64_t atUnix, uint64_t toUnix, bool dynamicEnabled,
+                      loggerContractPrices* out, int64_t* outEdge)
+{
+  DynamicLookup lookup = {.at = (int64_t)atUnix, .edge = INT64_MAX};
+
+  if (dynamicEnabled)
+  {
+    //-- Read before the walk: both take the tariffs mutex.
+    snprintf(lookup.price.currency, sizeof lookup.price.currency, "%s", loggerTariffsCurrency());
+    (void)loggerTariffsForEachRaw((time_t)atUnix, (time_t)toUnix, takeInterval, &lookup);
+  }
+
+  loggerContractLock();
+  const loggerContract* contract = loggerContractActive();
+  loggerContractResolvePrices(contract, (int64_t)atUnix, dynamicEnabled,
+                              lookup.covers ? &lookup.price : NULL, out);
+  int64_t edge = loggerContractNextPriceBoundary(contract, (int64_t)atUnix);
+  loggerContractUnlock();
+
+  *outEdge = (lookup.edge < edge) ? lookup.edge : edge;
+}
+
+static bool dynamicTariffsEnabled(void)
+{
   loggerSettingsConfig settings;
 
-  if (loggerSettingsLoad(&settings) != ESP_OK)
+  return (loggerSettingsLoad(&settings) == ESP_OK) && settings.dynamicTariffsEnabled;
+}
+
+bool loggerTariffsPricingResolveNow(loggerContractPrices* out, bool* outFixedConfigured)
+{
+  uint64_t now = (uint64_t)time(NULL);
+  int64_t edge = 0;
+
+  if ((out == NULL) || (now < PRICING_CLOCK_FLOOR))
   {
     return false;
   }
 
-  out->haveSettings = true;
-  out->rateT1Import = (double)settings.tariff1ImportPricePerKwh;
-  out->rateT2Import = (double)settings.tariff2ImportPricePerKwh;
-  out->rateT1Export = (double)settings.tariff1ExportPricePerKwh;
-  out->rateT2Export = (double)settings.tariff2ExportPricePerKwh;
-  out->rateGas = (double)settings.tariffGasPricePerM3;
+  resolveAt(now, now + 1u, dynamicTariffsEnabled(), out, &edge);
+
+  if (outFixedConfigured != NULL)
+  {
+    *outFixedConfigured = contractFixedCosts(now, now + 1u).configured;
+  }
+
   return true;
 }
+
+//-- Adds quantity x price of one register or channel; a quantity without a
+//-- price adds nothing and is flagged.
+static void addAmount(const loggerContractChannelPrice* price, int index, double quantity,
+                      double* euro, bool* estimated, uint8_t* flags)
+{
+  if (quantity <= 0.0)
+  {
+    return;
+  }
+
+  if (price->source[index] == LOGGER_CONTRACT_PRICE_UNAVAILABLE)
+  {
+    *flags |= LOGGER_PRICING_AUX_UNPRICED;
+    return;
+  }
+
+  if (price->source[index] == LOGGER_CONTRACT_PRICE_DYNAMIC)
+  {
+    *flags |= LOGGER_PRICING_AUX_DYNAMIC;
+  }
+
+  *estimated = *estimated || price->estimated;
+  *euro += quantity * price->price[index];
+}
+
 //-- Values one slice of one gap: the slice's share of every channel delta
 //-- (the spread inside the gap is unknown, so it follows the elapsed
-//-- seconds). Every slice prices with the live prices of the Tariffs
-//-- settings group - the operator ruling of 17-12-2026 (issue #70): the
-//-- records carry the group's prices in both dynamic-tariff states, so
-//-- neither an installed contract nor the dynamic tariff table overrides
-//-- them. The fan-out lands the slice in the three buckets.
+//-- seconds). The fan-out lands the slice in the three buckets.
 static void priceSlice(uint64_t fromUnix, uint64_t toUnix, double frac, double deltaEdT1Wh,
                        double deltaEdT2Wh, double deltaErT1Wh, double deltaErT2Wh,
-                       double deltaGasMilliM3, const PriceSource* source, bool estimated)
+                       double deltaGasMilliM3, const loggerContractPrices* prices, bool estimated)
 {
+  const loggerContractChannelPrice* used = &prices->channel[LOGGER_CONTRACT_CHANNEL_IMPORT];
+  const loggerContractChannelPrice* returned = &prices->channel[LOGGER_CONTRACT_CHANNEL_EXPORT];
+  const loggerContractChannelPrice* gas = &prices->channel[LOGGER_CONTRACT_CHANNEL_GAS];
   double importWh = (deltaEdT1Wh + deltaEdT2Wh) * frac;
   double exportWh = (deltaErT1Wh + deltaErT2Wh) * frac;
   double gasMilliM3 = deltaGasMilliM3 * frac;
+  double importEuro = 0.0;
+  double exportEuro = 0.0;
+  double gasEuro = 0.0;
+  uint8_t flags = 0u;
 
-  double importEuro = ((deltaEdT1Wh * frac) / 1000.0) * source->rateT1Import +
-                      ((deltaEdT2Wh * frac) / 1000.0) * source->rateT2Import;
-  double exportEuro = ((deltaErT1Wh * frac) / 1000.0) * source->rateT1Export +
-                      ((deltaErT2Wh * frac) / 1000.0) * source->rateT2Export;
-  double gasEuro = ((deltaGasMilliM3 * frac) / 1000.0) * source->rateGas;
+  addAmount(used, 0, (deltaEdT1Wh * frac) / 1000.0, &importEuro, &estimated, &flags);
+  addAmount(used, 1, (deltaEdT2Wh * frac) / 1000.0, &importEuro, &estimated, &flags);
+  addAmount(returned, 0, (deltaErT1Wh * frac) / 1000.0, &exportEuro, &estimated, &flags);
+  addAmount(returned, 1, (deltaErT2Wh * frac) / 1000.0, &exportEuro, &estimated, &flags);
+  addAmount(gas, 0, gasMilliM3 / 1000.0, &gasEuro, &estimated, &flags);
 
   addPricedSlice(fromUnix, toUnix, importEuro, exportEuro, gasEuro, importWh, exportWh, gasMilliM3,
-                 estimated);
+                 estimated, flags);
 }
 
 //-- --------------------------------------------------------------------------
@@ -1059,14 +1339,14 @@ static void priceSlice(uint64_t fromUnix, uint64_t toUnix, double frac, double d
 //-- --------------------------------------------------------------------------
 
 //-- Prices one validated channel delta over the gap it grew in: the gap
-//-- splits at every local hour boundary (the day and month boundaries
-//-- travel with them). Each slice prices with the Tariffs-group live
-//-- prices and fans out to the three buckets, and a gap the slice bound
-//-- cannot walk prices its remainder as one estimated slice. The energies
+//-- splits at every local hour boundary (the day and month boundaries travel
+//-- with them), contract price boundary and dynamic interval edge. A gap that
+//-- crosses a price boundary is an estimate. Past the slice bounds only the
+//-- contract boundaries still split, without the dynamic feed. The energies
 //-- stay whole: the split only decides each slice's share.
 static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, double deltaEdT2Wh,
                      double deltaErT1Wh, double deltaErT2Wh, double deltaGasMilliM3,
-                     const PriceSource* source)
+                     bool dynamicEnabled)
 {
   if ((toUnix <= fromUnix) || (fromUnix < PRICING_CLOCK_FLOOR))
   {
@@ -1076,38 +1356,45 @@ static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, dou
   uint64_t gapSec = toUnix - fromUnix;
   bool estimated = (gapSec > PRICING_ESTIMATED_GAP_SEC);
   uint32_t sliceCount = 0u;
+  uint32_t hourCount = 0u;
   uint64_t cursor = fromUnix;
 
-  while ((cursor < toUnix) && (sliceCount < PRICING_MAX_SLICES_PER_FEED))
+  while (cursor < toUnix)
   {
-    uint64_t sliceEnd = toUnix;
-    uint64_t hourBoundary = nextLocalHourBoundary(cursor);
+    bool bounded =
+        (sliceCount < PRICING_MAX_SLICES_PER_FEED) && (hourCount < PRICING_MAX_HOURS_PER_FEED);
+    loggerContractPrices prices;
+    int64_t edge = INT64_MAX;
 
-    if ((hourBoundary > cursor) && (hourBoundary < sliceEnd))
+    resolveAt(cursor, toUnix, dynamicEnabled && bounded, &prices, &edge);
+
+    uint64_t sliceEnd = toUnix;
+
+    if ((edge > (int64_t)cursor) && (edge < (int64_t)toUnix))
     {
-      sliceEnd = hourBoundary;
+      sliceEnd = (uint64_t)edge;
+      //-- The first edge of the walk is the earliest one in the gap.
+      estimated = true;
     }
 
-    uint64_t sliceSec = sliceEnd - cursor;
-    double frac = (double)sliceSec / (double)gapSec;
+    if (bounded)
+    {
+      uint64_t hourBoundary = nextLocalHourBoundary(cursor);
+
+      if ((hourBoundary > cursor) && (hourBoundary <= sliceEnd))
+      {
+        sliceEnd = hourBoundary;
+        hourCount++;
+      }
+    }
+
+    double frac = (double)(sliceEnd - cursor) / (double)gapSec;
 
     priceSlice(cursor, sliceEnd, frac, deltaEdT1Wh, deltaEdT2Wh, deltaErT1Wh, deltaErT2Wh,
-               deltaGasMilliM3, source, estimated);
+               deltaGasMilliM3, &prices, estimated || !bounded);
 
     cursor = sliceEnd;
     sliceCount++;
-  }
-
-  //-- The slice bound was reached with gap left: the remainder prices as one
-  //-- slice over its own elapsed share, flagged estimated (its exact spread
-  //-- inside the remainder is unknown).
-  if ((sliceCount >= PRICING_MAX_SLICES_PER_FEED) && (cursor < toUnix))
-  {
-    uint64_t sliceSec = toUnix - cursor;
-    double frac = (double)sliceSec / (double)gapSec;
-
-    priceSlice(cursor, toUnix, frac, deltaEdT1Wh, deltaEdT2Wh, deltaErT1Wh, deltaErT2Wh,
-               deltaGasMilliM3, source, true);
   }
 }
 
@@ -1192,7 +1479,7 @@ static bool channelDelta(PricingChannel* channel, bool hasReading, int64_t value
 //-- the activation state (the revision in effect and the watermark the
 //-- pricing has caught up to) when the clock is usable. A rejected file
 //-- leaves the previously installed model standing (the load reports the
-//-- reason through the log), and no file keeps the legacy path entirely.
+//-- reason through the log); without a model only the dynamic feed prices.
 //-- Returns true when a model is installed.
 static bool loadAndInstallContract(int64_t hintUnix)
 {
@@ -1340,8 +1627,7 @@ static void processReading(const loggerTelegramReading* reading)
   storeLocked = locked;
   ensureAuxLoaded();
 
-  PriceSource source;
-  bool haveSource = loadPriceSource(&source);
+  bool dynamicEnabled = dynamicTariffsEnabled();
 
   if (!reading->hasTime || (reading->timeUnix < PRICING_CLOCK_FLOOR))
   {
@@ -1386,8 +1672,6 @@ static void processReading(const loggerTelegramReading* reading)
     finishReading();
     return;
   }
-
-  auxFinaliseEnded(reading->timeUnix);
 
   int64_t deltaEdT1 = 0;
   int64_t deltaEdT2 = 0;
@@ -1461,18 +1745,49 @@ static void processReading(const loggerTelegramReading* reading)
     fromGas = from;
   }
 
-  if (haveSource && anyEd)
+  if (anyEd)
   {
     priceGap(fromEd, reading->timeUnix, (double)deltaEdT1, (double)deltaEdT2, (double)deltaErT1,
-             (double)deltaErT2, 0.0, &source);
+             (double)deltaErT2, 0.0, dynamicEnabled);
   }
 
-  if (haveSource && anyGas)
+  if (anyGas)
   {
-    priceGap(fromGas, gasTime, 0.0, 0.0, 0.0, 0.0, (double)deltaGas, &source);
+    priceGap(fromGas, gasTime, 0.0, 0.0, 0.0, 0.0, (double)deltaGas, dynamicEnabled);
   }
 
   finishReading();
+}
+
+//-- Brings the fixed-cost accrual up to the current time.
+static void accrueNow(void)
+{
+  if ((pricingMutex == NULL) || !loggerStoreAmendLock())
+  {
+    return;
+  }
+
+  xSemaphoreTake(pricingMutex, portMAX_DELAY);
+  advanceFixedCosts((uint64_t)time(NULL));
+  xSemaphoreGive(pricingMutex);
+  loggerStoreAmendUnlock();
+}
+
+static void saveFixedState(void)
+{
+  if (pricingMutex == NULL)
+  {
+    return;
+  }
+
+  xSemaphoreTake(pricingMutex, portMAX_DELAY);
+
+  if (fixedActive)
+  {
+    fixedSave();
+  }
+
+  xSemaphoreGive(pricingMutex);
 }
 
 //-- Prices every queued reading, on the calling (store) task, so the store
@@ -1484,6 +1799,14 @@ void loggerTariffsPricingDrain(void)
   {
     return;
   }
+
+  //-- The fixed costs accrue without telegrams too.
+  if (time(NULL) >= (time_t)PRICING_CLOCK_FLOOR)
+  {
+    tryLoadContract((int64_t)time(NULL));
+  }
+
+  accrueNow();
 
   for (;;)
   {
@@ -1512,6 +1835,9 @@ void loggerTariffsPricingDrain(void)
   if (contractReloadRequested)
   {
     contractReloadRequested = false;
+    //-- What the old contract accrued is settled and saved before the swap.
+    accrueNow();
+    saveFixedState();
     reloadContractModel();
   }
 
@@ -1572,11 +1898,10 @@ bool loggerTariffsPricingGetOpenBucket(loggerMeterRing_t ring, uint64_t key,
 
   *out = state->open;
 
-  //-- The open period's auxiliary record refreshed in RAM: the accrual
-  //-- re-computed over [start, now) and the coverage so far. The file write
+  //-- The open period's auxiliary record refreshed in RAM. The file write
   //-- waits for the period close (at most hourly), so a reboot inside an
   //-- open period resumes the coverage from its last closed state.
-  auxUpdateOpen(ring, &state->open, (uint64_t)time(NULL));
+  auxUpdateOpen(ring, &state->open);
 
   xSemaphoreGive(pricingMutex);
   return true;

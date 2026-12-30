@@ -2542,32 +2542,21 @@ static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, co
                 newer->tariffAmountImportEuro, newer->tariffAmountExportEuro,
                 newer->tariffAmountGasEuro, newer->networkCostsEuro);
 
-    //-- The auxiliary record of the period (when the layer holds one): its
-    //-- recurring charge accrual replaces the legacy network amount in the
-    //-- all-in total (the contract's charges already carry the migrated
-    //-- network fee — counting both would double it), and the coverage, the
-    //-- estimated flag and the currency ride along as the backwards-
-    //-- compatible quality metadata.
+    //-- The auxiliary record of the period (when the layer holds one): the
+    //-- coverage, the price flags and the currency.
     loggerPricingAuxRecord aux;
     bool haveAux = loggerTariffsPricingGetAux(ring, collect->keys[index - 1u], &aux);
 
-    //-- Records written before the contract flag existed show a contract by
-    //-- a non-zero accrual.
-    bool fromContract = haveAux && (((aux.flags & LOGGER_PRICING_AUX_CONTRACT) != 0u) ||
-                                    (aux.chargeAccrualEuro != 0.0f));
-
-    double allInEuro =
-        (double)newer->tariffAmountImportEuro - (double)newer->tariffAmountExportEuro +
-        (double)newer->tariffAmountGasEuro +
-        (fromContract ? (double)aux.chargeAccrualEuro : (double)newer->networkCostsEuro);
+    //-- The stored nc is the only fixed-cost amount.
+    double allInEuro = (double)newer->tariffAmountImportEuro -
+                       (double)newer->tariffAmountExportEuro + (double)newer->tariffAmountGasEuro +
+                       (double)newer->networkCostsEuro;
 
     //-- The all-in amount and the derived rates: the effective import rate
     //-- (Import ÷ gross import kWh) and the all-in electricity rate (the
     //-- all-in amount ÷ gross import kWh), both null at zero import; the
     //-- effective gas price (Gas ÷ m³) at positive gas use. The all-in
-    //-- total follows the contract formula: Import − Export + Gas + the
-    //-- grid/fixed/adjustment line (the charge accrual under a contract,
-    //-- the legacy network amount without one).
+    //-- total is Import − Export + Gas + fixed costs.
     sbAppendFmt(sb, ",\"allin\":%.5f", allInEuro);
 
     if (usedKwh > 0.0f)
@@ -2593,6 +2582,9 @@ static void appendPeriodGraphFrame(stringBuilder* sb, loggerMeterRing_t ring, co
     {
       sbAppendFmt(sb, ",\"cov\":%" PRIu32 ",\"est\":%s", aux.coveredSec,
                   (aux.flags & 1u) ? "true" : "false");
+      sbAppendFmt(sb, ",\"unpriced\":%s,\"dyn\":%s",
+                  ((aux.flags & LOGGER_PRICING_AUX_UNPRICED) != 0u) ? "true" : "false",
+                  ((aux.flags & LOGGER_PRICING_AUX_DYNAMIC) != 0u) ? "true" : "false");
 
       if (aux.currency[0] != '\0')
       {
@@ -3834,6 +3826,56 @@ static bool tariffBucketVisitor(const loggerTariffBucket* bucket, void* userData
   return true;
 }
 
+//-- The effective prices of this moment with source, revision and coverage,
+//-- from the same resolver the pricing engine uses.
+static void appendEffectivePrices(stringBuilder* sb)
+{
+  static const char* const names[LOGGER_CONTRACT_CHANNEL_COUNT] = {"import", "export", "gas"};
+  static const char* const sources[] = {"unavailable", "contract", "dynamic"};
+  loggerContractPrices prices;
+  bool fixedConfigured = false;
+
+  if (!loggerTariffsPricingResolveNow(&prices, &fixedConfigured))
+  {
+    sbAppend(sb, ",\"effective\":null");
+    return;
+  }
+
+  sbAppend(sb, ",\"effective\":{\"revision\":");
+  sbAppendJsonString(sb, prices.revisionId);
+  sbAppend(sb, ",\"currency\":");
+  sbAppendJsonString(sb, prices.currency);
+  sbAppendFmt(sb, ",\"fixedCostsConfigured\":%s", fixedConfigured ? "true" : "false");
+
+  for (int channel = 0; channel < LOGGER_CONTRACT_CHANNEL_COUNT; channel++)
+  {
+    const loggerContractChannelPrice* price = &prices.channel[channel];
+
+    //-- Index 0 is register T1, 1 is T2; gas fills both alike.
+    sbAppendFmt(sb, ",\"%s\":{\"price\":[", names[channel]);
+
+    for (int index = 0; index < 2; index++)
+    {
+      if (price->source[index] == LOGGER_CONTRACT_PRICE_UNAVAILABLE)
+      {
+        sbAppendFmt(sb, "%snull", (index > 0) ? "," : "");
+      }
+      else
+      {
+        sbAppendFmt(sb, "%s%.6f", (index > 0) ? "," : "", price->price[index]);
+      }
+    }
+
+    sbAppendFmt(sb, "],\"source\":[\"%s\",\"%s\"]", sources[price->source[0]],
+                sources[price->source[1]]);
+    sbAppendFmt(sb, ",\"fallback\":%s,\"estimated\":%s,\"rejected\":%s}",
+                price->dynamicFallback ? "true" : "false", price->estimated ? "true" : "false",
+                price->dynamicRejected ? "true" : "false");
+  }
+
+  sbAppend(sb, "}");
+}
+
 static esp_err_t handleTariffsCurrentGet(httpd_req_t* req)
 {
   char topic[LOGGER_TARIFF_TOPIC_MAX];
@@ -3844,7 +3886,7 @@ static esp_err_t handleTariffsCurrentGet(httpd_req_t* req)
   loggerTariffInterval active;
   bool available = clockSynced && loggerTariffsActiveInterval(now, &active);
 
-  char buffer[1024];
+  char buffer[1792];
   stringBuilder sb;
   sbInit(&sb, buffer, sizeof buffer);
 
@@ -3901,6 +3943,7 @@ static esp_err_t handleTariffsCurrentGet(httpd_req_t* req)
     }
   }
 
+  appendEffectivePrices(&sb);
   sbAppend(&sb, "}");
 
   if (sb.overflow)

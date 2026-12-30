@@ -1,9 +1,9 @@
 # Contract-based pricing (issue #187): design note
 
-Buildnumber: 1 - Last update-date: 2026-12-30
+Buildnumber: 2 - Last update-date: 2026-12-30
 
 `energyContract.ini` becomes the only source of baseline prices and recurring
-costs. The work is split in five steps; only step 1 is implemented.
+costs. The work is split in five steps; steps 1 and 2 are implemented.
 
 ## 1. The resolver (step 1, done)
 
@@ -94,6 +94,37 @@ model is larger and must stay in PSRAM, never on a stack.
 
 **Ring record layouts do not change** (`ti`, `te`, `tg`, `nc` hold the
 amounts), so no ring migration and no rebuild.
+
+### As built (step 2, done)
+
+- `pricing.aux` keeps version and layout; new flags 16 (unpriced) and 32
+  (dynamic used). `chargeAccrualEuro` is written as 0.
+- `fixed.state` holds the open periods' accrued amount (double) and watermark,
+  saved at period closes. A row's `nc` is written from it, so rewriting it
+  cannot count twice. After a reboot, at most one hour is accrued again with the
+  contract then installed.
+- The contract takes over `nc` once it configures a recurring charge in the
+  current month. An open row holding the prorated network setting keeps its
+  elapsed share. Until then the setting still supplies `nc`.
+- Past 64 hours or 512 slices in one gap, only contract boundaries still split
+  and the dynamic feed is ignored (estimated).
+
+### Open for step 3
+
+**Do not release step 2 without step 3.**
+
+- A device **without** a contract has no energy prices except the dynamic feed:
+  periods are flagged unpriced and get no money. Migration must install the
+  contract.
+- A device **with** an audit-only contract is now priced by it. Step 3 must put
+  the live rates and network amount in force and require acceptance of the
+  imported revisions.
+- `fixed.state` may already exist on such a device: the contract then owns
+  `nc`, and a month without charges accrues 0.
+- Still present and to be retired: the five price settings, the network amount,
+  schedule promotion, `loggerContractSeedFromLegacy()`, and the Settings and
+  contract-help texts saying the live prices price the records.
+- Step 4: the SPA does not yet show `unpriced`, `dyn` or `effective`.
 
 ## 3. Migration (step 3)
 

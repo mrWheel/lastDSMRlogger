@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.5.7";
+static const char* PROG_VERSION = "v1.5.8";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1669,48 +1669,49 @@ void bootCountZero(void)
   LOGGER_LOGI(tag, "boot counter zeroed by the console");
 }
 
-//-- Tariff price provider of the phase power price boxes: answers with the
-//-- prices that value the energy at this very moment — the dynamic table's
-//-- prices while the dynamic tariffs switch is on and the table covers this
-//-- instant, otherwise the manual price of the tariff the meter's indicator
-//-- names (indicator 0 prices like tariff 1) — exactly the rule the meter
-//-- store calculator follows. The board never depends on the tariff or
-//-- settings components itself, so the application wires them together here.
-static void tftTariffPrices(uint8_t tariffIndicator, float* importPricePerKwh,
-                            float* exportPricePerKwh, char* currencyOut, size_t currencySize)
+//-- Tariff price provider of the phase power price boxes: the effective
+//-- prices of this moment, NAN for an unavailable one. The board never
+//-- depends on the tariff components, so the application wires them together.
+static uint8_t tftTariffPrices(uint8_t tariffIndicator, float* importPricePerKwh,
+                               float* exportPricePerKwh, char* currencyOut, size_t currencySize)
 {
-  loggerSettingsConfig settings;
-  bool haveSettings = (loggerSettingsLoad(&settings) == ESP_OK);
-  bool tariff2Active = (tariffIndicator == 2u);
+  loggerContractPrices prices;
+  int tariff = (tariffIndicator == 2u) ? 1 : 0;
+  uint8_t dynamic = 0u;
 
-  *importPricePerKwh = haveSettings ? (tariff2Active ? settings.tariff2ImportPricePerKwh
-                                                     : settings.tariff1ImportPricePerKwh)
-                                    : 0.0f;
-  *exportPricePerKwh = haveSettings ? (tariff2Active ? settings.tariff2ExportPricePerKwh
-                                                     : settings.tariff1ExportPricePerKwh)
-                                    : 0.0f;
+  *importPricePerKwh = NAN;
+  *exportPricePerKwh = NAN;
 
-  if (haveSettings && settings.dynamicTariffsEnabled)
+  if (!loggerTariffsPricingResolveNow(&prices, NULL))
   {
-    loggerTariffInterval active;
-
-    //-- Also false while the clock is not synchronised: then the manual
-    //-- prices stand.
-    if (loggerTariffsActiveInterval(time(NULL), &active))
-    {
-      if (active.hasImport)
-      {
-        *importPricePerKwh = active.importPricePerKwh;
-      }
-
-      if (active.hasExport)
-      {
-        *exportPricePerKwh = active.exportPricePerKwh;
-      }
-    }
+    return 0u;
   }
 
-  snprintf(currencyOut, currencySize, "%s", loggerTariffsCurrency());
+  const loggerContractChannelPrice* used = &prices.channel[LOGGER_CONTRACT_CHANNEL_IMPORT];
+  const loggerContractChannelPrice* returned = &prices.channel[LOGGER_CONTRACT_CHANNEL_EXPORT];
+
+  if (used->source[tariff] != LOGGER_CONTRACT_PRICE_UNAVAILABLE)
+  {
+    *importPricePerKwh = (float)used->price[tariff];
+  }
+
+  if (returned->source[tariff] != LOGGER_CONTRACT_PRICE_UNAVAILABLE)
+  {
+    *exportPricePerKwh = (float)returned->price[tariff];
+  }
+
+  if (used->source[tariff] == LOGGER_CONTRACT_PRICE_DYNAMIC)
+  {
+    dynamic |= LOGGER_BOARD_PRICE_IMPORT_DYNAMIC;
+  }
+
+  if (returned->source[tariff] == LOGGER_CONTRACT_PRICE_DYNAMIC)
+  {
+    dynamic |= LOGGER_BOARD_PRICE_EXPORT_DYNAMIC;
+  }
+
+  snprintf(currencyOut, currencySize, "%s", prices.currency);
+  return dynamic;
 }
 
 //-- Device facts provider of the SYSTEM INFO (Device) screen: the effective
@@ -2056,6 +2057,8 @@ void app_main(void)
           .getOpenPeriod = loggerTariffsPricingGetOpenBucket,
           .consumeOpenPeriod = loggerTariffsPricingConsumeOpenBucket,
           .discardOpenAmount = loggerTariffsPricingDiscardOpenAmount,
+          .getOpenFixedCosts = loggerTariffsPricingGetOpenFixedCosts,
+          .periodFixedCosts = loggerTariffsPricingPeriodFixedCosts,
       };
 
       loggerReceiverSetReadingHook(loggerTariffsPricingFeedReading);

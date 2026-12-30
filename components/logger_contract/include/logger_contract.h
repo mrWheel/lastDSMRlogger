@@ -25,8 +25,8 @@
 //--
 //-- The activation state (the active revision, the activation watermark and
 //-- the recovery state) lives beside the file in a small checksummed
-//-- contract.state file on the same volume. Legacy NVS tariff settings stay
-//-- the pricing source while no contract file is installed.
+//-- contract.state file on the same volume. Without a contract file only the
+//-- dynamic feed prices.
 //-- ==========================================================================
 
 #ifndef LOGGER_CONTRACT_H
