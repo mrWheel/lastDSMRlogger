@@ -976,6 +976,12 @@ esp_err_t loggerSettingsExportToFile(const char* absolutePath, uint32_t* outFiel
     return result;
   }
 
+  //-- Dot files are never put on the volume.
+  if (strstr(absolutePath, "/.") != NULL)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
   FILE* file = fopen(absolutePath, "wb");
 
   if (file == NULL)

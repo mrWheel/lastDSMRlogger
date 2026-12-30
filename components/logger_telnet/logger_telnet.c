@@ -2272,6 +2272,13 @@ static bool answerFsOldName(int fd, const char* name)
 //-- confirmation. True when the confirmation question is now open.
 static bool answerFsNewName(int fd, const char* name)
 {
+  //-- Dot files are never put on the volume.
+  if ((name[0] == '.') || (strstr(name, "/.") != NULL))
+  {
+    telnetPrintf(fd, "a name starting with a dot is not allowed\r\n");
+    return false;
+  }
+
   if (telnetFileExists(name))
   {
     telnetPrintf(fd, "a file named '%s' already exists on the volume\r\n", name);
