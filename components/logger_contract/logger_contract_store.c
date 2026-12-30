@@ -465,6 +465,12 @@ int loggerContractWrite(const loggerContract* contract, char* out, size_t outSiz
     }
 
     appendIdList(&writer, "chargeIds", revision->chargeIds, revision->chargeCount);
+
+    if (revision->removed)
+    {
+      appendText(&writer, "removed = true\r\n");
+    }
+
     appendUnknowns(&writer, contract, sectionName, consumed);
     appendText(&writer, "\r\n");
   }
@@ -682,7 +688,13 @@ int loggerContractWrite(const loggerContract* contract, char* out, size_t outSiz
       appendNumber(&writer, "amount", charge->amount);
     }
 
-    appendFormat(&writer, "unit = %s\r\n", writerUnitNames[charge->unit]);
+    //-- A recurring amount has no quantity unit.
+    if ((charge->basis == LOGGER_CONTRACT_CHARGE_UNIT) ||
+        (charge->unit != LOGGER_CONTRACT_UNIT_KWH))
+    {
+      appendFormat(&writer, "unit = %s\r\n", writerUnitNames[charge->unit]);
+    }
+
     appendFormat(&writer, "period = %s\r\n", writerPeriodNames[charge->period]);
     appendFormat(&writer, "proration = %s\r\n", writerProrationNames[charge->proration]);
 

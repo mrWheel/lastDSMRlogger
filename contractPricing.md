@@ -1,9 +1,9 @@
 # Contract-based pricing (issue #187): design note
 
-Buildnumber: 3 - Last update-date: 2026-12-30
+Buildnumber: 4 - Last update-date: 2026-12-30
 
 `energyContract.ini` becomes the only source of baseline prices and recurring
-costs. The work is split in five steps; steps 1 to 3 are implemented.
+costs. The work is split in five steps; steps 1 to 4 are implemented.
 
 ## 1. The resolver (step 1, done)
 
@@ -138,25 +138,28 @@ load with a usable clock, until the NVS key `priceMigr` is set.
 - A period for which the contract lists no recurring charge keeps the `nc` of
   its row; it is not written as zero.
 
-## 4. Costs, API and revision editor (step 4)
+## 4. Costs, API and revision editor (step 4, done)
 
-- `allin` = stored `ti - te + tg + nc` is in place. Keep
-  `monthsPrecedingAverage()`.
-- Show `unpriced`, `dyn` and `effective` in the SPA; consider renaming Netw.
-  to Fixed Costs.
-- Editor: copy-on-write for shared plans, registers, rates and charges; keep
-  advanced and unknown entries; keep the stale-generation check. It replaces
-  the basic setup, which today refuses to save over charges or several
-  revisions, so prices can only be changed by accepting an imported document
-  or through `POST /api/v3/contract`.
-- Delete (backend enforced): historical only, effective end at least one
-  calendar year ago, clock synchronised.
-- Coverage tombstone: the deleted `[Revision.<id>]` keeps only `effectiveFrom`
-  (no plans, no `chargeIds`). The resolver then reports unavailable for that
-  interval and the previous revision does not stretch over it. No schema
-  change. Adjacent tombstones merge; a deleted first revision is simply removed.
-  Then drop definitions nothing references. A tombstone uses one of the eight
-  revision slots.
+- `allin` = stored `ti - te + tg + nc`; the UI calls `nc` Fixed costs and
+  marks unpriced and dynamic periods. Total may differ from the sum of the
+  rounded columns by one or two cents. A month without any amount is left
+  out of the average, which is then marked incomplete.
+- Editor: the SPA edits the INI (`app.js`, "contract document model").
+  Shared plans, registers, rates and charges are copied before a change;
+  unknown entries are kept (comments are not: the device rewrites the file).
+- VAT: the engine adds it to a rate only for `priceBasis = retail` with
+  `taxTreatment = add`, to a charge for `taxTreatment = add`. The editor
+  writes exactly those, or `finalGross`/`gross`.
+- `POST /api/v3/contract` refuses a document that drops a revision; an
+  import confirms that with `?replace=1`.
+- `POST /api/v3/contract/delete?revision=&generation=`
+  (`logger_contract_edit.c`): effective end at least one calendar year ago,
+  clock synchronised.
+- Coverage tombstone: `[Revision.<id>]` with `effectiveFrom` and
+  `removed = true`. Adjacent tombstones merge; a deleted first revision is
+  removed. A tombstone uses one of the eight revision slots.
+- Help: a volume copy equal to a text shipped by earlier firmware no longer
+  overrides the built-in one; `storageImage/` no longer carries help files.
 
 ## 5. Documentation and device test (step 5)
 

@@ -1,0 +1,341 @@
+//-- ==========================================================================
+//-- lastDSMRlogger - P1 smart meter logger
+//-- File: logger_contract_edit.c - revision retention and removal
+//-- Date: 2026-12-30 · Build: 1
+//--
+//-- The backend rules of issue #187, section 6. Pure functions on a model: no
+//-- clock, no files, no locking. The caller saves the changed model, which is
+//-- atomic, so a refused or failed removal leaves the document as it was.
+//-- ==========================================================================
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "logger_contract.h"
+
+//-- A clock before this was never set.
+#define EDIT_CLOCK_FLOOR 1600000000LL
+
+static int64_t revisionStart(const loggerContractRevision* revision)
+{
+  return revision->hasEffectiveFrom ? revision->effectiveFromUnix : 0;
+}
+
+static int findRevision(const loggerContract* contract, const char* id)
+{
+  for (int index = 0; index < contract->revisionCount; index++)
+  {
+    if (strcmp(contract->revisions[index].id, id) == 0)
+    {
+      return index;
+    }
+  }
+
+  return -1;
+}
+
+//-- The revision before (direction -1) or after (+1) one in time, -1 when none.
+static int neighbourRevision(const loggerContract* contract, int index, int direction)
+{
+  const int64_t from = revisionStart(&contract->revisions[index]);
+  int best = -1;
+
+  for (int other = 0; other < contract->revisionCount; other++)
+  {
+    const int64_t start = revisionStart(&contract->revisions[other]);
+
+    if (((direction > 0) ? (start > from) : (start < from)) &&
+        ((best < 0) || ((direction > 0) ? (start < revisionStart(&contract->revisions[best]))
+                                        : (start > revisionStart(&contract->revisions[best])))))
+    {
+      best = other;
+    }
+  }
+
+  return best;
+}
+
+bool loggerContractRevisionDeletable(const loggerContract* contract, const char* id,
+                                     int64_t nowUnix)
+{
+  if ((contract == NULL) || (id == NULL) || (nowUnix < EDIT_CLOCK_FLOOR))
+  {
+    return false;
+  }
+
+  const int index = findRevision(contract, id);
+
+  if ((index < 0) || contract->revisions[index].removed)
+  {
+    return false;
+  }
+
+  const int next = neighbourRevision(contract, index, 1);
+
+  if (next < 0)
+  {
+    return false;
+  }
+
+  //-- One full calendar year after the effective end, in local time.
+  time_t end = (time_t)revisionStart(&contract->revisions[next]);
+  struct tm parts;
+  localtime_r(&end, &parts);
+  parts.tm_year += 1;
+  parts.tm_isdst = -1;
+
+  return (int64_t)mktime(&parts) <= nowUnix;
+}
+
+//-- --------------------------------------------------------------------------
+//-- Orphaned definitions
+//-- --------------------------------------------------------------------------
+
+static bool listHas(const char (*list)[LOGGER_CONTRACT_ID_MAX], uint8_t count, const char* id)
+{
+  for (uint8_t index = 0; index < count; index++)
+  {
+    if (strcmp(list[index], id) == 0)
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+static bool revisionUsesPlan(const loggerContractRevision* revision, const char* id)
+{
+  return (strcmp(revision->importPlan, id) == 0) || (strcmp(revision->exportPlan, id) == 0) ||
+         (strcmp(revision->gasPlan, id) == 0);
+}
+
+//-- The entries preserved under a removed section go with it: written alone they
+//-- would form an empty definition.
+static void dropUnknown(loggerContract* contract, const char* type, const char* id)
+{
+  char section[LOGGER_CONTRACT_ID_MAX + 12];
+  snprintf(section, sizeof section, "%s.%s", type, id);
+  uint8_t kept = 0u;
+
+  for (uint8_t index = 0; index < contract->unknownCount; index++)
+  {
+    if (strcmp(contract->unknown[index].section, section) != 0)
+    {
+      contract->unknown[kept++] = contract->unknown[index];
+    }
+  }
+
+  contract->unknownCount = kept;
+}
+
+//-- Removes the marked entries of one definition array, keeping the order.
+#define SWEEP(array, count, mask, type)                                                            \
+  do                                                                                               \
+  {                                                                                                \
+    uint8_t kept = 0u;                                                                             \
+                                                                                                   \
+    for (uint8_t index = 0; index < contract->count; index++)                                      \
+    {                                                                                              \
+      if ((mask) & ((uint64_t)1u << index))                                                        \
+      {                                                                                            \
+        dropUnknown(contract, type, contract->array[index].id);                                    \
+      }                                                                                            \
+      else                                                                                         \
+      {                                                                                            \
+        contract->array[kept++] = contract->array[index];                                          \
+      }                                                                                            \
+    }                                                                                              \
+                                                                                                   \
+    contract->count = kept;                                                                        \
+  } while (0)
+
+//-- Drops what only the released revision reached: plans, then their register
+//-- maps, schedules and rates, and its charges. Definitions something else
+//-- still references stay, as do ones that were unused before.
+static void sweepReleased(loggerContract* contract, const loggerContractRevision* released)
+{
+  uint64_t planMask = 0u;
+  uint64_t registerMask = 0u;
+  uint64_t scheduleMask = 0u;
+  uint64_t rateMask = 0u;
+  uint64_t chargeMask = 0u;
+
+  for (uint8_t plan = 0; plan < contract->planCount; plan++)
+  {
+    bool used = !revisionUsesPlan(released, contract->plans[plan].id);
+
+    for (uint8_t index = 0; index < contract->revisionCount; index++)
+    {
+      used = used || revisionUsesPlan(&contract->revisions[index], contract->plans[plan].id);
+    }
+
+    planMask |= used ? 0u : ((uint64_t)1u << plan);
+  }
+
+  for (uint8_t item = 0; item < contract->registerCount; item++)
+  {
+    const char* id = contract->registers[item].id;
+    bool gone = false;
+    bool kept = false;
+
+    for (uint8_t plan = 0; plan < contract->planCount; plan++)
+    {
+      const loggerContractPlan* entry = &contract->plans[plan];
+
+      if (listHas(entry->registerIds, entry->registerCount, id))
+      {
+        ((planMask >> plan) & 1u) ? (gone = true) : (kept = true);
+      }
+    }
+
+    registerMask |= (gone && !kept) ? ((uint64_t)1u << item) : 0u;
+  }
+
+  for (uint8_t item = 0; item < contract->scheduleCount; item++)
+  {
+    const char* id = contract->schedules[item].id;
+    bool gone = false;
+    bool kept = false;
+
+    for (uint8_t plan = 0; plan < contract->planCount; plan++)
+    {
+      const loggerContractPlan* entry = &contract->plans[plan];
+
+      if (listHas(entry->scheduleIds, entry->scheduleCount, id))
+      {
+        ((planMask >> plan) & 1u) ? (gone = true) : (kept = true);
+      }
+    }
+
+    scheduleMask |= (gone && !kept) ? ((uint64_t)1u << item) : 0u;
+  }
+
+  for (uint8_t item = 0; item < contract->rateCount; item++)
+  {
+    const char* id = contract->rates[item].id;
+    bool gone = false;
+    bool kept = false;
+
+    for (uint8_t plan = 0; plan < contract->planCount; plan++)
+    {
+      if (strcmp(contract->plans[plan].rateId, id) == 0)
+      {
+        ((planMask >> plan) & 1u) ? (gone = true) : (kept = true);
+      }
+    }
+
+    for (uint8_t index = 0; index < contract->registerCount; index++)
+    {
+      if (strcmp(contract->registers[index].rateId, id) == 0)
+      {
+        ((registerMask >> index) & 1u) ? (gone = true) : (kept = true);
+      }
+    }
+
+    for (uint8_t index = 0; index < contract->scheduleCount; index++)
+    {
+      if (strcmp(contract->schedules[index].rateId, id) == 0)
+      {
+        ((scheduleMask >> index) & 1u) ? (gone = true) : (kept = true);
+      }
+    }
+
+    rateMask |= (gone && !kept) ? ((uint64_t)1u << item) : 0u;
+  }
+
+  for (uint8_t item = 0; item < contract->chargeCount; item++)
+  {
+    const char* id = contract->charges[item].id;
+    bool used = !listHas(released->chargeIds, released->chargeCount, id);
+
+    for (uint8_t index = 0; index < contract->revisionCount; index++)
+    {
+      used = used || listHas(contract->revisions[index].chargeIds,
+                             contract->revisions[index].chargeCount, id);
+    }
+
+    chargeMask |= used ? 0u : ((uint64_t)1u << item);
+  }
+
+  SWEEP(plans, planCount, planMask, "Plan");
+  SWEEP(registers, registerCount, registerMask, "Register");
+  SWEEP(schedules, scheduleCount, scheduleMask, "Schedule");
+  SWEEP(rates, rateCount, rateMask, "Rate");
+  SWEEP(charges, chargeCount, chargeMask, "Charge");
+}
+
+static void dropRevision(loggerContract* contract, int index)
+{
+  dropUnknown(contract, "Revision", contract->revisions[index].id);
+  memmove(&contract->revisions[index], &contract->revisions[index + 1],
+          (size_t)(contract->revisionCount - index - 1) * sizeof contract->revisions[0]);
+  contract->revisionCount--;
+}
+
+esp_err_t loggerContractDeleteRevision(loggerContract* contract, const char* id, int64_t nowUnix)
+{
+  if ((contract == NULL) || (id == NULL))
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  int index = findRevision(contract, id);
+
+  if (index < 0)
+  {
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  if (!loggerContractRevisionDeletable(contract, id, nowUnix))
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  //-- The revision becomes a coverage tombstone: its start stays, so the one
+  //-- before it does not stretch over the removed interval.
+  loggerContractRevision released = contract->revisions[index];
+  loggerContractRevision* tombstone = &contract->revisions[index];
+  tombstone->importPlan[0] = '\0';
+  tombstone->exportPlan[0] = '\0';
+  tombstone->gasPlan[0] = '\0';
+  memset(tombstone->chargeIds, 0, sizeof tombstone->chargeIds);
+  tombstone->chargeCount = 0u;
+  tombstone->removed = true;
+  dropUnknown(contract, "Revision", released.id);
+  sweepReleased(contract, &released);
+
+  //-- Adjacent tombstones are one interval.
+  const int next = neighbourRevision(contract, index, 1);
+
+  if ((next >= 0) && contract->revisions[next].removed)
+  {
+    dropRevision(contract, next);
+    index -= (next < index) ? 1 : 0;
+  }
+
+  const int previous = neighbourRevision(contract, index, -1);
+
+  //-- Nothing precedes the first revision, so nothing can stretch over it.
+  if ((previous < 0) || contract->revisions[previous].removed)
+  {
+    dropRevision(contract, index);
+  }
+
+  return ESP_OK;
+}
+
+const char* loggerContractMissingRevision(const loggerContract* installed,
+                                          const loggerContract* candidate)
+{
+  for (uint8_t index = 0; index < installed->revisionCount; index++)
+  {
+    if (findRevision(candidate, installed->revisions[index].id) < 0)
+    {
+      return installed->revisions[index].id;
+    }
+  }
+
+  return NULL;
+}

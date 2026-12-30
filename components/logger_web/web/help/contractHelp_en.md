@@ -71,38 +71,45 @@ plans).
 - **Installed** — whether a contract file is on the volume and pricing
   runs on it.
 - **Active revision** — the revision in effect right now.
-- **Revisions** — every revision with its effective-from instant and its
-  state: *(active)*, *(scheduled)* (starts in the future) or
-  *(superseded)*.
+- **Next change** — the next scheduled revision.
+- **Prices now** — the price of each channel with its source (contract,
+  dynamic or unpriced).
 
-### Basic setup
+### Revisions
 
-The basic setup writes a minimal document for the plans you choose. It
-never saves by itself: **[Build INI]** fills the document box, you review
-it, then **[Validate]** and **[Save]**.
+The table lists every revision with its ID, **Effective from**, **Effective
+until** (the start of the next one) and status: *Historical*, *Active*,
+*Scheduled* or *Removed (no prices)*.
 
-- **Contract currency** — the ISO code written next to every contract
-  amount (three letters, `EUR` default). It labels the amounts; the
-  logger never converts currencies.
-- **Effective from** — the local date and time (billing timezone) at
-  which the revision starts. The device switches to the revision
-  automatically when the moment arrives. Consumption before that instant
-  keeps the rates that were active then.
-- **Electricity import plan / Electricity export plan / Gas plan** — the
-  pricing rule of each channel; the hint under each drop-down explains
-  the calculation of the chosen option. The rate fields appear only for
-  the choices that need them.
+- **Add revision** — enter the date and time it starts and pick the
+  revision to copy. Nothing is stored until you press **Save** in the editor.
+- **Edit** — change the start, the import, export and gas plan with their
+  rates, and the recurring charges of that revision. Definitions shared with
+  other revisions are copied first, so other revisions do not change. Stored
+  amounts are never recalculated; for a price change from a date, add a
+  revision.
+- **Delete** — only for a revision that ended at least one calendar year
+  ago, with a synchronised clock. Its rate definitions are removed; stored
+  history stays. The interval is kept as *Removed* so that no earlier
+  revision stretches over it. Download the `.ini` first.
 
-### The document box and its buttons
+### VAT
 
-- **Validate** — parses the document on the device and reports the first
-  problem (section, property, line) without saving anything.
-- **Save** — writes the document and the activation state to the volume;
-  the pricing engine uses it from the next reading on. When another page
-  saved in between, your save is stale: the device refuses it and the
-  panel reloads the current document (repeat the save then).
-- **Download .ini** — saves the document box as `energyContract.ini` on
-  your computer.
+Every rate and recurring charge is either **VAT included** or **Add VAT**.
+With **Add VAT** the percentage of that line is added, or, when it is empty,
+the **contract default VAT %**, which applies to all revisions. Dynamic feed
+prices and fallback rates already include VAT.
+
+### Document buttons
+
+- **Validate** — checks the open revision, or else the stored document,
+  without saving.
+- **Import .ini** — replaces the whole document after validation and a
+  confirmation.
+- **Download .ini** — saves the stored document as `energyContract.ini`.
+
+When another page saved in between, a save is refused; close the editor and
+open the revision again.
 
 ## 4. The plan drop-downs and what each choice calculates
 
@@ -318,27 +325,7 @@ an explicit reason.
   16 schedules, 16 charges, 8 tiers, 4 settlements, 4 demand rules and
   8 ids per list field.
 
-## 9. What the basic setup writes
-
-| Basic setup choice | Document it builds |
-|---|---|
-| Contract currency | `[Contract] contractCurrency` |
-| Effective from | `[Revision.R1] effectiveFrom` |
-| Import: Fixed single rate | `[Plan.ImportFixed]` (pricingMode `fixed`) + `[Rate.ImportRate]` with rate 1 |
-| Import: Fixed dual rate | `[Plan.ImportDual]` (pricingMode `register`) + registers `ImportT1` (`1-0:1.8.1`) and `ImportT2` (`1-0:1.8.2`) + `[Rate.ImportRate1]` / `[Rate.ImportRate2]` |
-| Import: Dynamic tariff feed | `[Plan.ImportDynamic]` (pricingMode `dynamic`) — no rate fields |
-| Export: No export | no export plan in the revision |
-| Export: Fixed single rate | `[Plan.ExportFixed]` + `[Rate.ExportRate]` with rate 1 |
-| Export: Fixed dual rate | `[Plan.ExportDual]` + registers `ExportT1` (`1-0:2.8.1`) and `ExportT2` (`1-0:2.8.2`) + both rates |
-| Export: Dynamic tariff feed | `[Plan.ExportDynamic]` (pricingMode `dynamic`) |
-| Gas: No gas | no gas plan in the revision |
-| Gas: Fixed single rate | `[Plan.GasFixed]` (gasBillingUnit `m3`) + `[Rate.GasRate]` |
-
-All rates the basic setup writes carry `rateUnit = kwh` (gas: `m3`) and
-`priceBasis = finalGross` — the figures you enter are the final payable
-rates, VAT included.
-
-## 10. Customising this help text
+## 9. Customising this help text
 
 The **[Help]** popup shows `contractHelp_en.md` and `contractHelp_nl.md`
 from the **root of the storage volume** when those files are there —

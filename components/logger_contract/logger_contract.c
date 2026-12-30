@@ -463,6 +463,7 @@ typedef enum
   KEY_EXPORT_PLAN,
   KEY_GAS_PLAN,
   KEY_CHARGE_IDS,
+  KEY_REMOVED,
   KEY_CHANNEL,
   KEY_PRICING_MODE,
   KEY_REGISTER_IDS,
@@ -1543,6 +1544,20 @@ static bool handleRevisionKey(ParseState* state, const char* key, const char* va
     }
 
     return parseIdList(state, key, value, revision->chargeIds, &revision->chargeCount);
+  }
+
+  if (strcasecmp(key, "removed") == 0)
+  {
+    int index;
+    static const char* const answers[2] = {"false", "true"};
+
+    if (!setEnum(state, KEY_REMOVED, key, value, answers, 2, &index))
+    {
+      return false;
+    }
+
+    revision->removed = (index == 1);
+    return true;
   }
 
   return keepUnknown(state, key, value);
@@ -3037,6 +3052,13 @@ static bool validateModel(ParseState* state)
       }
 
       entry->effectiveFromUnix = resolved;
+    }
+
+    if (entry->removed && ((entry->importPlan[0] != '\0') || (entry->exportPlan[0] != '\0') ||
+                           (entry->gasPlan[0] != '\0') || (entry->chargeCount != 0u)))
+    {
+      return rejectObj(state, SEC_REVISION, revision,
+                       "a removed revision has no plans and no chargeIds");
     }
 
     for (uint8_t charge = 0; charge < entry->chargeCount; charge++)

@@ -75,40 +75,47 @@ het kanaal (vaste plannen).
 - **Installed** — of er een contractbestand op het volume ligt en het
   prijsmechanisme erop draait.
 - **Active revision** — de revision die op dit moment geldt.
-- **Revisions** — elke revision met het tijdstip waarop hij ingaat en
-  zijn status: *(active)*, *(scheduled)* (begint in de toekomst) of
-  *(superseded)* (vervallen).
+- **Next change** — de eerstvolgende geplande revisie.
+- **Prices now** — de prijs per kanaal met de bron (contract, dynamisch
+  of zonder prijs).
 
-### Basic setup
+### Revisies
 
-De basic setup schrijft een minimaal document voor de plannen die je
-kiest. Het document slaat nooit vanzelf op: **[Build INI]** vult het
-documentvak,
-je bekijkt het, dan **[Validate]** en **[Save]**.
+De tabel toont alle revisies met ID, **Effective from** (ingangsmoment),
+**Effective until** (start van de volgende) en status: *Historical*,
+*Active*, *Scheduled* of *Removed (no prices)*.
 
-- **Contract currency** — de ISO-code die naast elk contractbedrag staat
-  (drie letters, `EUR` als standaard). Hij labelt de bedragen; de logger
-  wisselt nooit valuta's.
-- **Effective from** — de lokale datum en tijd (factuurtijdzone) waarop
-  de revision ingaat. Het apparaat schakelt over naar de revision zodra
-  het tijdstip arriveert. Verbruik vóór dat tijdstip houdt de tarieven
-  die destijds actief waren.
-- **Electricity import plan / Electricity export plan / Gas plan** — de
-  prijsregel van elk kanaal; de uitleg onder elke keuzelijst bespreekt de
-  berekening van de gekozen optie. De tariefvelden verschijnen alleen bij
-  de keuzes die ze nodig hebben.
+- **Add revision** — vul in wanneer de revisie ingaat en kies welke revisie
+  je kopieert. Er wordt pas iets opgeslagen als je in de editor op **Save**
+  drukt.
+- **Edit** — wijzig de ingang, het import-, export- en gasplan met de
+  tarieven en de terugkerende kosten van die revisie. Definities die ook door
+  andere revisies worden gebruikt, worden eerst gekopieerd, zodat die niet
+  veranderen. Opgeslagen bedragen worden nooit herberekend; voeg voor een
+  prijswijziging vanaf een datum een revisie toe.
+- **Delete** — alleen voor een revisie die minstens een kalenderjaar geleden
+  eindigde, met een gesynchroniseerde klok. De tariefdefinities verdwijnen,
+  de opgeslagen historie blijft. De periode blijft als *Removed* staan, zodat
+  geen eerdere revisie eroverheen doorloopt. Download eerst het `.ini`-bestand.
 
-### Het documentvak en de knoppen
+### Btw
 
-- **Validate** — leest het document op het apparaat en meldt het eerste
-  probleem (sectie, eigenschap, regel) zonder iets op te slaan.
-- **Save** — schrijft het document en de activeringsstatus naar het
-  volume; het prijsmechanisme gebruikt het vanaf de volgende meting.
-  Wanneer een andere pagina ertussen opslaat, is jouw opslag verouderd:
-  het apparaat weigert hem en het paneel laadt het huidige document
-  opnieuw (herhaal de opslag dan).
-- **Download .ini** — slaat het documentvak op als `energyContract.ini`
-  op jouw computer.
+Elk tarief en elke terugkerende kostenpost is **inclusief btw** (VAT
+included) of **exclusief** (Add VAT). Bij **Add VAT** wordt het percentage
+van die regel opgeteld of, als dat leeg is, het **contract default VAT %**,
+dat voor alle revisies geldt. Prijzen uit de dynamische feed en
+terugvaltarieven zijn al inclusief btw.
+
+### Knoppen voor het document
+
+- **Validate** — controleert de geopende revisie, of anders het opgeslagen
+  document, zonder op te slaan.
+- **Import .ini** — vervangt het hele document na controle en bevestiging.
+- **Download .ini** — bewaart het opgeslagen document als
+  `energyContract.ini`.
+
+Als intussen een andere pagina heeft opgeslagen, wordt je opslag geweigerd;
+sluit de editor en open de revisie opnieuw.
 
 ## 4. De plan-keuzelijsten en wat elke keuze berekent
 
@@ -336,27 +343,7 @@ expliciete reden.
   maps, 16 schedules, 16 kostenposten, 8 tarieftrappen, 4 afrekeningen,
   4 piekafname-regels en 8 id's per lijstveld.
 
-## 9. Wat de basic setup schrijft
-
-| Keuze in de basic setup | Document dat het bouwt |
-|---|---|
-| Contract currency | `[Contract] contractCurrency` |
-| Effective from | `[Revision.R1] effectiveFrom` |
-| Import: Fixed single rate | `[Plan.ImportFixed]` (pricingMode `fixed`) + `[Rate.ImportRate]` met tarief 1 |
-| Import: Fixed dual rate | `[Plan.ImportDual]` (pricingMode `register`) + registers `ImportT1` (`1-0:1.8.1`) en `ImportT2` (`1-0:1.8.2`) + `[Rate.ImportRate1]` / `[Rate.ImportRate2]` |
-| Import: Dynamic tariff feed | `[Plan.ImportDynamic]` (pricingMode `dynamic`) — geen tariefvelden |
-| Export: No export | geen exportplan in de revision |
-| Export: Fixed single rate | `[Plan.ExportFixed]` + `[Rate.ExportRate]` met tarief 1 |
-| Export: Fixed dual rate | `[Plan.ExportDual]` + registers `ExportT1` (`1-0:2.8.1`) en `ExportT2` (`1-0:2.8.2`) + beide tarieven |
-| Export: Dynamic tariff feed | `[Plan.ExportDynamic]` (pricingMode `dynamic`) |
-| Gas: No gas | geen gasplan in de revision |
-| Gas: Fixed single rate | `[Plan.GasFixed]` (gasBillingUnit `m3`) + `[Rate.GasRate]` |
-
-Alle tarieven die de basic setup schrijft dragen `rateUnit = kwh` (gas:
-`m3`) en `priceBasis = finalGross` — de getallen die je invult zijn de
-eindtarieven waarvoor betaald wordt, incl. btw.
-
-## 10. Deze helptekst aanpassen
+## 9. Deze helptekst aanpassen
 
 Het **[Help]**-popup toont `contractHelp_en.md` en `contractHelp_nl.md`
 uit de **root van het opslagvolume** zodra die bestanden daar liggen —

@@ -307,6 +307,7 @@ typedef struct
   char gasPlan[LOGGER_CONTRACT_ID_MAX];
   char chargeIds[LOGGER_CONTRACT_LIST_MAX][LOGGER_CONTRACT_ID_MAX];
   uint8_t chargeCount;
+  bool removed; //-- coverage tombstone of a deleted revision
 } loggerContractRevision;
 
 //-- One preserved unknown entry of a supported version: written back under
@@ -649,5 +650,24 @@ esp_err_t loggerContractImportedResolve(void);
 
 //-- Copies a file through a temporary file and a rename.
 esp_err_t loggerContractCopyFile(const char* from, const char* to);
+
+//-- --------------------------------------------------------------------------
+//-- Revision retention and removal
+//-- --------------------------------------------------------------------------
+
+//-- True for a revision whose effective end lies at least one calendar year
+//-- before nowUnix. False for an unset clock.
+bool loggerContractRevisionDeletable(const loggerContract* contract, const char* id,
+                                     int64_t nowUnix);
+
+//-- Removes a deletable revision, leaving a coverage tombstone where an earlier
+//-- revision would otherwise stretch over it, and the definitions only it used.
+//-- ESP_ERR_NOT_FOUND for an unknown id, ESP_ERR_INVALID_STATE when the
+//-- retention rule forbids it; the model is then untouched.
+esp_err_t loggerContractDeleteRevision(loggerContract* contract, const char* id, int64_t nowUnix);
+
+//-- The first revision id of installed that candidate lacks, NULL when none.
+const char* loggerContractMissingRevision(const loggerContract* installed,
+                                          const loggerContract* candidate);
 
 #endif //-- LOGGER_CONTRACT_H

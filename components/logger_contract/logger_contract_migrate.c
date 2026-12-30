@@ -274,7 +274,7 @@ static size_t buildDocument(const loggerSettingsConfig* settings, char* text, si
                  "[Charge.Network]\r\nchargeName = Network and transport costs\r\n"
                  "category = network\r\nchannel = import\r\nbasis = recurring\r\n");
   add(&document,
-      "amount = %.2f\r\nunit = kwh\r\nperiod = month\r\nproration = calendarDays\r\n"
+      "amount = %.2f\r\nperiod = month\r\nproration = calendarDays\r\n"
       "taxTreatment = gross\r\n",
       (double)settings->networkCostsPerMonthEuro);
 

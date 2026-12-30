@@ -4082,6 +4082,8 @@ static const ApiV3Entry apiV3Entries[] = {
     {"POST", "/api/v3/contract",
      "validate a candidate document (?validateOnly=1) or save it (?generation=N); the body is "
      "the energyContract.ini document itself"},
+    {"POST", "/api/v3/contract/delete?revision=<id>&generation=<n>",
+     "delete a revision that ended at least one calendar year ago; stored amounts stay"},
     {"POST", "/api/v3/contract/migration",
      "accept or dismiss the contract preserved by the price migration "
      "(?action=accept|dismiss&generation=N)"},
@@ -5404,7 +5406,7 @@ static bool readBodyWhole(httpd_req_t* req, char* buffer, size_t bufferSize)
 //-- written, the three plan ids and whether it is the revision in effect
 //-- (active), still ahead (scheduled) or already superseded (past).
 static void appendContractRevisionJson(stringBuilder* sb, const loggerContractRevision* revision,
-                                       bool active, bool scheduled, bool past)
+                                       bool active, bool scheduled, bool past, bool deletable)
 {
   sbAppendFmt(sb, "{\"id\":");
   sbAppendJsonString(sb, revision->id);
@@ -5416,6 +5418,10 @@ static void appendContractRevisionJson(stringBuilder* sb, const loggerContractRe
   sbAppendJsonString(sb, revision->exportPlan);
   sbAppendFmt(sb, ",\"gasPlan\":");
   sbAppendJsonString(sb, revision->gasPlan);
+  sbAppendFmt(sb, ",\"fromUnix\":%lld",
+              (long long)(revision->hasEffectiveFrom ? revision->effectiveFromUnix : 0));
+  sbAppendFmt(sb, ",\"removed\":%s,\"deletable\":%s", revision->removed ? "true" : "false",
+              deletable ? "true" : "false");
   sbAppendFmt(sb, ",\"active\":%s,\"scheduled\":%s,\"past\":%s}", active ? "true" : "false",
               scheduled ? "true" : "false", past ? "true" : "false");
 }
@@ -5632,7 +5638,9 @@ static esp_err_t handleApiV3ContractGet(httpd_req_t* req)
         sbAppend(&sb, ",");
       }
 
-      appendContractRevisionJson(&sb, revision, isActive, isScheduled, isPast);
+      bool deletable = loggerTariffsClockSynced() &&
+                       loggerContractRevisionDeletable(model, revision->id, (int64_t)time(NULL));
+      appendContractRevisionJson(&sb, revision, isActive, isScheduled, isPast, deletable);
     }
   }
 
@@ -5653,10 +5661,98 @@ static esp_err_t handleApiV3ContractGet(httpd_req_t* req)
   return result;
 }
 
+//-- The revision id of the stored document that a candidate would drop, copied
+//-- into missing; empty when it keeps them all or no valid document is stored.
+static void findDroppedRevision(const loggerContract* candidate, char* missing, size_t missingSize)
+{
+  char* ini = webAllocate(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+  loggerContract* stored = webAllocateZeroed(1u, sizeof(loggerContract));
+  loggerContractParseResult parse;
+  size_t length = 0u;
+  missing[0] = '\0';
+
+  if ((ini != NULL) && (stored != NULL) &&
+      loggerContractReadRaw(ini, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &length) &&
+      (loggerContractParse(ini, length, stored, &parse) == ESP_OK) && parse.ok)
+  {
+    const char* id = loggerContractMissingRevision(stored, candidate);
+
+    if (id != NULL)
+    {
+      snprintf(missing, missingSize, "%s", id);
+    }
+  }
+
+  free(stored);
+  free(ini);
+}
+
+//-- Writes a validated model and lets everything that depends on it follow.
+static esp_err_t installContract(const loggerContract* model)
+{
+  esp_err_t saved = loggerContractSave(model);
+
+  if (saved != ESP_OK)
+  {
+    LOGGER_LOGE(tag, "contract save failed: %s", esp_err_to_name(saved));
+    return saved;
+  }
+
+  //-- A contract the operator saves is authoritative: the legacy settings no
+  //-- longer migrate over it.
+  (void)loggerSettingsSetPricingMigrated();
+
+  //-- The activation state follows the saved document.
+  loggerContractState state;
+  loggerContractLoadState(&state);
+  const loggerContractRevision* active = loggerContractActiveRevisionAt(model, (int64_t)time(NULL));
+
+  if (active != NULL)
+  {
+    strcpy(state.activeRevision, active->id);
+  }
+
+  state.watermarkUnix = (int64_t)time(NULL);
+  loggerContractSaveState(&state);
+
+  //-- The pricing worker swaps in the saved document at its next
+  //-- reading-queue drain: readings queued before this save were priced
+  //-- against the model they arrived under, and readings after it resolve
+  //-- against the new revisions (by measurement time, so a revision that
+  //-- starts now never rewrites earlier history).
+  loggerTariffsPricingRequestReload();
+
+  contractGeneration++;
+
+  LOGGER_LOGI(tag, "contract saved through the web page (generation %lu, revision '%s')",
+              (unsigned long)contractGeneration, state.activeRevision);
+  return ESP_OK;
+}
+
+//-- The answer of a successful change: the new generation token.
+static esp_err_t sendContractGeneration(httpd_req_t* req)
+{
+  char answer[96];
+  snprintf(answer, sizeof answer, "{\"ok\":true,\"generation\":%lu}",
+           (unsigned long)contractGeneration);
+  return sendJson(req, answer);
+}
+
+//-- True when the query carries the current generation token.
+static bool contractGenerationMatches(const char* text)
+{
+  char* end = NULL;
+  unsigned long claimed = strtoul(text, &end, 10);
+
+  return (end != text) && (*end == '\0') && (claimed <= 0xFFFFFFFFu) &&
+         ((uint32_t)claimed == contractGeneration);
+}
+
 //-- The POST: with ?validateOnly=1 the body is parsed and the verdict
 //-- answered without touching anything (the SPA's validation preview, no
 //-- generation needed); without it the generation must match the current
-//-- token, the document must parse whole, and only then is it written
+//-- token, the document must parse whole and keep every revision (unless
+//-- ?replace=1 confirms an import), and only then is it written
 //-- atomically (last-known-good kept beside it) and installed. The
 //-- activation state follows the save: the revision in effect and the
 //-- watermark the pricing has caught up to.
@@ -5665,9 +5761,11 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
   const char* query = strchr(req->uri, '?');
   char generationText[16] = {0};
   char validateText[8] = {0};
+  char replaceText[8] = {0};
 
   if (query != NULL)
   {
+    formGet(query + 1, "replace", replaceText, sizeof replaceText);
     formGet(query + 1, "generation", generationText, sizeof generationText);
     formGet(query + 1, "validateOnly", validateText, sizeof validateText);
   }
@@ -5749,66 +5847,126 @@ static esp_err_t handleApiV3ContractPost(httpd_req_t* req)
   //-- The concurrent-edit check: a stale token means another page saved
   //-- since this one loaded, and this document must not overwrite that
   //-- work silently.
-  char* end = NULL;
-  unsigned long claimed = strtoul(generationText, &end, 10);
-
-  if ((end == generationText) || (*end != '\0') || (claimed > 0xFFFFFFFFu) ||
-      ((uint32_t)claimed != contractGeneration))
+  if (!contractGenerationMatches(generationText))
   {
     free(model);
     free(body);
     return sendError(req, 409, "the contract was changed since this page loaded");
   }
 
-  esp_err_t saved = loggerContractSave(model);
-
-  if (saved != ESP_OK)
+  //-- A save never removes a revision: that is the retention-checked delete
+  //-- action, or an import the operator confirmed as a replacement.
+  if (replaceText[0] != '1')
   {
-    LOGGER_LOGE(tag, "contract save failed: %s", esp_err_to_name(saved));
-    free(model);
-    free(body);
-    return sendError(req, 500, "the contract could not be written");
+    char missing[LOGGER_CONTRACT_ID_MAX];
+    findDroppedRevision(model, missing, sizeof missing);
+
+    if (missing[0] != '\0')
+    {
+      char message[128];
+      snprintf(message, sizeof message, "the document drops revision '%s'", missing);
+      free(model);
+      free(body);
+      return sendError(req, 409, message);
+    }
   }
 
-  //-- A contract the operator saves is authoritative: the legacy settings no
-  //-- longer migrate over it.
-  (void)loggerSettingsSetPricingMigrated();
-
-  //-- The activation state follows the saved document.
-  loggerContractState state;
-  loggerContractLoadState(&state);
-  const loggerContractRevision* active = loggerContractActiveRevisionAt(model, (int64_t)time(NULL));
-
-  if (active != NULL)
-  {
-    strcpy(state.activeRevision, active->id);
-  }
-
-  state.watermarkUnix = (int64_t)time(NULL);
-  loggerContractSaveState(&state);
-
-  //-- The pricing worker swaps in the saved document at its next
-  //-- reading-queue drain: readings queued before this save were priced
-  //-- against the model they arrived under, and readings after it resolve
-  //-- against the new revisions (by measurement time, so a revision that
-  //-- starts now never rewrites earlier history).
-  loggerTariffsPricingRequestReload();
-
-  contractGeneration++;
-
-  LOGGER_LOGI(tag, "contract saved through the web page (generation %lu, revision '%s')",
-              (unsigned long)contractGeneration, state.activeRevision);
-
-  loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
-                            "api: energy contract saved via the web page");
-
+  esp_err_t saved = installContract(model);
   free(model);
   free(body);
 
-  char answer[96];
-  snprintf(answer, sizeof answer, "{\"ok\":true,\"generation\":%lu}",
-           (unsigned long)contractGeneration);
-  return sendJson(req, answer);
+  if (saved != ESP_OK)
+  {
+    return sendError(req, 500, "the contract could not be written");
+  }
+
+  loggerControlConsoleEvent(LOGGER_VERBOSE_EVENTS, LOGGER_CONSOLE_EVENT,
+                            "api: energy contract saved via the web page");
+  return sendContractGeneration(req);
+}
+
+//-- Removes one historical revision (?revision=ID&generation=N) under the
+//-- retention rule. Stored amounts are not touched.
+static esp_err_t handleApiV3ContractDeletePost(httpd_req_t* req)
+{
+  const char* query = strchr(req->uri, '?');
+  char generationText[16] = {0};
+  char revisionId[LOGGER_CONTRACT_ID_MAX] = {0};
+
+  if (query != NULL)
+  {
+    formGet(query + 1, "generation", generationText, sizeof generationText);
+    formGet(query + 1, "revision", revisionId, sizeof revisionId);
+  }
+
+  if (revisionId[0] == '\0')
+  {
+    return sendError(req, 400, "the revision id is missing");
+  }
+
+  if (!contractGenerationMatches(generationText))
+  {
+    return sendError(req, 409, "the contract was changed since this page loaded");
+  }
+
+  if (!loggerTariffsClockSynced())
+  {
+    return sendError(req, 409, "the clock is not synchronised");
+  }
+
+  char* ini = webAllocate(LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+  loggerContract* model = webAllocateZeroed(1u, sizeof(loggerContract));
+  loggerContractParseResult parse;
+  size_t length = 0u;
+  int status = 0;
+  const char* problem = NULL;
+
+  if ((ini == NULL) || (model == NULL))
+  {
+    status = 500;
+    problem = "out of memory";
+  }
+  else if (!loggerContractReadRaw(ini, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u, &length) ||
+           (loggerContractParse(ini, length, model, &parse) != ESP_OK) || !parse.ok)
+  {
+    status = 409;
+    problem = "there is no valid contract";
+  }
+  else
+  {
+    esp_err_t removed = loggerContractDeleteRevision(model, revisionId, (int64_t)time(NULL));
+
+    if (removed != ESP_OK)
+    {
+      status = (removed == ESP_ERR_NOT_FOUND) ? 404 : 409;
+      problem = (removed == ESP_ERR_NOT_FOUND)
+                    ? "no such revision"
+                    : "only a revision that ended at least one year ago can be deleted";
+    }
+    else
+    {
+      //-- The result must still be a valid document before it replaces one.
+      int written = loggerContractWrite(model, ini, LOGGER_CONTRACT_FILE_MAX_BYTES + 1u);
+
+      if ((written <= 0) || (loggerContractParse(ini, (size_t)written, model, &parse) != ESP_OK) ||
+          !parse.ok || (installContract(model) != ESP_OK))
+      {
+        status = 500;
+        problem = "the contract could not be written";
+      }
+    }
+  }
+
+  free(model);
+  free(ini);
+
+  if (problem != NULL)
+  {
+    return sendError(req, status, problem);
+  }
+
+  loggerEventsLog("contract", "revision deleted");
+  return sendContractGeneration(req);
 }
 
 //-- Ends the migration review (?action=accept|dismiss&generation=N). Accept
@@ -5912,6 +6070,36 @@ static esp_err_t handleApiV3ContractMigrationPost(httpd_req_t* req)
 //-- the built-in text stands).
 #define WEB_HELP_MAX_BYTES (32u * 1024u)
 
+//-- The help texts earlier firmware put on the volume (size and FNV-1a). Such a
+//-- copy is not a customisation and must not hide the text of this firmware.
+static bool isShippedHelpCopy(const char* text, size_t length)
+{
+  static const struct
+  {
+    uint32_t size;
+    uint32_t hash;
+  } shipped[] = {
+      {16385u, 0x208fd85du}, {16448u, 0x712e95b1u}, {16501u, 0x5e66fd44u}, {16503u, 0x86c4e93cu},
+      {17839u, 0xd3d28c98u}, {17944u, 0xce971540u}, {18005u, 0x1f32d422u}, {18007u, 0xef15cd46u},
+  };
+  uint32_t hash = 0x811C9DC5u;
+
+  for (size_t position = 0; position < length; position++)
+  {
+    hash = (hash ^ (uint8_t)text[position]) * 0x01000193u;
+  }
+
+  for (size_t index = 0; index < (sizeof shipped / sizeof shipped[0]); index++)
+  {
+    if ((shipped[index].size == length) && (shipped[index].hash == hash))
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 //-- The GET: ?doc=contractHelp_en|contractHelp_nl answers the contract help
 //-- document as markdown. The storage volume copy wins when the volume
 //-- carries one (the operator uploads it through the SMB share to customise
@@ -5973,6 +6161,12 @@ static esp_err_t handleApiV3HelpGet(httpd_req_t* req)
           size_t readBytes = fread(text, 1, (size_t)fileSize, file);
           text[readBytes] = '\0';
           fclose(file);
+
+          if (isShippedHelpCopy(text, readBytes))
+          {
+            free(text);
+            return sendAsset(req, start, end, "text/markdown; charset=utf-8");
+          }
 
           httpd_resp_set_hdr(req, "Cache-Control", "no-store");
           httpd_resp_set_type(req, "text/markdown; charset=utf-8");
@@ -6317,6 +6511,7 @@ esp_err_t loggerWebStart(void)
   registerUri(server, "/api/v3/contract", HTTP_POST, false, handleApiV3ContractPost);
   registerUri(server, "/api/v3/contract/migration", HTTP_POST, false,
               handleApiV3ContractMigrationPost);
+  registerUri(server, "/api/v3/contract/delete", HTTP_POST, false, handleApiV3ContractDeletePost);
   registerUri(server, "/api/v3/help", HTTP_GET, false, handleApiV3HelpGet);
 
   registerUri(server, "/ws", HTTP_GET, true, handleWebSocket);

@@ -795,30 +795,6 @@ select.customSelectNative
   overflow-wrap: anywhere;
 }
 
-/* The contract plan hint rows (see #contractImportModeHint and friends in
-   index.html): the explanation of the chosen plan option stands under its
-   drop-down — secondary text that wraps over the full row width. */
-.planHintRow
-{
-  align-items: flex-start;
-}
-
-.planHint
-{
-  flex: 1 1 auto;
-  min-width: 0;
-  /* Zero intrinsic width on purpose: the settings form is a grid with a
-     max-content first column, and the long hint sentences would otherwise
-     inflate that column and stretch every row of the Contract group past
-     the card. The flex grow above still fills the row, so the text wraps
-     over the full row width as before. */
-  width: 0;
-  margin: 0;
-  font-size: 0.8rem;
-  line-height: 1.45;
-  color: var(--secondary);
-}
-
 /* The Tariffs-group installed-contract notice (see #tariffContractNotice
    in index.html): secondary text that spans the full form width under the
    group legend — app.js shows it only while an energy contract is
@@ -838,29 +814,34 @@ select.customSelectNative
   overflow-wrap: anywhere;
 }
 
-.contractTextarea
+/* The revision table scrolls inside its card and stays out of the settings
+   grid's max-content column. */
+.contractTableWrap
 {
-  display: block;
-  width: 100%;
-  box-sizing: border-box;
-  min-height: 260px;
-  margin: 4px 0 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.85rem;
-  line-height: 1.45;
-  color: var(--fg);
-  background-color: var(--controlFill);
-  border: 1px solid var(--separator);
-  border-radius: 9px;
-  padding: 10px 12px;
-  resize: vertical;
-  caret-color: var(--accent);
+  overflow-x: auto;
+  contain: inline-size;
+  margin-bottom: 8px;
 }
 
-.contractTextarea:focus-visible
+#contractRevisionTable td button
 {
-  outline: none;
-  border-color: var(--hairline);
+  margin-right: 6px;
+}
+
+.contractRateGroup
+{
+  display: contents;
+}
+
+#contractEditorBody
+{
+  display: flex;
+  flex-direction: column;
+}
+
+#contractEditorBody [hidden]
+{
+  display: none;
 }
 
 .contractButtonRow
@@ -871,6 +852,7 @@ select.customSelectNative
   margin-bottom: 8px;
 }
 
+#contractRevisionTable td button,
 .contractButtonRow > button,
 .iosRow > button
 {
@@ -1535,8 +1517,8 @@ footer
 /* Thin vertical dividers of the Hours and Days tables, running over the
    whole table: one behind the Period column, one between the three
    Import and the three Export columns, then splits at the openers of the
-   Gas (m³), Netw. (€) and Total (€) columns — between Export and Gas,
-   between Gas and Netw. and between Netw. and Total. */
+   Gas (m³), Fixed costs (€) and Total (€) columns — between Export and Gas,
+   between Gas and Fixed costs and between Fixed costs and Total. */
 #hoursGraphTable th:nth-child(2),
 #hoursGraphTable td:nth-child(2),
 #hoursGraphTable th:nth-child(5),
