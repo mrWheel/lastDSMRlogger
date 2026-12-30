@@ -53,6 +53,7 @@
 
 #include "logger_store.h"
 #include "logger_store_amend.h"
+#include "logger_store_backup.h"
 #include "logger_store_import.h"
 
 #include <ctype.h>
@@ -681,6 +682,30 @@ static void markImportedRow(loggerMeterRing_t ring, uint64_t timeStamp, bool unp
 //-- snapshot. The definition is below the calendar-key helpers.
 static esp_err_t supplementMonthsRing(MeterRing* ring, ringFileHandle_t* handle);
 
+//-- Moves a ring file that is about to be rebuilt to its backup name. False
+//-- leaves the file where it is; the caller must then not touch it.
+static bool keepRingFile(const MeterRing* ring)
+{
+  char backup[64];
+
+  (void)ringFileBreakStaleLock(ring->path);
+
+  if (!loggerStoreBackupFile(ring->path, STORE_RECORD_LAYOUT_VERSION, backup, sizeof backup))
+  {
+    LOGGER_LOGE(tag, "no backup of %s could be made: the file is left as it is", ring->path);
+    loggerEventsLog("littlefs", "%s backup failed, ring not rebuilt", ring->name);
+    return false;
+  }
+
+  if (backup[0] != '\0')
+  {
+    LOGGER_LOGW(tag, "ring file %s kept as %s", ring->path, backup);
+    loggerEventsLog("littlefs", "%s ring kept as backup before rebuild", ring->name);
+  }
+
+  return true;
+}
+
 //-- Opens one ring read-write: created empty on first boot, reopened with
 //-- its retained records after that, always buffered with a one-record
 //-- staging buffer. False when the ring could not be opened.
@@ -728,9 +753,12 @@ static bool openMeterRing(MeterRing* ring)
                 "ring file %s was written with another record layout: rebuilding it empty "
                 "(re-run populate to fill it)",
                 ring->path);
-    (void)unlink(ring->path);
-    (void)ringFileBreakStaleLock(ring->path);
     handle = NULL;
+
+    if (!keepRingFile(ring))
+    {
+      return false;
+    }
 
     result = ringFileCreate(ring->path, &config, &handle);
   }
@@ -788,9 +816,12 @@ static bool openMeterRing(MeterRing* ring)
                   ": rebuilding it empty (re-run populate to fill it)",
                   ring->path, info.capacity, ring->maxRecords);
       ringFileClose(handle);
-      (void)unlink(ring->path);
-      (void)ringFileBreakStaleLock(ring->path);
       handle = NULL;
+
+      if (!keepRingFile(ring))
+      {
+        return false;
+      }
 
       result = ringFileCreate(ring->path, &config, &handle);
 
@@ -833,7 +864,7 @@ static bool openMeterRing(MeterRing* ring)
 //-- records of another payload layout (see STORE_RECORD_LAYOUT_VERSION).
 //-- Everything else on the volume — the tariff schedule and the import csv
 //-- files — stays untouched.
-static void ensureRingRecordLayout(void)
+static bool ensureRingRecordLayout(void)
 {
   uint32_t storedVersion = 0u;
   FILE* marker = fopen(STORE_LAYOUT_MARKER_PATH, "rb");
@@ -851,7 +882,7 @@ static void ensureRingRecordLayout(void)
 
   if (storedVersion == STORE_RECORD_LAYOUT_VERSION)
   {
-    return;
+    return true;
   }
 
   LOGGER_LOGW(tag,
@@ -861,8 +892,11 @@ static void ensureRingRecordLayout(void)
 
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
-    (void)ringFileBreakStaleLock(rings[ring].path);
-    (void)unlink(rings[ring].path);
+    //-- The marker stays behind, so the next boot tries again.
+    if (!keepRingFile(&rings[ring]))
+    {
+      return false;
+    }
   }
 
   FILE* fresh = fopen(STORE_LAYOUT_MARKER_PATH, "wb");
@@ -878,6 +912,8 @@ static void ensureRingRecordLayout(void)
     LOGGER_LOGW(tag, "could not write the ring layout marker: the rings rebuild again next boot");
     loggerEventsLog("littlefs", "ring layout marker write failed");
   }
+
+  return true;
 }
 
 //-- Takes the editor locks (writer first, then access) with a bounded
@@ -1106,7 +1142,12 @@ static bool openMeterRings(void)
     }
   }
 
-  ensureRingRecordLayout();
+  //-- Without a backup the old rings must not be opened or written.
+  if (!ensureRingRecordLayout())
+  {
+    esp_vfs_littlefs_unregister(STORE_PARTITION_LABEL);
+    return false;
+  }
 
   //-- An editor Save interrupted by a power loss leaves its journal and
   //-- backup behind: resolve them before the rings open (and before any
