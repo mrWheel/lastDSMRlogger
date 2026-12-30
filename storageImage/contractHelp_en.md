@@ -1,8 +1,8 @@
 <!--
 fileVersion: [2] - 28-12-2026 - 09:25
 
-Buildnumber: 2
-Last update-date: 2026-12-28
+Buildnumber: 3
+Last update-date: 2026-12-30
 -->
 
 # Energy contract — how the logger prices your energy
@@ -314,7 +314,7 @@ an explicit reason.
 - Unknown entries of a supported version are preserved and flagged as
   inactive extensions.
 - Bounds: the file is at most 16 KiB, a line 160 characters, an id 32
-  characters; at most 8 revisions, 8 plans, 16 rates, 8 register maps,
+  characters; at most 8 revisions, 24 plans, 40 rates, 32 register maps,
   16 schedules, 16 charges, 8 tiers, 4 settlements, 4 demand rules and
   8 ids per list field.
 

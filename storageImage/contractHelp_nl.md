@@ -1,8 +1,8 @@
 <!--
 fileVersion: [4] - 28-12-2026 - 09:25
 
-Buildnumber: 4
-Last update-date: 2026-12-28
+Buildnumber: 5
+Last update-date: 2026-12-30
 -->
 
 # Energiecontract — hoe de logger jouw energie waardeert
@@ -334,7 +334,7 @@ expliciete reden.
 - Onbekende vermeldingen van een ondersteunde versie worden bewaard en
   gemarkeerd als inactieve uitbreidingen.
 - Grenzen: het bestand is maximaal 16 KiB, een regel 160 tekens, een id
-  32 tekens; maximaal 8 revisions, 8 plannen, 16 tarieven, 8 register
+  32 tekens; maximaal 8 revisions, 24 plannen, 40 tarieven, 32 register
   maps, 16 schedules, 16 kostenposten, 8 tarieftrappen, 4 afrekeningen,
   4 piekafname-regels en 8 id's per lijstveld.
 

@@ -1,0 +1,132 @@
+# Contract-based pricing (issue #187): design note
+
+Buildnumber: 1 - Last update-date: 2026-12-30
+
+`energyContract.ini` becomes the only source of baseline prices and recurring
+costs. The work is split in five steps; only step 1 is implemented.
+
+## 1. The resolver (step 1, done)
+
+In `components/logger_contract`, pure functions without clock or locking. The
+caller holds `loggerContractLock` around them for the installed model.
+
+| Function | Answers |
+|---|---|
+| `loggerContractResolvePrices(contract, instant, dynamicEnabled, dynamic, out)` | final gross price, source and flags per channel and T1/T2, revision id, currency |
+| `loggerContractNextPriceBoundary(contract, instant)` | next revision start, unit-charge date or time-of-use edge |
+| `loggerContractResolveFixedCosts(contract, from, to, out)` | applied recurring costs, `configured`, `complete` |
+| `loggerContractResolveCharges(...)` | the same costs per charge line |
+
+### Precedence, per channel
+
+1. Dynamic Tariffs enabled and the interval covering the instant has a price
+   for the channel, in the contract's currency: use it. Zero and negative are
+   prices.
+2. Otherwise the active revision's rate (register, fixed or schedule mode), or
+   the plan's `fallbackUnitRate` where the policy says `fallback`.
+3. Otherwise `unavailable`. An unknown price is never zero.
+
+With Dynamic Tariffs off, the feed is ignored. A plan with
+`pricingMode = dynamic` has no rate of its own: the switch decides whether the
+feed is used, and without it only the fallback rate prices the channel.
+Without a contract only the feed can price.
+
+### Dynamic prices and contract surcharges
+
+A feed price is the final gross variable price: supplier markup, energy tax and
+VAT included; export is the net compensation; gas is per m3. The contract adds
+**nothing** to it (no unit charges, VAT or export fee), so nothing is taxed or
+charged twice. Recurring fixed costs apply regardless of the source. The feed
+states no price basis, so this is the documented contract of the feed. A
+currency other than the contract's is refused and flagged `dynamicRejected`.
+
+### Contract rates and surcharges
+
+- Price = normalised rate + per-unit charges of the channel, VAT per
+  `taxTreatment`. MWh is converted to kWh; gas is converted to a price per
+  measured m3 (energy per corrected m3, volume correction).
+- Charge amounts are signed as on the bill: positive raises what the customer
+  pays. On export the price is a credit, so a positive charge lowers it:
+  0.07215 - 0.07015 = 0.00200. Give either the net rate or rate plus
+  `exportFee` charge, not both.
+- A `variableSupply`, `network` or `tax` unit charge is skipped when the rate's
+  `includedComponents` declares `markup`, `network` or `energyTax`.
+- `fallbackUnitRate` is already gross.
+- Levy, tier, settlement and demand sections are still not priced.
+- Recurring charges with `taxTreatment = add` now include VAT.
+
+### Fixed costs
+
+Local calendar periods; `calendarDays` gives each day an equal share (23 and 25
+hour days included). 75.00 for 7 days and 44.08 for 24 days of January is
+51.06. A charge runs while the revision in effect lists it. An explicit zero
+charge is `configured`; no charge is not.
+
+### Bounds
+
+A revision with dual import and export rates and gas needs 3 plans, 4 register
+maps and 5 rates. The limits are now 24 plans, 40 rates, 32 register maps and
+128 sections, so eight such revisions fit (still within the 16 KiB file). The
+model is larger and must stay in PSRAM, never on a stack.
+
+## 2. Pricing engine (step 2)
+
+- Replace `PriceSource`/`loadPriceSource()` and the settings prices in
+  `priceSlice()` by the resolver. Do not allocate in the slice walk.
+- `priceGap()` cuts each slice at the earliest of: local hour,
+  `loggerContractNextPriceBoundary()`, the end of the covering dynamic
+  interval, or the start of the next one inside a hole. Allocation inside a gap
+  stays proportional to elapsed time and marked estimated; gas keeps its own
+  clock.
+- Copy the covering `loggerTariffInterval` into `loggerContractDynamicPrice`
+  (`price[channel]`, `hasPrice[channel]`, the schedule currency).
+- A slice without a price keeps its quantities, adds no money and marks the
+  period unpriced. Use a new `flags` bit in `pricing.aux` (also for
+  "estimated" and "dynamic used"); the record size does not change.
+- Fixed costs: persist the applied amount in the existing `nc` field. Accrue
+  from a persisted watermark to now, independent of telegrams, so downtime and
+  zero use still accrue. Never recompute an already accrued stretch with a newer
+  contract. Accumulate in `double` and round on write: adding per-minute amounts
+  to a `float` drifts. This replaces `networkCostsForRing()` and
+  `chargeAccrualFor()`.
+- Expose price, source, revision id and flags to API, display, MQTT and telnet.
+- A backdated or edited revision only affects what is priced afterwards.
+
+**Ring record layouts do not change** (`ti`, `te`, `tg`, `nc` hold the
+amounts), so no ring migration and no rebuild.
+
+## 3. Migration (step 3)
+
+Back up the settings and any contract file first. Build the first revision from
+the five live rates (write all of them, zeros included) and the network amount
+as a recurring charge (zero included) with `proration = calendarDays`. Pending
+legacy schedules become revisions grouped by effective instant. An existing
+audit-only contract is preserved and not activated without acceptance. Install
+through the temporary-file/rename path, verify by reading back, and only then
+retire the legacy keys; rerunning must be a no-op. Imports of old settings never
+overwrite a contract. `loggerContractSeedFromLegacy()` omits zero values and
+prorates by elapsed time, so it needs changing. More than eight resulting
+revisions must be reported, not truncated. Then remove the legacy fields and
+schedule promotion.
+
+## 4. Costs, API and revision editor (step 4)
+
+- `allin` = stored `ti - te + tg + nc`; no auxiliary accrual in totals. Keep
+  `monthsPrecedingAverage()`.
+- Editor: copy-on-write for shared plans, registers, rates and charges; keep
+  advanced and unknown entries; keep the stale-generation check.
+- Delete (backend enforced): historical only, effective end at least one
+  calendar year ago, clock synchronised.
+- Coverage tombstone: the deleted `[Revision.<id>]` keeps only `effectiveFrom`
+  (no plans, no `chargeIds`). The resolver then reports unavailable for that
+  interval and the previous revision does not stretch over it. No schema
+  change. Adjacent tombstones merge; a deleted first revision is simply removed.
+  Then drop definitions nothing references. A tombstone uses one of the eight
+  revision slots.
+
+## 5. Documentation and device test (step 5)
+
+Update README, projectPrompt, tariffs, dynamicPricing and the contract help (the
+help still describes the legacy fallback and netw. column), add single- and
+multi-revision example files, and test on the ESP32-S3: migration, reboot/OTA,
+MQTT/HTTP feed, editor, heap and stack high-water marks, P1 reception.

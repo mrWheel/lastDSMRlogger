@@ -2518,8 +2518,8 @@ static bool validateModel(ParseState* state)
 
   //-- Which objects an enabled revision reaches (the ones whose unsupported
   //-- rules the firmware must refuse rather than silently ignore).
-  uint8_t planMask = 0u;
-  uint16_t rateMask = 0u;
+  uint32_t planMask = 0u;
+  uint64_t rateMask = 0u;
   uint16_t scheduleMask = 0u;
 
   for (uint8_t revision = 0; revision < contract->revisionCount; revision++)
@@ -2555,7 +2555,7 @@ static bool validateModel(ParseState* state)
                          planIds[channel], channelNames[contract->plans[planIndex].channel]);
       }
 
-      planMask |= (uint8_t)(1u << planIndex);
+      planMask |= (1u << planIndex);
     }
   }
 
@@ -2691,7 +2691,7 @@ static bool validateModel(ParseState* state)
   //-- checks below only refuse what an enabled plan actually requests).
   for (uint8_t plan = 0; plan < contract->planCount; plan++)
   {
-    if ((planMask & (uint8_t)(1u << plan)) == 0u)
+    if ((planMask & (1u << plan)) == 0u)
     {
       continue;
     }
@@ -2704,7 +2704,7 @@ static bool validateModel(ParseState* state)
 
       if (rateIndex >= 0)
       {
-        rateMask |= (uint16_t)(1u << rateIndex);
+        rateMask |= ((uint64_t)1u << rateIndex);
       }
     }
     else if (entry->pricingMode == LOGGER_CONTRACT_MODE_REGISTER)
@@ -2722,7 +2722,7 @@ static bool validateModel(ParseState* state)
 
         if (rateIndex >= 0)
         {
-          rateMask |= (uint16_t)(1u << rateIndex);
+          rateMask |= ((uint64_t)1u << rateIndex);
         }
       }
     }
@@ -2744,7 +2744,7 @@ static bool validateModel(ParseState* state)
   for (uint8_t rate = 0; rate < contract->rateCount; rate++)
   {
     const loggerContractRate* entry = &contract->rates[rate];
-    bool enabled = ((rateMask & (uint16_t)(1u << rate)) != 0u);
+    bool enabled = ((rateMask & ((uint64_t)1u << rate)) != 0u);
 
     if (enabled && (entry->priceBasis == LOGGER_CONTRACT_BASIS_MARKET))
     {
@@ -3556,6 +3556,121 @@ winningSchedule(const loggerContract* contract, const loggerContractPlan* plan, 
   return best;
 }
 
+//-- The factor that turns a price per unit "from" into a price per unit "to".
+//-- False for units that do not convert into each other.
+static bool priceUnitFactor(loggerContractUnit_t from, loggerContractUnit_t to, double* outFactor)
+{
+  if (from == to)
+  {
+    *outFactor = 1.0;
+  }
+  else if ((from == LOGGER_CONTRACT_UNIT_MWH) && (to == LOGGER_CONTRACT_UNIT_KWH))
+  {
+    *outFactor = 0.001;
+  }
+  else if ((from == LOGGER_CONTRACT_UNIT_KWH) && (to == LOGGER_CONTRACT_UNIT_MWH))
+  {
+    *outFactor = 1000.0;
+  }
+  else
+  {
+    return false;
+  }
+
+  return true;
+}
+
+//-- The gross factor of a charge: VAT on top for taxTreatment 'add'.
+static double chargeGrossFactor(const loggerContract* contract, const loggerContractCharge* charge)
+{
+  if (charge->taxTreatment != LOGGER_CONTRACT_TAX_ADD)
+  {
+    return 1.0;
+  }
+
+  double vat = charge->hasVatOverride
+                   ? charge->vatPercentOverride
+                   : (contract->hasDefaultVat ? contract->defaultVatPercent : 0.0);
+  return 1.0 + (vat / 100.0);
+}
+
+//-- The per-unit charges of one channel effective at the instant, gross, per
+//-- kWh for electricity and per billing unit for gas. A charge whose component
+//-- the rate declares included stays out, so nothing is charged twice.
+static double unitChargeAt(const loggerContract* contract, const loggerContractRevision* revision,
+                           loggerContractChannel_t channel, int64_t instantUnix,
+                           uint16_t includedComponents, loggerContractResolvedChannel* out)
+{
+  double total = 0.0;
+
+  for (uint8_t position = 0; position < revision->chargeCount; position++)
+  {
+    const int chargeIndex = findChargeIndex(contract, revision->chargeIds[position]);
+
+    if (chargeIndex < 0)
+    {
+      continue;
+    }
+
+    const loggerContractCharge* charge = &contract->charges[chargeIndex];
+
+    if ((charge->basis != LOGGER_CONTRACT_CHARGE_UNIT) || (charge->channel != channel) ||
+        (!charge->hasAmount))
+    {
+      continue;
+    }
+
+    if ((charge->hasEffectiveFrom && (charge->effectiveFromUnix > instantUnix)) ||
+        (charge->hasEffectiveUntil && (charge->effectiveUntilUnix <= instantUnix)))
+    {
+      continue;
+    }
+
+    if (((charge->category == LOGGER_CONTRACT_CATEGORY_VARIABLE_SUPPLY) &&
+         (includedComponents & LOGGER_CONTRACT_COMPONENT_MARKUP)) ||
+        ((charge->category == LOGGER_CONTRACT_CATEGORY_NETWORK) &&
+         (includedComponents & LOGGER_CONTRACT_COMPONENT_NETWORK)) ||
+        ((charge->category == LOGGER_CONTRACT_CATEGORY_TAX) &&
+         (includedComponents & LOGGER_CONTRACT_COMPONENT_ENERGY_TAX)))
+    {
+      continue;
+    }
+
+    double amount = charge->amount * chargeGrossFactor(contract, charge);
+    out->unitChargeUnit = charge->unit;
+
+    if ((channel != LOGGER_CONTRACT_CHANNEL_GAS) && (charge->unit == LOGGER_CONTRACT_UNIT_MWH))
+    {
+      amount *= 0.001;
+      out->unitChargeUnit = LOGGER_CONTRACT_UNIT_KWH;
+    }
+
+    total += amount;
+    out->hasUnitCharge = true;
+  }
+
+  return total;
+}
+
+//-- A plan's fallbackUnitRate (final gross, per kWh or gas billing unit).
+static bool useFallbackRate(const loggerContract* contract, const loggerContractRevision* revision,
+                            const loggerContractPlan* plan, int64_t instantUnix,
+                            loggerContractResolvedChannel* out)
+{
+  if ((plan->missingPricePolicy != LOGGER_CONTRACT_MISSING_FALLBACK) || !plan->hasFallbackUnitRate)
+  {
+    return false;
+  }
+
+  out->ratePerUnit = plan->fallbackUnitRate;
+  out->unit = (plan->channel == LOGGER_CONTRACT_CHANNEL_GAS) ? plan->gasBillingUnit
+                                                             : LOGGER_CONTRACT_UNIT_KWH;
+  out->unitChargeRate = unitChargeAt(contract, revision, plan->channel, instantUnix, 0u, out);
+  out->estimated = true;
+  out->resolved = true;
+  return true;
+}
+
 bool loggerContractResolveChannel(const loggerContract* contract, loggerContractChannel_t channel,
                                   int64_t instantUnix, loggerContractResolvedChannel* out)
 {
@@ -3588,12 +3703,6 @@ bool loggerContractResolveChannel(const loggerContract* contract, loggerContract
 
   copyField(out->planId, sizeof out->planId, plan->id);
 
-  if (plan->pricingMode == LOGGER_CONTRACT_MODE_DYNAMIC)
-  {
-    out->dynamic = true;
-    return false;
-  }
-
   if (channel == LOGGER_CONTRACT_CHANNEL_GAS)
   {
     out->gasCorrectionFactor = plan->hasGasCorrection ? plan->gasVolumeCorrectionFactor : 1.0;
@@ -3612,62 +3721,11 @@ bool loggerContractResolveChannel(const loggerContract* contract, loggerContract
     }
   }
 
-  //-- The per-unit charges of this channel that are effective at the
-  //-- instant, normalized to their tax treatment (MWh rides down to kWh).
-  double unitCharge = 0.0;
-
-  for (uint8_t position = 0; position < revision->chargeCount; position++)
+  if (plan->pricingMode == LOGGER_CONTRACT_MODE_DYNAMIC)
   {
-    int chargeIndex = findChargeIndex(contract, revision->chargeIds[position]);
-
-    if (chargeIndex < 0)
-    {
-      continue;
-    }
-
-    const loggerContractCharge* charge = &contract->charges[chargeIndex];
-
-    if ((charge->basis != LOGGER_CONTRACT_CHARGE_UNIT) || (charge->channel != channel) ||
-        (!charge->hasAmount))
-    {
-      continue;
-    }
-
-    if (charge->hasEffectiveFrom && (charge->effectiveFromUnix > instantUnix))
-    {
-      continue;
-    }
-
-    if (charge->hasEffectiveUntil && (charge->effectiveUntilUnix <= instantUnix))
-    {
-      continue;
-    }
-
-    double amount = charge->amount;
-
-    if (charge->taxTreatment == LOGGER_CONTRACT_TAX_ADD)
-    {
-      double vat = charge->hasVatOverride
-                       ? charge->vatPercentOverride
-                       : (contract->hasDefaultVat ? contract->defaultVatPercent : 0.0);
-      amount *= (1.0 + (vat / 100.0));
-    }
-
-    if (charge->unit == LOGGER_CONTRACT_UNIT_MWH)
-    {
-      amount *= 1000.0;
-      out->unitChargeUnit = LOGGER_CONTRACT_UNIT_KWH;
-    }
-    else
-    {
-      out->unitChargeUnit = charge->unit;
-    }
-
-    unitCharge += amount;
-    out->hasUnitCharge = true;
+    out->dynamic = true;
+    return useFallbackRate(contract, revision, plan, instantUnix, out);
   }
-
-  out->unitChargeRate = unitCharge;
 
   switch (plan->pricingMode)
   {
@@ -3683,6 +3741,8 @@ bool loggerContractResolveChannel(const loggerContract* contract, loggerContract
 
     out->ratePerUnit = normalized;
     out->unit = rate->rateUnit;
+    out->unitChargeRate =
+        unitChargeAt(contract, revision, channel, instantUnix, rate->includedComponents, out);
     copyField(out->rateId, sizeof out->rateId, rate->id);
     out->resolved = true;
     return true;
@@ -3721,7 +3781,9 @@ bool loggerContractResolveChannel(const loggerContract* contract, loggerContract
       if ((channel == LOGGER_CONTRACT_CHANNEL_GAS) && (slot == 4))
       {
         out->ratePerUnit = normalized;
-        out->unit = rate->rateUnit;
+        out->unitChargeRate =
+            unitChargeAt(contract, revision, channel, instantUnix, rate->includedComponents, out);
+        unit = rate->rateUnit;
         copyField(out->rateId, sizeof out->rateId, rate->id);
         any = true;
         continue;
@@ -3733,6 +3795,9 @@ bool loggerContractResolveChannel(const loggerContract* contract, loggerContract
       }
 
       out->registerRate[slot] = normalized;
+      out->registerUnitCharge[slot] =
+          unitChargeAt(contract, revision, channel, instantUnix, rate->includedComponents, out);
+      out->registerMask |= (uint8_t)(1u << slot);
       unit = rate->rateUnit;
       copyField(out->rateId, sizeof out->rateId, rate->id);
       any = true;
@@ -3765,26 +3830,129 @@ bool loggerContractResolveChannel(const loggerContract* contract, loggerContract
 
       out->ratePerUnit = normalized;
       out->unit = rate->rateUnit;
+      out->unitChargeRate =
+          unitChargeAt(contract, revision, channel, instantUnix, rate->includedComponents, out);
       copyField(out->rateId, sizeof out->rateId, rate->id);
       out->resolved = true;
       return true;
     }
 
-    if ((plan->missingPricePolicy == LOGGER_CONTRACT_MISSING_FALLBACK) && plan->hasFallbackUnitRate)
-    {
-      out->ratePerUnit = plan->fallbackUnitRate;
-      out->unit = (channel == LOGGER_CONTRACT_CHANNEL_GAS) ? plan->gasBillingUnit
-                                                           : LOGGER_CONTRACT_UNIT_KWH;
-      out->estimated = true;
-      out->resolved = true;
-      return true;
-    }
-
-    return false;
+    return useFallbackRate(contract, revision, plan, instantUnix, out);
   }
 
   default:
     return false;
+  }
+}
+
+//-- Fills one channel from the contract's own rates.
+static void contractChannelPrice(const loggerContract* contract, loggerContractChannel_t channel,
+                                 int64_t instantUnix, loggerContractChannelPrice* out)
+{
+  loggerContractResolvedChannel resolved;
+
+  if (!loggerContractResolveChannel(contract, channel, instantUnix, &resolved))
+  {
+    return;
+  }
+
+  const bool gas = (channel == LOGGER_CONTRACT_CHANNEL_GAS);
+  const loggerContractPlan* plan = loggerContractFindPlan(contract, resolved.planId);
+  double factor = 1.0;
+
+  if ((plan == NULL) ||
+      !priceUnitFactor(resolved.unit, gas ? plan->gasBillingUnit : LOGGER_CONTRACT_UNIT_KWH,
+                       &factor))
+  {
+    return;
+  }
+
+  //-- A charge on the bill lowers the credit of an exported unit.
+  const double chargeSign = (channel == LOGGER_CONTRACT_CHANNEL_EXPORT) ? -1.0 : 1.0;
+  const int firstSlot = (channel == LOGGER_CONTRACT_CHANNEL_EXPORT) ? 2 : 0;
+
+  for (int index = 0; index < 2; index++)
+  {
+    double rate = resolved.ratePerUnit;
+    double charge = resolved.unitChargeRate;
+
+    if (resolved.hasRegisterRate && !gas)
+    {
+      const int slot = firstSlot + index;
+
+      if ((resolved.registerMask & (1u << slot)) == 0u)
+      {
+        continue;
+      }
+
+      rate = resolved.registerRate[slot];
+      charge = resolved.registerUnitCharge[slot];
+    }
+
+    double price = (rate * factor) + (chargeSign * charge);
+
+    if (gas)
+    {
+      price *= resolved.gasEnergyPerUnit * resolved.gasCorrectionFactor;
+    }
+
+    out->price[index] = price;
+    out->source[index] = LOGGER_CONTRACT_PRICE_CONTRACT;
+    out->estimated = resolved.estimated;
+  }
+}
+
+void loggerContractResolvePrices(const loggerContract* contract, int64_t instantUnix,
+                                 bool dynamicEnabled, const loggerContractDynamicPrice* dynamic,
+                                 loggerContractPrices* out)
+{
+  if (out == NULL)
+  {
+    return;
+  }
+
+  memset(out, 0, sizeof *out);
+
+  const loggerContractRevision* revision =
+      loggerContractActiveRevisionAt(contract, (time_t)instantUnix);
+
+  if (revision != NULL)
+  {
+    copyField(out->revisionId, sizeof out->revisionId, revision->id);
+  }
+
+  if (contract != NULL)
+  {
+    copyField(out->currency, sizeof out->currency, contract->contractCurrency);
+  }
+  else if (dynamicEnabled && (dynamic != NULL))
+  {
+    memcpy(out->currency, dynamic->currency, sizeof out->currency - 1u);
+  }
+
+  for (int channel = 0; channel < LOGGER_CONTRACT_CHANNEL_COUNT; channel++)
+  {
+    loggerContractChannelPrice* price = &out->channel[channel];
+
+    if (dynamicEnabled && (dynamic != NULL) && dynamic->hasPrice[channel])
+    {
+      if ((contract == NULL) ||
+          (strncasecmp(dynamic->currency, contract->contractCurrency, 3) == 0))
+      {
+        for (int index = 0; index < 2; index++)
+        {
+          price->source[index] = LOGGER_CONTRACT_PRICE_DYNAMIC;
+          price->price[index] = dynamic->price[channel];
+        }
+
+        continue;
+      }
+
+      price->dynamicRejected = true;
+    }
+
+    price->dynamicFallback = dynamicEnabled;
+    contractChannelPrice(contract, (loggerContractChannel_t)channel, instantUnix, price);
   }
 }
 
@@ -3999,11 +4167,204 @@ uint8_t loggerContractResolveCharges(const loggerContract* contract, int64_t fro
               (charge->chargeName[0] != '\0') ? charge->chargeName : charge->id);
     accrual->category = charge->category;
     accrual->channel = charge->channel;
-    accrual->amount = charge->amount * fraction;
+    accrual->amount = charge->amount * chargeGrossFactor(contract, charge) * fraction;
     count++;
   }
 
   return count;
+}
+
+//-- Lowers *next to candidate when that lies after instant.
+static void takeBoundary(int64_t candidate, int64_t instant, int64_t* next)
+{
+  if ((candidate > instant) && (candidate < *next))
+  {
+    *next = candidate;
+  }
+}
+
+//-- The next local occurrence of a minute of day, today or tomorrow. Each DST
+//-- reading counts only when the clock really shows that time, so the repeated
+//-- autumn hour yields both edges.
+static void takeClockBoundary(int minuteOfDay, int64_t instant, int64_t* next)
+{
+  time_t seconds = (time_t)instant;
+  struct tm today;
+  localtime_r(&seconds, &today);
+
+  for (int day = 0; day < 2; day++)
+  {
+    for (int summer = 0; summer < 2; summer++)
+    {
+      struct tm parts = today;
+      parts.tm_mday += day;
+      parts.tm_hour = minuteOfDay / 60;
+      parts.tm_min = minuteOfDay % 60;
+      parts.tm_sec = 0;
+      parts.tm_isdst = summer;
+      const time_t candidate = mktime(&parts);
+      struct tm shown;
+      localtime_r(&candidate, &shown);
+
+      if ((shown.tm_hour == ((minuteOfDay / 60) % 24)) && (shown.tm_min == (minuteOfDay % 60)))
+      {
+        takeBoundary((int64_t)candidate, instant, next);
+      }
+    }
+  }
+}
+
+int64_t loggerContractNextPriceBoundary(const loggerContract* contract, int64_t instantUnix)
+{
+  if (contract == NULL)
+  {
+    return INT64_MAX;
+  }
+
+  int64_t next = nextRevisionStart(contract, instantUnix);
+  const loggerContractRevision* revision =
+      loggerContractActiveRevisionAt(contract, (time_t)instantUnix);
+
+  if (revision == NULL)
+  {
+    return next;
+  }
+
+  for (uint8_t position = 0; position < revision->chargeCount; position++)
+  {
+    const int chargeIndex = findChargeIndex(contract, revision->chargeIds[position]);
+
+    if ((chargeIndex < 0) || (contract->charges[chargeIndex].basis != LOGGER_CONTRACT_CHARGE_UNIT))
+    {
+      continue;
+    }
+
+    const loggerContractCharge* charge = &contract->charges[chargeIndex];
+
+    if (charge->hasEffectiveFrom)
+    {
+      takeBoundary(charge->effectiveFromUnix, instantUnix, &next);
+    }
+
+    if (charge->hasEffectiveUntil)
+    {
+      takeBoundary(charge->effectiveUntilUnix, instantUnix, &next);
+    }
+  }
+
+  const char* planIds[LOGGER_CONTRACT_CHANNEL_COUNT] = {revision->importPlan, revision->exportPlan,
+                                                        revision->gasPlan};
+
+  for (int channel = 0; channel < LOGGER_CONTRACT_CHANNEL_COUNT; channel++)
+  {
+    const loggerContractPlan* plan = loggerContractFindPlan(contract, planIds[channel]);
+
+    if ((plan == NULL) || (plan->pricingMode != LOGGER_CONTRACT_MODE_SCHEDULE))
+    {
+      continue;
+    }
+
+    //-- Midnight changes the weekday.
+    takeClockBoundary(0, instantUnix, &next);
+
+    for (uint8_t position = 0; position < plan->scheduleCount; position++)
+    {
+      const loggerContractSchedule* rule =
+          loggerContractFindSchedule(contract, plan->scheduleIds[position]);
+
+      if (rule == NULL)
+      {
+        continue;
+      }
+
+      int starts[2];
+      int ends[2];
+      const uint8_t count = scheduleIntervals(rule, starts, ends);
+
+      for (uint8_t index = 0; index < count; index++)
+      {
+        takeClockBoundary(starts[index], instantUnix, &next);
+        takeClockBoundary(ends[index], instantUnix, &next);
+      }
+    }
+  }
+
+  return next;
+}
+
+//-- True for a charge the fixed costs are made of.
+static bool isRecurringCost(const loggerContractCharge* charge)
+{
+  return (charge->basis == LOGGER_CONTRACT_CHARGE_RECURRING) && charge->hasAmount &&
+         (charge->period != LOGGER_CONTRACT_PERIOD_INVOICE);
+}
+
+void loggerContractResolveFixedCosts(const loggerContract* contract, int64_t fromUnix,
+                                     int64_t toUnix, loggerContractFixedCosts* out)
+{
+  if (out == NULL)
+  {
+    return;
+  }
+
+  memset(out, 0, sizeof *out);
+
+  if ((contract == NULL) || (toUnix <= fromUnix))
+  {
+    return;
+  }
+
+  for (uint8_t index = 0; index < contract->chargeCount; index++)
+  {
+    const loggerContractCharge* charge = &contract->charges[index];
+
+    if (isRecurringCost(charge))
+    {
+      out->amount += charge->amount * chargeGrossFactor(contract, charge) *
+                     chargeFraction(contract, index, fromUnix, toUnix);
+    }
+  }
+
+  //-- Coverage: walk the stretches between revision starts and charge dates.
+  out->complete = true;
+
+  for (int64_t at = fromUnix; at < toUnix;)
+  {
+    const loggerContractRevision* revision = loggerContractActiveRevisionAt(contract, (time_t)at);
+    int64_t next = nextRevisionStart(contract, at);
+    bool applies = false;
+
+    for (uint8_t index = 0; index < contract->chargeCount; index++)
+    {
+      const loggerContractCharge* charge = &contract->charges[index];
+
+      if (!isRecurringCost(charge))
+      {
+        continue;
+      }
+
+      if (charge->hasEffectiveFrom)
+      {
+        takeBoundary(charge->effectiveFromUnix, at, &next);
+      }
+
+      if (charge->hasEffectiveUntil)
+      {
+        takeBoundary(charge->effectiveUntilUnix, at, &next);
+      }
+
+      if ((revision != NULL) && revisionHasCharge(contract, revision, index) &&
+          (!charge->hasEffectiveFrom || (charge->effectiveFromUnix <= at)) &&
+          (!charge->hasEffectiveUntil || (charge->effectiveUntilUnix > at)))
+      {
+        applies = true;
+      }
+    }
+
+    out->configured = out->configured || applies;
+    out->complete = out->complete && applies;
+    at = next;
+  }
 }
 
 //-- --------------------------------------------------------------------------

@@ -2423,7 +2423,14 @@ static void answerContractLoadName(int fd, const char* name)
   fclose(file);
   text[readCount] = '\0';
 
-  loggerContract* model = calloc(1, sizeof *model);
+  //-- PSRAM first: the model is too large to take from internal RAM.
+  loggerContract* model = heap_caps_calloc(1, sizeof *model, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
+  if (model == NULL)
+  {
+    model = calloc(1, sizeof *model);
+  }
+
   loggerContractParseResult parse;
   memset(&parse, 0, sizeof parse);
 

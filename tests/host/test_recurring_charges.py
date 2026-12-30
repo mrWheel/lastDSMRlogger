@@ -29,6 +29,7 @@ functions = "".join(
         "daysFromCivil",
         "civilToUnix",
         "findChargeIndex",
+        "chargeGrossFactor",
         "loggerContractActiveRevisionAt",
         "civilPeriodStart",
         "recurringFraction",
