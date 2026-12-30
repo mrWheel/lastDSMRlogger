@@ -470,83 +470,42 @@ esp_err_t loggerSettingsSave(const loggerSettingsConfig* config)
   return ESP_OK;
 }
 
-uint8_t loggerSettingsApplyDueTariffSchedules(void)
+#define NVS_KEY_PRICING_MIGRATED "priceMigr"
+
+bool loggerSettingsPricingMigrated(void)
 {
-  //-- A clock below the floor has never synchronised: no schedule can tell
-  //-- yet whether its effective instant has arrived, so all stay pending.
-  time_t now = time(NULL);
+  nvs_handle_t handle;
+  uint8_t value = 0u;
 
-  if (now < LOGGER_SETTINGS_CLOCK_FLOOR)
+  if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK)
   {
-    return 0u;
+    return false;
   }
 
-  loggerSettingsConfig config;
+  esp_err_t result = nvs_get_u8(handle, NVS_KEY_PRICING_MIGRATED, &value);
+  nvs_close(handle);
+  return (result == ESP_OK) && (value != 0u);
+}
 
-  if (loggerSettingsLoad(&config) != ESP_OK)
+esp_err_t loggerSettingsSetPricingMigrated(void)
+{
+  nvs_handle_t handle;
+  esp_err_t result = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+
+  if (result != ESP_OK)
   {
-    return 0u;
+    return result;
   }
 
-  uint8_t applied = 0u;
+  result = nvs_set_u8(handle, NVS_KEY_PRICING_MIGRATED, 1u);
 
-  for (size_t index = 0u; index < LOGGER_SETTINGS_TARIFF_SCHEDULE_COUNT; index++)
+  if (result == ESP_OK)
   {
-    loggerTariffSchedule* schedule = &config.tariffSchedules[index];
-
-    if ((schedule->effectiveFromUnix == 0) || (schedule->effectiveFromUnix > now))
-    {
-      continue;
-    }
-
-    //-- The effective instant has arrived: the scheduled rate takes over the
-    //-- live price and the schedule clears, so the pricing engine (which only
-    //-- ever reads the live prices) values the next reading with it.
-    float* livePrice = NULL;
-
-    switch (index)
-    {
-    case LOGGER_TARIFF_SCHEDULE_IMPORT1:
-      livePrice = &config.tariff1ImportPricePerKwh;
-      break;
-    case LOGGER_TARIFF_SCHEDULE_IMPORT2:
-      livePrice = &config.tariff2ImportPricePerKwh;
-      break;
-    case LOGGER_TARIFF_SCHEDULE_EXPORT1:
-      livePrice = &config.tariff1ExportPricePerKwh;
-      break;
-    case LOGGER_TARIFF_SCHEDULE_EXPORT2:
-      livePrice = &config.tariff2ExportPricePerKwh;
-      break;
-    case LOGGER_TARIFF_SCHEDULE_GAS:
-      livePrice = &config.tariffGasPricePerM3;
-      break;
-    default:
-      break;
-    }
-
-    if (livePrice != NULL)
-    {
-      *livePrice = schedule->scheduledPrice;
-      schedule->scheduledPrice = 0.0f;
-      schedule->effectiveFromUnix = 0;
-      applied++;
-    }
+    result = nvs_commit(handle);
   }
 
-  if (applied == 0u)
-  {
-    return 0u;
-  }
-
-  if (loggerSettingsSave(&config) != ESP_OK)
-  {
-    LOGGER_LOGE(tag, "applying the due tariff schedules could not be persisted");
-    return 0u;
-  }
-
-  LOGGER_LOGI(tag, "applied %u due tariff schedule change(s): the new prices are in use", applied);
-  return applied;
+  nvs_close(handle);
+  return result;
 }
 
 //-- --------------------------------------------------------------------------
@@ -962,6 +921,13 @@ static void writeSettingsIni(IniWriter* writer, const loggerSettingsConfig* conf
 
   iniWriteSection(writer, "tariffs");
   iniWriteText(writer, "dynamicTariffs", config->dynamicTariffsEnabled ? "true" : "false");
+  //-- The contract holds the prices; the legacy keys are only written while
+  //-- they still await the migration.
+  if (loggerSettingsPricingMigrated())
+  {
+    return;
+  }
+
   iniWritePrice(writer, "tariff1Delivered", (double)config->tariff1ImportPricePerKwh);
   iniWritePrice(writer, "tariff1DeliveredScheduled",
                 (double)config->tariffSchedules[LOGGER_TARIFF_SCHEDULE_IMPORT1].scheduledPrice);

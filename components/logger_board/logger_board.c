@@ -1533,19 +1533,18 @@ static void drawPhasePowerView(BoardScreen screen)
   //-- The direction word sits a little lower than right under the header.
   int labelY = PANEL_TITLE_H + 12;
   int costY = height - PANEL_STATUS_H - FONT_COST_PX - 4;
-  float costPerKwh = 0.0f;
-  float returnPerKwh = 0.0f;
+  float costPerKwh = NAN;
+  float returnPerKwh = NAN;
+  uint8_t dynamicPrices = 0u;
   char currency[LOGGER_BOARD_CURRENCY_MAX] = "EUR";
   char text[32];
 
-  //-- The active price per kWh for both directions, from the tariff price
-  //-- provider the application installed (dynamic prices with the manual
-  //-- fallback, picked by the frame's tariff indicator); without a provider
-  //-- the cost line simply shows zero on the default currency.
+  //-- The effective price per kWh for both directions, from the provider the
+  //-- application installed.
   if (board.tariffGetter != NULL)
   {
-    board.tariffGetter(snapshot->tariffIndicator, &costPerKwh, &returnPerKwh, currency,
-                       sizeof currency);
+    dynamicPrices = board.tariffGetter(snapshot->tariffIndicator, &costPerKwh, &returnPerKwh,
+                                       currency, sizeof currency);
   }
 
   if (currency[0] == '\0')
@@ -1618,7 +1617,18 @@ static void drawPhasePowerView(BoardScreen screen)
   float pricePerKwh = isImport ? costPerKwh : returnPerKwh;
   double costAmount = ((double)shownWatts / 1000.0) * (double)pricePerKwh;
 
-  snprintf(text, sizeof text, "Cost kWh. %s %.2f", currency, costAmount);
+  uint8_t dynamicBit =
+      isImport ? LOGGER_BOARD_PRICE_IMPORT_DYNAMIC : LOGGER_BOARD_PRICE_EXPORT_DYNAMIC;
+
+  if (isnan(pricePerKwh))
+  {
+    snprintf(text, sizeof text, "Cost kWh. no price");
+  }
+  else
+  {
+    snprintf(text, sizeof text, "Cost kWh. %s %.2f%s", currency, costAmount,
+             ((dynamicPrices & dynamicBit) != 0u) ? " dyn" : "");
+  }
   drawLeftText(costY, text, FONT_COST_PX, TFT_EC11_WHITE, TFT_EC11_BLACK);
 
   drawStatusLine(width, height);

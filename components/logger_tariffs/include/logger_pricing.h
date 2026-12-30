@@ -9,24 +9,18 @@
 //-- over through loggerReceiverSetReadingHook), each validated channel
 //-- delta is calculated once, and the delta of a reading gap is priced in
 //-- slices that split at the local hour boundaries (carrying the day and
-//-- month boundaries with them) and, while the dynamic tariffs are on, at
-//-- the boundaries of the tariff table intervals the gap crosses. Every
-//-- priced slice is added to the hour, day and month accumulator at once —
-//-- the fan-out happens before retention can discard anything, so the
-//-- month stays correct when contributing hours and days have already been
-//-- overwritten.
+//-- month boundaries with them), at the contract's price boundaries and,
+//-- while the dynamic tariffs are on, at the edges of the tariff intervals.
+//-- Every priced slice is added to the hour, day and month accumulator at
+//-- once, so the month stays correct when contributing hours and days have
+//-- already been overwritten.
 //--
-//-- Fixed mode prices per register: Import = dT1Import x rateT1Import +
-//-- dT2Import x rateT2Import (export likewise, gas = correctedDelta x
-//-- gasRate); the meter's tariff indicator only labels the live rate, it
-//-- never prices a historical delta. Dynamic mode applies the one interval
-//-- price of a direction to the whole delta of that direction, resolved at
-//-- the measurement time of each slice; a slice the table does not cover
-//-- keeps the manual price. A delta whose gap crosses a boundary without a
-//-- boundary reading is allocated proportionally to the elapsed seconds;
-//-- such an allocation over a gap longer than the estimated threshold is
-//-- flagged estimated on the bucket, while missing coverage stays missing
-//-- and is never invented from an absent telegram.
+//-- Prices come from loggerContractResolvePrices alone: the covering dynamic
+//-- price per channel, else the contract's rate, else unavailable (never
+//-- zero; the period is flagged unpriced). A delta whose gap crosses a price
+//-- boundary is allocated by elapsed time and flagged estimated; missing
+//-- coverage is never invented from an absent telegram. The contract's fixed
+//-- costs accrue into nc from a persisted watermark (fixed.state).
 //--
 //-- The engine keeps one open bucket per ring (key, the amounts not yet in the
 //-- ring row, the period quantities, the coverage and the estimated flag). The
@@ -42,6 +36,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "logger_contract.h"
 #include "logger_receiver.h"
 #include "logger_store.h"
 
@@ -87,23 +82,25 @@ void loggerTariffsPricingDiscardOpenAmount(loggerMeterRing_t ring, uint64_t key,
 //-- --------------------------------------------------------------------------
 
 //-- One period's record of the auxiliary billing layer: the measurement
-//-- coverage and watermarks, the estimated flag, the recurring charge
-//-- accrual of the period (the fixed charges the pricing engine accrued
-//-- over it) and the currency it priced in, plus the autumn repeated-hour
+//-- coverage and watermarks, the price flags and the currency it priced in,
+//-- plus the autumn repeated-hour
 //-- breakdown of hour periods (the second occurrence's UTC hour, coverage
 //-- and amounts; the first occurrence's totals are the record totals minus
 //-- these). The records live in versioned auxiliary storage on the meter
 //-- store volume (pricing.aux, checksummed and atomically replaced), so
-//-- the coverage and the accruals survive a reboot and stay available for
+//-- the coverage and flags survive a reboot and stay available for
 //-- invoice reconciliation independently of the short ring retention. The
 //-- web layer reads them through loggerTariffsPricingGetAux to extend the
 //-- period graphs with rates and coverage metadata.
 #define LOGGER_PRICING_AUX_ESTIMATED 1u
 #define LOGGER_PRICING_AUX_REPEATED_HOUR 2u
-//-- The accrual comes from a contract and replaces the network amount.
+//-- 4 and 8 were written by earlier firmware and are not reused.
 #define LOGGER_PRICING_AUX_CONTRACT 4u
-//-- The period was still open when the accrual was computed.
 #define LOGGER_PRICING_AUX_PARTIAL 8u
+//-- A quantity of the period had no price: its money is not in the amounts.
+#define LOGGER_PRICING_AUX_UNPRICED 16u
+//-- A dynamic price priced part of the period.
+#define LOGGER_PRICING_AUX_DYNAMIC 32u
 
 typedef struct
 {
@@ -114,7 +111,7 @@ typedef struct
   uint32_t coveredSec;          //-- seconds inside the period with a reading
   uint32_t firstUnix;           //-- UTC seconds of the first priced slice
   uint32_t lastUnix;            //-- UTC seconds of the last priced slice
-  float chargeAccrualEuro;      //-- recurring charge accrual of the period
+  float chargeAccrualEuro;      //-- earlier firmware only, written as 0
   uint32_t dupSecondStartUnix;  //-- UTC hour of the second occurrence (0: none)
   uint32_t dupSecondCoveredSec; //-- coverage of the second occurrence
   float dupSecondImportEuro;    //-- import amount of the second occurrence
@@ -127,6 +124,33 @@ typedef struct
 //-- the layer existed or a period the storage never closed). Thread-safe:
 //-- the web task reads while the store task writes.
 bool loggerTariffsPricingGetAux(loggerMeterRing_t ring, uint64_t key, loggerPricingAuxRecord* out);
+
+//-- --------------------------------------------------------------------------
+//-- Active prices and fixed costs
+//-- --------------------------------------------------------------------------
+
+//-- The effective prices at this moment, for every consumer of an active
+//-- price, and whether fixed costs are configured now (may be NULL). False
+//-- while the clock is not synchronised.
+bool loggerTariffsPricingResolveNow(loggerContractPrices* out, bool* outFixedConfigured);
+
+//-- Store hook: the accrued fixed costs of the open period, after bringing
+//-- the accrual up to now. NAN for another period (leave its row). False
+//-- while the contract does not own the fixed costs. The caller holds the
+//-- store amend lock.
+bool loggerTariffsPricingGetOpenFixedCosts(loggerMeterRing_t ring, uint64_t key, double* outEuro);
+
+//-- Store hook: the contract's fixed costs of a whole period (imports). False
+//-- when the contract configures none for it.
+bool loggerTariffsPricingPeriodFixedCosts(loggerMeterRing_t ring, uint64_t key, double* outEuro);
+
+//-- Store hook: the contract's mean import and export price of the two
+//-- registers and the gas price at the start of a period (imports).
+bool loggerTariffsPricingPeriodRates(loggerMeterRing_t ring, uint64_t key, float rates[3]);
+
+//-- Flags a period whose imported amounts were derived from the contract, or
+//-- had no price for part of the use.
+void loggerTariffsPricingMarkImported(loggerMeterRing_t ring, uint64_t key, bool unpriced);
 
 //-- --------------------------------------------------------------------------
 //-- Lifecycle

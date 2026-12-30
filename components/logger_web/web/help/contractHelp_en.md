@@ -1,47 +1,48 @@
 <!--
-fileVersion: [2] - 28-12-2026 - 09:25
+fileVersion: [3] - 30-12-2026 - 12:00
 
-Buildnumber: 2
-Last update-date: 2026-12-28
+Buildnumber: 5
+Last update-date: 2026-12-30
 -->
 
-# Energy contract — how the logger prices your energy
+# Energy contract: how the logger prices your energy
 
-This help explains every field of the **Contract** settings panel
-(System → Settings → Contract), what each drop-down choice means and how
-the choices drive the euro amounts the logger stores. You can reach it at
-any time with the **[Help]** button of that panel.
+This help explains the **Contract** group (Settings → Contract), what each
+choice calculates and how the choices drive the amounts the logger stores.
+The **[Help]** button of that group opens it.
 
 ## 1. What the contract is
 
-The energy contract is one billing document — `energyContract.ini` — that
-lives in the root of the logger's storage volume. It says **which prices
-the logger values your meter readings with**: the import and export rates
-of electricity, the gas rate, the fixed charges and the currency.
+The energy contract is one document, `energyContract.ini`, in the root of
+the logger's storage volume. It holds **every fixed price and recurring
+cost**: the import and export rates of electricity, the gas rate, the fixed
+charges and the currency. The **Tariffs** settings only hold the **Dynamic
+Tariffs** switch.
 
-- **Installed: yes** — every euro amount in the hours, days and months
-  rings is calculated from the contract.
-- **Installed: no** — the logger prices with the **Tariffs** settings
-  instead: the manual Tariff 1/2 prices, the dynamic tariff switch and
-  the monthly network amount.
+- **Installed: yes (pricing runs on it)**: the contract prices your readings.
+- **Installed: no**: only the dynamic tariff feed can price, when **Dynamic
+  Tariffs** is on. Everything else is unpriced, never counted as zero cost,
+  and no fixed costs are accrued.
 
-A contract never changes stored history: when you save one, the pricing
-engine picks it up **from the next reading on**; periods that are already
-closed keep the amounts they were valued with.
+Saving a contract never recalculates stored amounts. It applies to what the
+logger prices after the save.
 
-Files the contract puts on the volume:
+### Which price applies
 
-- `energyContract.ini` — the document itself.
-- `energyContract.ini.bak` — the previous document (last known good),
-  kept beside the new one until the new one is durable.
-- `contract.state` — which revision is active and how far the pricing
-  has caught up.
-- `pricing.aux` — per-period coverage, the estimated flag, the currency
-  and the recurring-charge accrual behind the all-in amount.
+Per channel, in this order:
+
+1. The dynamic feed price, when **Dynamic Tariffs** is on, the feed covers
+   that moment and channel and the feed uses the contract's currency.
+2. Else the rate of the revision in effect (or the plan's fallback rate).
+3. Else **unpriced**.
+
+A feed price of zero or below is a price. Feed prices are final amounts per
+kWh (gas: per m³): the contract adds no charges and no VAT to them. The feed
+also takes the place of fixed rates. With the switch off the feed is ignored.
+Recurring costs apply either way. The feed arrives over MQTT or the API; the
+**Tariffs** view shows it.
 
 ## 2. The three channels and the meter registers
-
-The logger prices three channels, each fed by its own meter registers:
 
 | Channel | Registers (OBIS) | What flows |
 |---|---|---|
@@ -49,299 +50,317 @@ The logger prices three channels, each fed by its own meter registers:
 | Export | `1-0:2.8.1` (T1) and `1-0:2.8.2` (T2) | kWh you fed back (a credit) |
 | Gas | `0-1:24.2.1` | m³ of gas |
 
-T1 and T2 are the meter's two tariffs. The meter's tariff indicator
-(`0-0:96.14.0`) shows which tariff is active **now** — in the Netherlands
-usually night/day or off-peak/peak. The indicator never re-prices
-history: every kilowatt-hour is valued with the rate of the register it
-ran through (register plans) or with the one rate of the channel (fixed
-plans).
+T1 and T2 are the meter's two tariffs. With a dual rate every kWh gets the
+rate of the register it was counted in; with a single rate both registers
+get that rate.
 
 ## 3. The panel
 
 ### Status rows
 
-- **Installed** — whether a contract file is on the volume and pricing
-  runs on it.
-- **Active revision** — the revision in effect right now.
-- **Revisions** — every revision with its effective-from instant and its
-  state: *(active)*, *(scheduled)* (starts in the future) or
-  *(superseded)*.
+- **Installed**: whether the logger has a contract it prices with.
+- **Active revision**: the revision in effect now.
+- **Next change**: the first scheduled revision and its start.
+- **Prices now**: the price of import and export (T1, T2) and gas with its
+  source (contract or dynamic) or **unpriced**, plus the revision and whether
+  fixed costs are configured. Notes: **fallback rate**, **no dynamic price now**
+  (the switch is on but the feed does not price this channel) and **feed
+  currency differs** (the feed price is refused). Without a set clock no prices
+  are shown.
 
-### Basic setup
+### Revisions
 
-The basic setup writes a minimal document for the plans you choose. It
-never saves by itself: **[Build INI]** fills the document box, you review
-it, then **[Validate]** and **[Save]**.
+A revision is one dated set of prices. The table shows **ID**, **Effective
+from**, **Effective until** (the start of the next one), **Status**
+(**Historical**, **Active**, **Scheduled** or **Removed (no prices)**) and
+**Actions**.
 
-- **Contract currency** — the ISO code written next to every contract
-  amount (three letters, `EUR` default). It labels the amounts; the
-  logger never converts currencies.
-- **Effective from** — the local date and time (billing timezone) at
-  which the revision starts. The device switches to the revision
-  automatically when the moment arrives. Consumption before that instant
-  keeps the rates that were active then.
-- **Electricity import plan / Electricity export plan / Gas plan** — the
-  pricing rule of each channel; the hint under each drop-down explains
-  the calculation of the chosen option. The rate fields appear only for
-  the choices that need them.
+- **Add revision**: fill in **New revision from** (date and time) and choose
+  **Copy of** (a revision, or **Nothing (start empty)**). Only the very first
+  revision may be left without a start. Nothing is stored until you press
+  **Save** in the editor.
+- **Edit**: opens the editor on that revision.
+- **Delete**: needs a synchronised clock, and a document keeps at least one
+  revision. Two kinds can go: a **Scheduled** one (it never took effect; the
+  revision before it simply continues) and a historical one that **ended at
+  least one calendar year ago**. The interval of the latter stays as
+  **Removed**, so that no earlier revision stretches over it; adjacent removed
+  intervals merge, and a removed first revision disappears. The active
+  revision and more recent history cannot be deleted. Definitions only that
+  revision used are removed; stored amounts stay. Download the `.ini` first.
 
-### The document box and its buttons
+### The revision editor
 
-- **Validate** — parses the document on the device and reports the first
-  problem (section, property, line) without saving anything.
-- **Save** — writes the document and the activation state to the volume;
-  the pricing engine uses it from the next reading on. When another page
-  saved in between, your save is stale: the device refuses it and the
-  panel reloads the current document (repeat the save then).
-- **Download .ini** — saves the document box as `energyContract.ini` on
-  your computer.
-- **Seed from current rates** — builds the document from the current
-  **Tariffs** settings (Tariff 1/2 Delivered and Received, Tariff Gas,
-  and the monthly network amount as a recurring charge) and saves it.
-  The legacy pricing keeps running until the save installs the contract;
-  review every figure before saving.
+- **Effective from**: local date and time.
+- **Contract default VAT % (all revisions)**: used by every price with
+  **Add VAT** that has no percentage of its own.
+- **Electricity import plan**, **Electricity export plan** and **Gas plan**
+  (section 4), with their rates.
+- Per rate: the price per kWh or per gas unit, **VAT** (**VAT included in the
+  price** or **Add VAT to the price**) and, for the latter, **VAT %**.
+- Per **Recurring charge**: its name, **Category** (**Fixed supply**,
+  **Network**, **Tax or tax credit**, **Feed-in fee**, **Credit**), **Amount**
+  (negative is a credit), **Period** (**Per day**, **Per month**, **Per year**),
+  **VAT** (**VAT included in the amount**, **Add VAT to the amount**, **Zero
+  rated**, **VAT exempt**), **VAT %** and **Remove charge**. **Add recurring
+  charge** adds a line; a new line is prorated on calendar days.
+- **Save** validates and stores; **Cancel** drops your changes.
 
-## 4. The plan drop-downs and what each choice calculates
+Per-unit charges and other lines the editor cannot show are listed and kept;
+change them with **Import .ini**. Definitions shared with another revision are
+copied before they change, so other revisions stay as they are (the contract
+default VAT % is the exception). Choosing another kind of plan creates a new
+plan: extra settings such as a fallback rate are not taken over (the gas
+conversion settings are). **Save** asks for confirmation when you change a
+revision that has started, move a start, add a revision that starts in the
+past or change the default VAT %.
 
-### Electricity import plan
+### VAT
 
-| Choice | What it means | How the import amount is calculated |
-|---|---|---|
-| Fixed single rate | One rate for the whole channel | Import € = (ΔT1 + ΔT2) × rate 1 — every imported kWh, whatever register it ran through |
-| Fixed dual rate (T1 + T2) | One rate per register | Import € = ΔT1 × rate 1 + ΔT2 × rate 2 — rate 1 prices `1-0:1.8.1`, rate 2 prices `1-0:1.8.2` |
-| Dynamic tariff feed | The tariff table prices the channel | Every priced slice takes the import price of the tariff-table interval active at that instant; a slice the table does not cover falls back to the manual **Tariff 1 Delivered** price of the Tariffs settings |
+**VAT included** means the number you enter is what you pay. With **Add VAT**
+the percentage of that line is added, or, when it is empty, the contract
+default. Dynamic feed prices and fallback rates already include VAT.
 
-### Electricity export plan
+### Document buttons
 
-| Choice | What it means | How the export amount is calculated |
-|---|---|---|
-| No export | The channel stays unpriced | Exported kWh earn no credit; the export amount stays 0 |
-| Fixed single rate | One rate for the whole channel | Export € = (ΔErT1 + ΔErT2) × rate 1 — a credit; a negative rate turns it into a charge |
-| Fixed dual rate (T1 + T2) | One rate per register | Export € = ΔErT1 × rate 1 + ΔErT2 × rate 2 |
-| Dynamic tariff feed | The tariff table prices the channel | Every priced slice takes the export price of the active interval; uncovered slices fall back to the manual **Tariff 1 Received** price |
+- **Validate**: checks the open editor, or else the stored document, without
+  saving.
+- **Import .ini**: replaces the whole document after validation and a
+  confirmation. It may only leave out revisions that **Delete** would accept
+  and may not move a revision that already started into the future.
+- **Download .ini**: downloads the stored document as `energyContract.ini`.
 
-### Gas plan
+A save is refused when another page saved in between; open the revision
+again.
 
-| Choice | What it means | How the gas amount is calculated |
-|---|---|---|
-| No gas | The channel stays unpriced | The gas amount stays 0, whatever the meter reports |
-| Fixed single rate (per m³) | One rate per cubic metre | Gas € = Δm³ × rate — the full document can add a volume correction factor and a billing-unit conversion |
+### Imported contract
 
-A channel whose revision has no plan keeps its amount at **0** — the
-console reports this once per boot ("contract prices no import yet").
+On the first start of firmware with contract pricing, the former price and
+network-cost settings become the contract (once the clock is set; nothing
+happens when they were all zero). If a contract already on the device billed
+differently, the group shows **Imported contract** with the differences. That
+old contract is not used until you press **Accept imported contract**;
+**Keep current prices** dismisses it. **Download imported .ini** saves it.
+After either choice the file stays on the volume as
+`energyContract.original.ini`. If the migration could not be stored, the
+group says so and the device tries again after a restart.
 
-## 5. How a telegram becomes a euro amount
+## 4. The plan choices
 
-1. Every accepted telegram feeds the pricing engine. Each channel keeps
-   the previous reading as its baseline.
-2. The validated difference (new reading − baseline) is the energy of
-   the gap. An implausible jump is refused (only the baseline moves), so
-   a meter reset or replacement never bills a phantom spike.
-3. The gap is cut into slices: at every local hour and day/month
-   boundary it crosses, at every contract revision boundary, and (for
-   dynamic plans) at every tariff-table interval boundary.
-4. Every slice is priced with the rates resolved **at the slice's
-   start**: fixed, register and schedule plans use the contract rate
-   (normalised to the final gross amount — VAT applied exactly once, MWh
-   prices ride down to kWh); dynamic plans use the interval price.
-5. The slice's share of every channel delta (its elapsed seconds over
-   the gap) is multiplied with the rate and lands in the open **hour,
-   day and month** bucket at once — the three rings never disagree.
-6. When a period closes, its amounts are stored in the ring record
-   (Import €, Export €, Gas €) and the auxiliary layer notes the
-   coverage, the currency and the recurring-charge accrual. A new period
-   seeds from the stored record, so amounts continue across reboots.
-7. Amounts are marked **estimated** when the spread inside the gap is
-   unknown (a gap longer than two minutes is allocated proportionally to
-   its elapsed seconds) or when a fallback price stood in.
+### Electricity import and export
 
-The rings store **amounts, never prices**: the €/kWh columns of the
-tables are back-calculated (amount ÷ kWh) for display.
+| Choice | Amount |
+|---|---|
+| No plan | No amount; a period with use on this channel is marked ⚠ |
+| Fixed single rate | (ΔT1 + ΔT2) × rate |
+| Fixed dual rate (T1 + T2) | ΔT1 × rate T1 + ΔT2 × rate T2; a rate left empty leaves that tariff unpriced |
+| Dynamic tariff feed | The feed price of each interval |
+| Advanced plan (kept as it is) | Shown for a plan the editor cannot edit, such as time-of-use rules |
 
-The contract prices the rings — the stored amounts behind Show RingFile,
-the graphs, the editor and the all-in total. Three things stay on the
-**Tariffs** settings: the dynamic fallback prices above, the ring's
-**Netw.** column (the monthly network amount prorated: full per month,
-one thirtieth per day, one thirtieth of a day per hour) and the TFT
-panel's live `Cost kWh` line.
+For export the amount is a credit (it is subtracted); a negative export rate
+turns it into a charge.
 
-## 6. Charges and the all-in amount
+### Gas
 
-Beyond the rates, a revision can carry charge lines (`[Charge.<id>]`):
+| Choice | Amount |
+|---|---|
+| No plan | No amount; a period with gas use is marked ⚠ |
+| Fixed single rate | Δm³ × rate (with the conversion of section 7) |
+| Dynamic tariff feed | Δm³ × the gas price of each interval |
+| Advanced plan (kept as it is) | Shown for a plan the editor cannot edit |
 
-- **unit** — a charge or credit per kWh/m³ that rides on top of the
-  channel's quantity.
-- **recurring** — a fixed amount per period (the network fee is the
-  classic example), prorated over the period: by elapsed time, by
-  calendar days or by complete billing periods. Periods are local
-  calendar days, months and years.
-- **levy** — a percentage on a taxed subtotal.
-- **adjustment** — an invoice line (discount, advance); it belongs to
-  the invoice and stays out of the running totals.
+The feed is only used while **Dynamic Tariffs** is on. A **Dynamic tariff
+feed** plan has no rate of its own: with the switch off, or where the feed has
+no price, only a fallback rate (set in the `.ini`) prices it.
 
-Categories name what a line is: variable supply, fixed supply, network,
-tax, export fee, credit or invoice adjustment. Periods are day, month,
-year or invoice.
+## 5. How readings become amounts
 
-The **all-in amount** of a period follows one formula:
+1. Each accepted telegram gives the meter counters. The difference with the
+   previous reading is the use. The first reading after a restart only sets
+   the starting point, so use while the logger was off gets no amount. A
+   counter that falls or jumps implausibly only moves the starting point.
+2. That use is split at every local hour, at every contract price change (a
+   revision start, a dated charge or a time-of-use edge) and at dynamic
+   interval edges, in proportion to elapsed time.
+3. Each part is priced with the price in force at its start and added to the
+   hour, day and month rows.
+4. A part without a price adds no money and marks the period ⚠. A period in
+   which the feed was used is marked ⚡.
+5. A gas reading arrives after its capture time. The amount is booked at the
+   capture time and the gas counter of a period that ended in between is
+   corrected too.
 
-**all-in = Import − Export + Gas + the charge accrual**
+The rows store **amounts, never prices**: the €/kWh and €/m³ columns are
+calculated back (amount ÷ quantity). Stored amounts only change by your own
+actions, such as editing in the **Edit** view (where **Add Tariffs** fills
+rows without amounts using today's contract prices) or importing data.
 
-(the contract's prorated recurring charges; the legacy monthly network
-amount when no contract runs). The graphs' Costs presentation shows it
-next to the derived rates: the effective import rate (Import ÷ gross
-import kWh), the all-in electricity rate (all-in ÷ gross import kWh) and
-the effective gas price (Gas ÷ m³).
+### Fixed costs and the total
 
-## 7. Revisions
+The **Fixed costs** column holds the recurring charges accrued in the period,
+also when no telegrams arrive; the open period shows the amount up to now.
+They need a set clock and an installed contract. What has accrued is not
+recalculated after a contract change.
 
-A revision is one dated rate set: `effectiveFrom` plus the three plan
-references and the charge list. The device always prices with the
-revision whose `effectiveFrom` is the latest at-or-before the instant —
-a revision without `effectiveFrom` runs from the beginning of time.
+With calendar days every local day of a month gets the same share, 23 and 25
+hour days included. Example: a monthly charge of 75.00 from 1 to 7 January
+and 44.08 from 8 to 31 January gives 51.06 for January.
 
-- A revision ahead of now shows as *(scheduled)* and takes over by
-  itself at its instant.
-- Superseded revisions stay in the document: the history priced with
-  them stays explainable.
-- `effectiveFrom` is a local time ("YYYY-MM-DD HH:mm") in the billing
-  timezone; an ambiguous autumn hour needs `effectiveOffsetMinutes`, a
-  spring-forward hour does not exist and is refused.
+**Total = Import − Export + Gas + Fixed costs**
 
-## 8. The INI document (advanced editing)
+## 6. Revisions and time
 
-The document box holds the full document. Sections and their keys:
+The logger uses the revision with the latest start at or before the moment. A
+revision without a start runs from the beginning. A scheduled revision takes
+over by itself. Starts are local times of the logger. A time that does not
+exist (spring) is refused; a repeated autumn time is refused unless the
+`.ini` gives `effectiveOffsetMinutes`.
+
+## 7. The INI document (advanced)
+
+Download the document, edit it and import it. The logger rewrites the file
+when it saves: comments are lost.
+
+### Format
+
+- `[Section]` and `key = value` lines. `;` starts a comment, also after a
+  value, but not after a section header.
+- Section names, keys and word values are not case sensitive; ids are.
+- An id has letters, digits, `_`, `-` or `.`, at most 31 characters.
+- Numbers use a decimal point.
+- At most 16 KiB, 160 characters per line, 128 sections and 32 keys per
+  section; at most 8 revisions, 24 plans, 40 rates, 32 registers, 16
+  schedules, 16 charges, 8 tiers, 4 settlements, 4 demand rules and 8 ids per
+  list.
+- One bad line refuses the whole document with section and reason; the
+  contract in use stays.
+- Unknown keys and sections are kept but do nothing (at most 64, key and
+  value at most 47 characters).
 
 ### [Contract]
 
-- `schemaVersion = 1` (required)
-- `contractName` — free text
-- `contractCurrency` — ISO code, `EUR` default
-- `billingTimeZone` — free text (the device clock's zone is the billing
-  zone)
-- `defaultVatPercent` — the VAT percentage retail rates add
-- `currencyDecimals` — decimals of the currency (default 2)
-- `roundingStage` — `perLine` or `invoiceTotal`
-- `roundingMode` — `halfUp` or `halfEven`
-- `invoicePeriod`, `invoiceAnchor` — free text
+- `schemaVersion = 1`
+- `contractName` (at most 63 characters)
+- `contractCurrency`: three letters, default `EUR`
+- `defaultVatPercent`: 0..100
+- Accepted but without effect on amounts: `billingTimeZone` (the logger's own
+  time zone applies), `currencyDecimals` (0..6), `roundingStage` (`perLine`,
+  `invoiceTotal`), `roundingMode` (`halfUp`, `halfEven`), `invoicePeriod`,
+  `invoiceAnchor`
 
 ### [Revision.<id>]
 
-- `effectiveFrom` — "YYYY-MM-DD HH:mm" (+ optional
-  `effectiveOffsetMinutes`)
-- `importPlan`, `exportPlan`, `gasPlan` — plan ids
-- `chargeIds` — up to eight charge ids
+At least one revision is needed, and no two may start at the same moment.
+
+- `effectiveFrom`: `YYYY-MM-DD HH:mm`
+- `effectiveOffsetMinutes`: UTC offset, -720..840
+- `importPlan`, `exportPlan`, `gasPlan`: plan ids (leave out for no plan)
+- `chargeIds`: up to eight charge ids, comma separated
+- `removed = true`: a removed interval; it has no plans and no charges
 
 ### [Plan.<id>]
 
-- `channel` — `import`, `export` or `gas`
-- `pricingMode` — `fixed`, `register`, `schedule` or `dynamic`
-- `rateId` — the one rate (fixed mode)
-- `registerIds` — the registers (register mode)
-- `scheduleIds` — the time-of-use rules (schedule mode)
-- `settlementIntervalMinutes`, `intervalAnchor`,
-  `sourceIntervalMapping` — dynamic mode only
-- `gasBillingUnit` (`kwh`, `mwh`, `m3`, `therm`), `gasDayStartHour`
-  (0..23), `gasVolumeCorrectionFactor` (0.0001..10),
-  `gasEnergyPerCorrectedM3` (0.0001..1000) — gas plans
-- `missingPricePolicy` — `pending` (keep the amount pending) or
-  `fallback` (with `fallbackUnitRate`, marked estimated)
-- `missingMeasurementPolicy` — `pending` or `fallback`
+- `channel`: `import` (default), `export` or `gas`
+- `pricingMode`: `fixed` (default), `register`, `schedule` or `dynamic`
+- `rateId`: the rate (`fixed`)
+- `registerIds`: register ids (`register`)
+- `scheduleIds`: schedule ids (`schedule`)
+- `missingPricePolicy`: `pending` (default, stays unpriced) or `fallback`,
+  with `fallbackUnitRate` (-1000..1000, final price per kWh or gas unit).
+  Used by `dynamic` and `schedule` plans; such amounts count as estimated.
+- Gas: `gasBillingUnit` (`kwh` default, `mwh`, `m3`, `therm`). A gas plan
+  billed per m³ must say `gasBillingUnit = m3`. Any other unit needs
+  `gasEnergyPerCorrectedM3` (0.0001..1000, billing units per m³).
+  `gasVolumeCorrectionFactor` (0.0001..10) multiplies the metered m³.
+- Accepted but without effect: `settlementIntervalMinutes` (0..1440, only
+  allowed on `dynamic` plans), `intervalAnchor`, `sourceIntervalMapping`,
+  `gasDayStartHour` (0..23), `missingMeasurementPolicy` (`pending`,
+  `fallback`)
 
 ### [Rate.<id>]
 
-- `unitRate` — the price (−10000..10000)
-- `rateUnit` — `kwh`, `mwh`, `m3` or `therm` (MWh prices ride down to
-  kWh; the gas billing unit keeps its own scale)
-- `priceBasis` — `market`, `retail` or `finalGross`:
-  - `finalGross` — the number **is** the final payable rate (what the
-    basic setup writes);
-  - `retail` — an ex-tax subtotal: VAT is added unless
-    `taxTreatment = gross` or the VAT is already included;
-  - `market` — refused by this firmware version for any enabled plan.
-- `taxTreatment` — `add`, `gross`, `zeroRated` or `exempt`
-- `includedComponents` — `markup`, `network`, `energyTax`, `vat` (this
-  firmware acts on the `vat` bit only)
-- `vatPercentOverride`, `includedVatPercent`
-- `rateFloor`, `rateCap` with `capStage` (`index`, `retailSubtotal` or
-  `finalGross`) — the stage the floor/cap bites at
-- `indexMultiplier`, `indexOffset` — refused (indexed prices are not
-  supported yet)
+- `unitRate`: -10000..10000. Required: a rate without it is refused.
+- `rateUnit`: `kwh` (default), `mwh`, `m3` or `therm`. Electricity uses
+  `kwh` or `mwh`; a gas rate must match the gas billing unit (`kwh` and `mwh`
+  convert into each other), otherwise gas stays unpriced.
+- `priceBasis`: **required** for a rate in use.
+  - `finalGross`: the number is what you pay; the VAT keys are ignored.
+  - `retail`: ex VAT; VAT is added when `taxTreatment = add` and
+    `includedComponents` does not list `vat`.
+  - `market` (the default): refused.
+- `taxTreatment`: `add` (default), `gross`, `zeroRated` or `exempt`
+- `vatPercentOverride`: 0..100, instead of the default VAT. A `retail` rate
+  with `add` needs this or `defaultVatPercent`.
+- `includedComponents`: any of `markup,network,energyTax,vat` (no spaces).
+  Unit charges of category `variableSupply`, `network` or `tax` are skipped
+  when `markup`, `network` or `energyTax` is listed.
+- `rateFloor`, `rateCap` (-1000..1000), applied at `capStage`: `index`
+  (default, on `unitRate`), `retailSubtotal` (before VAT, `retail` only) or
+  `finalGross`. A floor above zero needs a cap too, and the floor may not
+  exceed the cap.
+- `includedVatPercent`, `priceSource`: no effect
+- `indexMultiplier`, `indexOffset`: refused for a rate in use
 
 ### [Register.<id>]
 
-- `registerId` — the OBIS code: import plans accept `1-0:1.8.1` and
-  `1-0:1.8.2`, export plans `1-0:2.8.1` and `1-0:2.8.2`, gas plans
-  `0-1:24.2.1`
-- `rateId` — the rate that prices this register
+- `registerId`: `1-0:1.8.1` or `1-0:1.8.2` for import, `1-0:2.8.1` or
+  `1-0:2.8.2` for export, `0-1:24.2.1` for gas
+- `rateId`: the rate of this register. All rates of one plan share one
+  `rateUnit`.
 
 ### [Schedule.<id>] (time-of-use rules)
 
-- `rateId` — the rate while the rule runs
-- `weekdays` — a list of `mon,tue,wed,thu,fri,sat,sun`
-- `localStartTime`, `localEndTime` — "HH:MM", start inclusive, end
-  exclusive; the end may span midnight
-- `holidayCalendar`, `holidayMode` — holiday rules are refused by this
-  firmware version (`holidayMode` must be 0)
-- `rulePriority` — higher wins; equal-priority overlaps are errors
+- `rateId`, `localStartTime` and `localEndTime` (`HH:MM`, start included, end
+  not; the end may pass midnight; equal times cover nothing)
+- `weekdays`: from `mon,tue,wed,thu,fri,sat,sun`, no spaces. Without it the
+  rule never applies. The day that counts is that of the moment being priced,
+  also after midnight.
+- `rulePriority`: 0..65535, higher wins; overlapping rules of one plan need
+  different priorities
+- `holidayMode` must be 0 for a plan in use; `holidayCalendar` has no effect
+
+Outside all rules the fallback rate applies, else the time is unpriced.
 
 ### [Charge.<id>]
 
-- `chargeName`, `category`, `channel`
-- `basis` — `unit`, `recurring`, `levy` or `adjustment`
-- `amount` — signed (+ raises, − lowers)
-- `unit` — the quantity unit (unit charges)
-- `period` — `day`, `month`, `year` or `invoice`
-- `proration` — `elapsed`, `calendarDays` or `completePeriods`
-- `taxableComponents`, `levyPercent` — levy lines
-- `taxTreatment`, `vatPercentOverride`
-- `effectiveFrom`, `effectiveUntil` — dated lines
+- `basis`: `unit` (default), `recurring`, `levy` or `adjustment`. Only `unit`
+  and `recurring` reach amounts; `levy` and `adjustment` are checked but not
+  priced.
+- `amount`: -1000000..1000000; positive raises what you pay, negative is a
+  credit
+- `channel`: `import` (default), `export` or `gas`
+- `taxTreatment`: `add` (**default**), `gross`, `zeroRated` or `exempt`; only
+  `add` adds VAT, and then `vatPercentOverride` or `defaultVatPercent` is
+  required
+- `chargeName`, `category`: `variableSupply` (default), `fixedSupply`,
+  `network`, `tax`, `exportFee`, `credit`, `invoiceAdjustment`
+- `effectiveFrom`, `effectiveUntil`: `YYYY-MM-DD HH:mm`
+- **Unit charges** are per `unit` and are part of the import, export or gas
+  amount: `kwh` (default) or `mwh` for electricity; for gas `m3` or `therm`,
+  the same as the gas billing unit. On export a positive charge lowers the
+  credit. They are not added to feed prices.
+- **Recurring charges** run while the revision in effect lists them. `period`:
+  `day` (default), `month`, `year` or `invoice` (`invoice` is not counted).
+  `proration`: `elapsed` (default, by time), `calendarDays` or
+  `completePeriods` (only whole periods).
+- Levy lines need `taxableComponents` and `levyPercent` (0..100).
 
 ### [Tier.<id>], [Settlement.<id>], [Demand.<id>]
 
-These sections are parsed and validated (tiers must tile without gaps or
-overlaps; netting must be off) but **this firmware version does not
-price them yet**: no tiered prices, no netting, no export fees and no
-demand charges reach an amount. A `nettingMode` above 0 is refused with
-an explicit reason.
+Checked but **not priced**: no tiers, no netting, no settlement export fees
+and no demand charges reach an amount. Tiers need a `tierRate`, start at 0,
+join without gaps and end open. A `nettingMode` other than 0 is refused.
 
-### Document rules
+## 8. Files and other routes
 
-- Comments start with `;` and may carry any text.
-- The whole document is validated before anything is applied — a single
-  bad line refuses the whole document with its section, property and
-  line number, and the active contract stays untouched.
-- Unknown entries of a supported version are preserved and flagged as
-  inactive extensions.
-- Bounds: the file is at most 16 KiB, a line 160 characters, an id 32
-  characters; at most 8 revisions, 8 plans, 16 rates, 8 register maps,
-  16 schedules, 16 charges, 8 tiers, 4 settlements, 4 demand rules and
-  8 ids per list field.
+- `energyContract.ini`: the document; `energyContract.ini.bak`: the previous
+  one.
+- `contract.state`, `pricing.aux`, `fixed.state`: bookkeeping of the pricing.
+- `energyContract.imported.ini` or `energyContract.original.ini`: the contract
+  set aside by the migration; `premigration-settings.ini`: the former price
+  settings.
 
-## 9. What the basic setup writes
-
-| Basic setup choice | Document it builds |
-|---|---|
-| Contract currency | `[Contract] contractCurrency` |
-| Effective from | `[Revision.R1] effectiveFrom` |
-| Import: Fixed single rate | `[Plan.ImportFixed]` (pricingMode `fixed`) + `[Rate.ImportRate]` with rate 1 |
-| Import: Fixed dual rate | `[Plan.ImportDual]` (pricingMode `register`) + registers `ImportT1` (`1-0:1.8.1`) and `ImportT2` (`1-0:1.8.2`) + `[Rate.ImportRate1]` / `[Rate.ImportRate2]` |
-| Import: Dynamic tariff feed | `[Plan.ImportDynamic]` (pricingMode `dynamic`) — no rate fields |
-| Export: No export | no export plan in the revision |
-| Export: Fixed single rate | `[Plan.ExportFixed]` + `[Rate.ExportRate]` with rate 1 |
-| Export: Fixed dual rate | `[Plan.ExportDual]` + registers `ExportT1` (`1-0:2.8.1`) and `ExportT2` (`1-0:2.8.2`) + both rates |
-| Export: Dynamic tariff feed | `[Plan.ExportDynamic]` (pricingMode `dynamic`) |
-| Gas: No gas | no gas plan in the revision |
-| Gas: Fixed single rate | `[Plan.GasFixed]` (gasBillingUnit `m3`) + `[Rate.GasRate]` |
-
-All rates the basic setup writes carry `rateUnit = kwh` (gas: `m3`) and
-`priceBasis = finalGross` — the figures you enter are the final payable
-rates, VAT included.
-
-## 10. Customising this help text
-
-The **[Help]** popup shows `contractHelp_en.md` and `contractHelp_nl.md`
-from the **root of the storage volume** when those files are there —
-upload your own copies through the SMB share `DSMRLOGGER` to customise
-the text (no re-flash needed). While the volume carries no copy, the
-popup shows the built-in default that ships with the firmware.
+The telnet command `contract load [file]` reads a document from the volume;
+it too may only drop revisions that **Delete** would accept. A file copied
+over `energyContract.ini` through the SMB share is not checked for that and
+is only read at the next restart.

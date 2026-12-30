@@ -5,6 +5,7 @@
 
 #include "logger_store_amend.h"
 
+#include <math.h>
 #include <stdbool.h>
 
 typedef struct
@@ -25,12 +26,30 @@ esp_err_t loggerStoreAmendRow(ringFileHandle_t* handle, uint64_t usedKey, uint64
     entry.meter.tariffAmountImportEuro += (float)delta->importEuro;
     entry.meter.tariffAmountExportEuro += (float)delta->exportEuro;
     entry.meter.tariffAmountGasEuro += (float)delta->gasEuro;
+
+    if (delta->setFixedCosts)
+    {
+      entry.meter.networkCostsEuro = (float)delta->fixedCostsEuro;
+    }
+
+    if (delta->setGasCounter)
+    {
+      entry.meter.gasDeliveredM3 = (float)delta->gasCounterM3;
+    }
+
     return ringFileUpdateByKey(handle, usedKey, entry.keys.timeStamp, &entry.meter);
   }
 
   if ((result != RING_FILE_STORE_ERR_KEY_NOT_FOUND) && (result != RING_FILE_STORE_ERR_RING_EMPTY))
   {
     return result;
+  }
+
+  //-- A counter correction alone is for a row that exists.
+  if (delta->setGasCounter && !delta->setFixedCosts && (delta->importEuro == 0.0) &&
+      (delta->exportEuro == 0.0) && (delta->gasEuro == 0.0))
+  {
+    return ESP_OK;
   }
 
   ringFileIterator_t iterator = {0};
@@ -80,6 +99,11 @@ esp_err_t loggerStoreAmendRow(ringFileHandle_t* handle, uint64_t usedKey, uint64
   record.tariffAmountExportEuro = (float)delta->exportEuro;
   record.tariffAmountGasEuro = (float)delta->gasEuro;
 
+  if (delta->setFixedCosts)
+  {
+    record.networkCostsEuro = (float)delta->fixedCostsEuro;
+  }
+
   return newerThanAll ? ringFileAdd(handle, timeStamp, &record)
                       : ringFileEdit(handle, timeStamp, &record);
 }
@@ -89,7 +113,15 @@ esp_err_t loggerStoreUpsertOpenRow(ringFileHandle_t* handle, const loggerStorePr
                                    uint64_t timeStamp, loggerMeterRecord* record)
 {
   AmendEntry entry;
+  double fixedCosts = 0.0;
+
+  //-- Before the read: the hook may write the rows of periods that ended.
+  bool accrues =
+      (hooks->getOpenFixedCosts != NULL) && hooks->getOpenFixedCosts(ring, ringKey, &fixedCosts);
   esp_err_t result = ringFileReadByKey(handle, usedKey, &entry);
+
+  float kept = (result == ESP_OK) ? entry.meter.networkCostsEuro : record->networkCostsEuro;
+  record->networkCostsEuro = (accrues && !isnan(fixedCosts)) ? (float)fixedCosts : kept;
 
   record->tariffAmountImportEuro = 0.0f;
   record->tariffAmountExportEuro = 0.0f;

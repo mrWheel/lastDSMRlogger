@@ -25,8 +25,8 @@
 //--
 //-- The activation state (the active revision, the activation watermark and
 //-- the recovery state) lives beside the file in a small checksummed
-//-- contract.state file on the same volume. Legacy NVS tariff settings stay
-//-- the pricing source while no contract file is installed.
+//-- contract.state file on the same volume. Without a contract file only the
+//-- dynamic feed prices.
 //-- ==========================================================================
 
 #ifndef LOGGER_CONTRACT_H
@@ -48,13 +48,13 @@
 #define LOGGER_CONTRACT_ID_MAX 32u                   //-- object id length
 #define LOGGER_CONTRACT_NAME_MAX 64u                 //-- contract/charge name
 #define LOGGER_CONTRACT_TEXT_MAX 48u                 //-- free text fields
-#define LOGGER_CONTRACT_SECTIONS_MAX 64u             //-- sections per file
+#define LOGGER_CONTRACT_SECTIONS_MAX 128u            //-- sections per file
 #define LOGGER_CONTRACT_KEYS_PER_SECTION_MAX 32u     //-- keys per section
 #define LOGGER_CONTRACT_UNKNOWN_MAX 64u              //-- preserved unknown entries
 #define LOGGER_CONTRACT_REVISIONS_MAX 8u             //-- revisions per file
-#define LOGGER_CONTRACT_PLANS_MAX 8u                 //-- plans per file
-#define LOGGER_CONTRACT_RATES_MAX 16u                //-- rates per file
-#define LOGGER_CONTRACT_REGISTERS_MAX 8u             //-- register maps
+#define LOGGER_CONTRACT_PLANS_MAX 24u                //-- three per revision
+#define LOGGER_CONTRACT_RATES_MAX 40u                //-- five per revision
+#define LOGGER_CONTRACT_REGISTERS_MAX 32u            //-- four per revision
 #define LOGGER_CONTRACT_SCHEDULES_MAX 16u            //-- schedule rules
 #define LOGGER_CONTRACT_CHARGES_MAX 16u              //-- charge lines
 #define LOGGER_CONTRACT_TIERS_MAX 8u                 //-- tier lines
@@ -307,6 +307,7 @@ typedef struct
   char gasPlan[LOGGER_CONTRACT_ID_MAX];
   char chargeIds[LOGGER_CONTRACT_LIST_MAX][LOGGER_CONTRACT_ID_MAX];
   uint8_t chargeCount;
+  bool removed; //-- coverage tombstone of a deleted revision
 } loggerContractRevision;
 
 //-- One preserved unknown entry of a supported version: written back under
@@ -439,23 +440,26 @@ const loggerContractSchedule* loggerContractFindSchedule(const loggerContract* c
 //-- an ambiguous (autumn) or nonexistent (spring) local time is refused.
 #define LOGGER_CONTRACT_NO_OFFSET (-32768)
 
-//-- The resolved pricing of one channel at one instant. The engine prices
-//-- with ratePerUnit (fixed and schedule modes) or with registerRate per
-//-- register slot (register mode); dynamic channels report dynamic and the
-//-- engine falls back to the tariff feed intervals. unitChargeRate carries
-//-- the per-unit charges of the channel on top of the rate.
+//-- The contract's own rate of one channel at one instant: ratePerUnit (fixed
+//-- and schedule modes) or registerRate per register slot (register mode).
+//-- A dynamic-mode plan reports dynamic and resolves only to its fallback
+//-- rate. unitChargeRate (registerUnitCharge) carries the per-unit charges
+//-- that the rate does not already include. Consumers of a price use
+//-- loggerContractResolvePrices below.
 typedef struct
 {
-  bool resolved;              //-- a rate is usable for the instant
-  bool estimated;             //-- priced through the fallback policy
-  bool dynamic;               //-- the tariff feed prices this channel
-  bool hasRegisterRate;       //-- register mode: registerRate below is filled
-  double ratePerUnit;         //-- normalized rate per unit (fixed/schedule)
-  double registerRate[4];     //-- normalized rate per unit per register slot
-  loggerContractUnit_t unit;  //-- the billing unit of the rates above
-  double gasCorrectionFactor; //-- gas: volume correction factor (default 1)
-  double gasEnergyPerUnit;    //-- gas: billing units per corrected m3 (m3: 1)
-  double unitChargeRate;      //-- per-unit charges on top, per unitChargeUnit
+  bool resolved;                //-- a rate is usable for the instant
+  bool estimated;               //-- priced through the fallback policy
+  bool dynamic;                 //-- the tariff feed prices this channel
+  bool hasRegisterRate;         //-- register mode: registerRate below is filled
+  double ratePerUnit;           //-- normalized rate per unit (fixed/schedule)
+  double registerRate[4];       //-- normalized rate per unit per register slot
+  uint8_t registerMask;         //-- bit n: registerRate[n] is configured
+  double registerUnitCharge[4]; //-- per-unit charges beside registerRate[n]
+  loggerContractUnit_t unit;    //-- the billing unit of the rates above
+  double gasCorrectionFactor;   //-- gas: volume correction factor (default 1)
+  double gasEnergyPerUnit;      //-- gas: billing units per corrected m3 (m3: 1)
+  double unitChargeRate;        //-- per-unit charges on top, per unitChargeUnit
   loggerContractUnit_t unitChargeUnit;
   bool hasUnitCharge;
   char planId[LOGGER_CONTRACT_ID_MAX];
@@ -470,6 +474,72 @@ typedef struct
 //-- the document does not carry (a pending price stays pending).
 bool loggerContractResolveChannel(const loggerContract* contract, loggerContractChannel_t channel,
                                   int64_t instantUnix, loggerContractResolvedChannel* out);
+
+//-- --------------------------------------------------------------------------
+//-- The single price resolver
+//-- --------------------------------------------------------------------------
+
+#define LOGGER_CONTRACT_CHANNEL_COUNT 3
+
+typedef enum
+{
+  LOGGER_CONTRACT_PRICE_UNAVAILABLE = 0, //-- unpriced, never zero
+  LOGGER_CONTRACT_PRICE_CONTRACT,
+  LOGGER_CONTRACT_PRICE_DYNAMIC,
+} loggerContractPriceSource_t;
+
+//-- The dynamic tariff interval covering one instant, copied from the tariff
+//-- schedule by the caller. Prices are final gross per kWh (gas: per m3).
+typedef struct
+{
+  char currency[4];
+  bool hasPrice[LOGGER_CONTRACT_CHANNEL_COUNT]; //-- by loggerContractChannel_t
+  double price[LOGGER_CONTRACT_CHANNEL_COUNT];
+} loggerContractDynamicPrice;
+
+//-- One channel's effective final gross price per metered unit (kWh or m3).
+//-- Index 0 is register T1, 1 is T2; gas fills both alike. An export price is
+//-- the credit per kWh.
+typedef struct
+{
+  loggerContractPriceSource_t source[2];
+  double price[2];
+  bool estimated;       //-- a plan's fallbackUnitRate priced it
+  bool dynamicFallback; //-- dynamic is enabled but did not price it
+  bool dynamicRejected; //-- a dynamic price was refused: currency mismatch
+} loggerContractChannelPrice;
+
+typedef struct
+{
+  char revisionId[LOGGER_CONTRACT_ID_MAX]; //-- empty: no revision in effect
+  char currency[4];
+  loggerContractChannelPrice channel[LOGGER_CONTRACT_CHANNEL_COUNT];
+} loggerContractPrices;
+
+//-- The one answer to "what does a unit cost at this instant". Per channel:
+//-- the dynamic price when enabled and given in the contract's currency, else
+//-- the active revision's rate plus its per-unit charges, else unavailable.
+//-- contract and dynamic may be NULL. Pure: no clock, no locking (hold
+//-- loggerContractLock around it when passing the installed model).
+void loggerContractResolvePrices(const loggerContract* contract, int64_t instantUnix,
+                                 bool dynamicEnabled, const loggerContractDynamicPrice* dynamic,
+                                 loggerContractPrices* out);
+
+//-- The first instant after instantUnix at which the contract's prices may
+//-- change (revision, per-unit charge date or time-of-use edge); INT64_MAX
+//-- when none. Dynamic interval edges are the caller's.
+int64_t loggerContractNextPriceBoundary(const loggerContract* contract, int64_t instantUnix);
+
+//-- The fixed costs of [fromUnix, toUnix): the sum of the recurring charges.
+typedef struct
+{
+  double amount;
+  bool configured; //-- a recurring charge applies somewhere in the interval
+  bool complete;   //-- one applies everywhere in the interval
+} loggerContractFixedCosts;
+
+void loggerContractResolveFixedCosts(const loggerContract* contract, int64_t fromUnix,
+                                     int64_t toUnix, loggerContractFixedCosts* out);
 
 //-- One recurring charge accrued over an interval, for the all-in amount.
 typedef struct
@@ -536,11 +606,83 @@ esp_err_t loggerContractLoadState(loggerContractState* outState);
 //-- set.
 esp_err_t loggerContractSaveState(const loggerContractState* state);
 
-//-- Builds a state-seeding document from the current legacy NVS tariff
-//-- settings (the "seed the new INI from current rates" Settings action):
-//-- one initial revision with a fixed register plan per configured channel
-//-- and the combined network amount as one recurring charge. The caller
-//-- validates and saves it like any other document.
-esp_err_t loggerContractSeedFromLegacy(char* out, size_t outSize, size_t* outLength);
+//-- --------------------------------------------------------------------------
+//-- Effective terms and the one-time migration of the legacy price settings
+//-- --------------------------------------------------------------------------
+
+//-- What the contract charges at one instant (dynamic feed left out): import
+//-- T1, T2, export T1, T2, gas and the fixed costs of the local calendar month.
+//-- NAN where the contract does not say.
+#define LOGGER_CONTRACT_TERMS 6
+
+typedef struct
+{
+  double value[LOGGER_CONTRACT_TERMS];
+} loggerContractTerms;
+
+void loggerContractTermsAt(const loggerContract* contract, int64_t instantUnix,
+                           loggerContractTerms* out);
+
+typedef enum
+{
+  LOGGER_CONTRACT_MIGRATE_NONE = 0, //-- nothing to migrate: load the file as usual
+  LOGGER_CONTRACT_MIGRATE_WAIT,     //-- needs a usable clock first
+  LOGGER_CONTRACT_MIGRATE_COMMIT,   //-- install the model, then set the marker
+  LOGGER_CONTRACT_MIGRATE_FAILED,   //-- nothing durable; retried at the next boot
+} loggerContractMigrateResult;
+
+//-- Turns the legacy price settings into the authoritative contract. outModel
+//-- receives the model to price with (COMMIT, and FAILED when revisionCount is
+//-- not zero). A contract file that conflicts with the live settings is kept
+//-- as energyContract.imported.ini until the operator accepts or dismisses it.
+//-- The caller records the success with loggerSettingsSetPricingMigrated().
+loggerContractMigrateResult loggerContractMigrate(int64_t nowUnix, loggerContract* outModel);
+
+//-- True when the last migration attempt of this boot failed.
+bool loggerContractMigrationFailed(void);
+
+//-- The preserved document awaiting the operator: its text (false when none).
+bool loggerContractImportedRead(char* out, size_t outSize, size_t* outLength);
+
+//-- Ends the review: the preserved file is renamed to
+//-- energyContract.original.ini. Accepting saves the document first.
+esp_err_t loggerContractImportedResolve(void);
+
+//-- Copies a file through a temporary file and a rename.
+esp_err_t loggerContractCopyFile(const char* from, const char* to);
+
+//-- --------------------------------------------------------------------------
+//-- Revision retention and removal
+//-- --------------------------------------------------------------------------
+
+//-- True for a scheduled revision (starts after nowUnix) and for one whose
+//-- effective end lies at least one calendar year before nowUnix. False for the
+//-- only revision and for an unset clock.
+bool loggerContractRevisionDeletable(const loggerContract* contract, const char* id,
+                                     int64_t nowUnix);
+
+//-- Removes a deletable revision and the definitions only it used. A historical
+//-- one leaves a coverage tombstone where an earlier revision would otherwise
+//-- stretch over it; a scheduled one goes completely.
+//-- ESP_ERR_NOT_FOUND for an unknown id, ESP_ERR_INVALID_STATE when the
+//-- retention rule forbids it; the model is then untouched.
+esp_err_t loggerContractDeleteRevision(loggerContract* contract, const char* id, int64_t nowUnix);
+
+//-- The first revision (or tombstone) of installed that candidate drops although
+//-- the retention rule protects it; NULL when none. Scheduled revisions may be
+//-- dropped; moving a started one into the future counts as dropping it. nowUnix
+//-- before the clock floor protects everything.
+const char* loggerContractProtectedDrop(const loggerContract* installed,
+                                        const loggerContract* candidate, int64_t nowUnix);
+
+//-- The save of every operator path: loggerContractSave(), refused with
+//-- ESP_ERR_NOT_ALLOWED (the protected id in kept) when the document would
+//-- drop a protected revision of the contract in force or of the stored file.
+esp_err_t loggerContractSaveOperator(const loggerContract* contract, int64_t nowUnix, char* kept,
+                                     size_t keptSize);
+
+//-- The first revision id of installed that candidate lacks, NULL when none.
+const char* loggerContractMissingRevision(const loggerContract* installed,
+                                          const loggerContract* candidate);
 
 #endif //-- LOGGER_CONTRACT_H

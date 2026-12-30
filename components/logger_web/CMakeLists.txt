@@ -1,5 +1,5 @@
 # lastDSMRlogger - SPA and JSON API over esp_http_server
-# Date: 2026-12-09 · Build: 7
+# Date: 2026-12-30 · Build: 8
 #
 # The SPA assets are embedded in the firmware image so the device serves the
 # single-page web application and its API from the same origin without any
@@ -8,10 +8,8 @@
 # endpoints answer the console's facts too: the device state block comes
 # from the telnet console's own getter, the Wi-Fi facts from esp_wifi,
 # esp_netif and the provisioner, hence those requirements. The two contract
-# help documents are embedded as the built-in defaults of the [Help] popup:
-# GET /api/v3/help serves the volume copy when the storage volume carries
-# one (upload it through the SMB share to customise the text) and falls
-# back to these embedded files otherwise.
+# help documents of the [Help] popup are embedded too: GET /api/v3/help
+# streams them from flash.
 
 idf_component_register(
   SRCS "logger_web.c"

@@ -180,13 +180,6 @@ function bindElements()
                "inpRfsSyncMonths", "rfsWearEstimateMonths", "inpDynamicTariffs",
                "inpSaveCoredump",
                "dynOffLabel", "dynOnLabel",
-               "inpTariff1", "inpTariff2", "inpTariff1Export", "inpTariff2Export",
-               "inpTariffGas", "inpNetworkCosts",
-               "inpTariff1Scheduled", "inpTariff1From",
-               "inpTariff2Scheduled", "inpTariff2From",
-               "inpTariff1ExportScheduled", "inpTariff1ExportFrom",
-               "inpTariff2ExportScheduled", "inpTariff2ExportFrom",
-               "inpTariffGasScheduled", "inpTariffGasFrom",
                "saveSettings", "telegramState", "showTelegram",
                "telegramDetail", "recordMeta", "recordNotes", "summaryTable", "rawView", "footerInfo",
                "powerPanel", "powerTelegram", "powerRows",
@@ -214,17 +207,16 @@ function bindElements()
                "apiState", "apiList",
                "takeoverModal", "takeoverMessage", "takeoverTakeBack",
                "restartModal", "restartMessage", "restartConfirm", "restartCancel",
-               "contractInstalled", "contractActiveRevision", "contractRevisionList",
+               "contractInstalled", "contractActiveRevision",
                "tariffContractNotice",
-               "contractCurrency", "contractEffectiveFrom",
-               "contractImportMode", "contractImportRate1", "contractImportRate2",
-               "contractImportRate1Row", "contractImportRate2Row",
-               "contractExportMode", "contractExportRate1", "contractExportRate2",
-               "contractExportRate1Row", "contractExportRate2Row",
-               "contractGasMode", "contractGasRate", "contractGasRateRow",
-               "contractImportModeHint", "contractExportModeHint", "contractGasModeHint",
-               "contractBuild", "contractIni", "contractValidate",
-               "contractDownload", "contractSeed", "contractMessage",
+               "contractNextChange", "contractRevisionTable", "contractPrices",
+               "contractAddFrom", "contractAddCopy", "contractAdd",
+               "contractEditor", "contractEditorTitle", "contractEditorBody",
+               "contractSaveRevision", "contractCancelRevision",
+               "contractValidate", "contractImport", "contractImportFile",
+               "contractDownload", "contractMessage",
+               "contractReview", "contractReviewText", "contractReviewDownload",
+               "contractReviewDismiss", "contractReviewAccept",
                "contractHelp", "contractHelpModal", "contractHelpClose",
                "contractHelpBody", "contractHelpMessage",
                "waitingModal"];
@@ -1464,6 +1456,8 @@ function showSettingsGroup(group)
   {
     section.hidden = (section.dataset.group !== group);
   });
+  //-- The revision editor has its own Save; this one stores no contract.
+  el.saveSettings.hidden = (group === "contract");
   refreshCustomSelects();
 }
 
@@ -1482,7 +1476,10 @@ const contract =
   loading: false,
   busy: false,
   installed: false,
-  activeRevisionId: ""
+  activeRevisionId: "",
+  revisions: [],
+  storedIni: "",
+  editor: null
 };
 
 //-- Fills the message line of the panel (the settings message stays free
@@ -1492,71 +1489,1230 @@ function contractMessage(text)
   el.contractMessage.textContent = text || "";
 }
 
-//-- Shows or hides the rate fields that belong to the chosen plan modes:
-//-- the dual-rate fields appear with the fixed dual modes, the gas field
-//-- with the fixed gas mode. The hint rows under the three plan drop-downs
-//-- are refreshed with the explanation of the chosen option.
-function contractUpdateBasicVisibility()
+//-- ---- contract document model (begin) ----
+//-- Pure functions on energyContract.ini, without DOM access so the host test
+//-- can run them. A document is a list of sections; entries the editor does not
+//-- know are kept. A definition that something else also references is copied
+//-- before it is changed (copy-on-write), so editing one revision never changes
+//-- another.
+
+const CONTRACT_CHANNELS =
+[
+  {name: "import", key: "importPlan", prefix: "Import", obis: ["1-0:1.8.1", "1-0:1.8.2"]},
+  {name: "export", key: "exportPlan", prefix: "Export", obis: ["1-0:2.8.1", "1-0:2.8.2"]},
+  {name: "gas", key: "gasPlan", prefix: "Gas", obis: []}
+];
+
+function contractParseIni(text)
 {
-  //-- The dual import mode prices both registers (Import € = ΔT1 × rate 1 +
-  //-- ΔT2 × rate 2), so it shows both import rate rows exactly like the
-  //-- export side shows its two rates for a fixed dual plan (issue #72).
-  const importMode = el.contractImportMode.value;
-  el.contractImportRate1Row.hidden = !(importMode === "fixed1" || importMode === "fixed2");
-  el.contractImportRate2Row.hidden = (importMode !== "fixed2");
-  el.contractExportRate1Row.hidden = (el.contractExportMode.value === "none" ||
-                                          el.contractExportMode.value === "dynamic");
-  el.contractExportRate2Row.hidden = (el.contractExportMode.value !== "fixed2");
-  el.contractGasRateRow.hidden = (el.contractGasMode.value !== "fixed1");
-  contractUpdateModeHints();
+  const sections = [];
+  let current = null;
+
+  String(text || "").replace(/^\uFEFF/, "").split("\n").forEach((rawLine) =>
+  {
+    const line = rawLine.trim();
+
+    if ((line.length === 0) || line.startsWith(";"))
+    {
+      return;
+    }
+
+    if (line.startsWith("[") && line.endsWith("]"))
+    {
+      current = {name: line.slice(1, -1), entries: []};
+      sections.push(current);
+      return;
+    }
+
+    const equals = line.indexOf("=");
+
+    if ((equals > 0) && (current !== null))
+    {
+      current.entries.push({key: line.slice(0, equals).trim(),
+                            value: line.slice(equals + 1).split(";")[0].trim()});
+    }
+  });
+
+  return sections;
+}
+
+function contractWriteIni(sections)
+{
+  return sections.map((section) =>
+    ["[" + section.name + "]"]
+      .concat(section.entries.map((entry) => entry.key + " = " + entry.value))
+      .join("\r\n") + "\r\n").join("\r\n");
+}
+
+function contractSection(doc, type, id)
+{
+  const wanted = (id === undefined) ? type : (type + "." + id);
+
+  return doc.find((section) => section.name.toLowerCase() === wanted.toLowerCase()) || null;
+}
+
+function contractGet(section, key)
+{
+  const entry = section
+      ? section.entries.find((item) => item.key.toLowerCase() === key.toLowerCase())
+      : null;
+
+  return entry ? entry.value : "";
+}
+
+//-- Sets a key; an empty value removes it.
+function contractSet(section, key, value)
+{
+  const index = section.entries.findIndex((item) => item.key.toLowerCase() === key.toLowerCase());
+  const text = String(value);
+
+  if (text === "")
+  {
+    if (index >= 0)
+    {
+      section.entries.splice(index, 1);
+    }
+  }
+  else if (index >= 0)
+  {
+    section.entries[index].value = text;
+  }
+  else
+  {
+    section.entries.push({key: key, value: text});
+  }
+}
+
+function contractList(section, key)
+{
+  return contractGet(section, key).split(",").map((item) => item.trim())
+      .filter((item) => item.length > 0);
+}
+
+function contractIds(doc, type)
+{
+  const prefix = type.toLowerCase() + ".";
+
+  return doc.filter((section) => section.name.toLowerCase().startsWith(prefix))
+      .map((section) => section.name.slice(prefix.length));
+}
+
+//-- How many references a definition has.
+function contractReferences(doc, type, id)
+{
+  let count = 0;
+  const same = (value) => (value === id) ? 1 : 0;
+
+  doc.forEach((section) =>
+  {
+    const kind = section.name.split(".")[0].toLowerCase();
+
+    if ((type === "Plan") && (kind === "revision"))
+    {
+      CONTRACT_CHANNELS.forEach((channel) => count += same(contractGet(section, channel.key)));
+    }
+    else if ((type === "Charge") && (kind === "revision"))
+    {
+      contractList(section, "chargeIds").forEach((item) => count += same(item));
+    }
+    else if ((type === "Register") && (kind === "plan"))
+    {
+      contractList(section, "registerIds").forEach((item) => count += same(item));
+    }
+    else if ((type === "Schedule") && (kind === "plan"))
+    {
+      contractList(section, "scheduleIds").forEach((item) => count += same(item));
+    }
+    else if ((type === "Rate") && ((kind === "plan") || (kind === "register") ||
+                                   (kind === "schedule")))
+    {
+      count += same(contractGet(section, "rateId"));
+    }
+  });
+
+  return count;
+}
+
+//-- A free id of at most 31 characters.
+function contractNewId(doc, type, base)
+{
+  const stem = base.replace(/_\d+$/, "").slice(0, 26);
+  const taken = contractIds(doc, type).map((id) => id.toLowerCase());
+  let candidate = stem;
+  let number = 2;
+
+  while (taken.includes(candidate.toLowerCase()))
+  {
+    candidate = stem + "_" + number;
+    number++;
+  }
+
+  return candidate;
+}
+
+function contractAddSection(doc, type, id, pairs)
+{
+  const section = {name: type + "." + id,
+                   entries: pairs.map((pair) => ({key: pair[0], value: String(pair[1])}))};
+  doc.push(section);
+  return section;
+}
+
+//-- The id to change for one referrer: the definition itself when only that
+//-- referrer uses it, else a copy under a new id.
+function contractOwn(doc, type, id)
+{
+  if (contractReferences(doc, type, id) <= 1)
+  {
+    return id;
+  }
+
+  const source = contractSection(doc, type, id);
+  const copy = contractNewId(doc, type, id);
+
+  contractAddSection(doc, type, copy,
+                     source.entries.map((entry) => [entry.key, entry.value]));
+  return copy;
+}
+
+//-- Removes the released definitions nothing references any more, and then what
+//-- only they referenced. Definitions never released stay.
+function contractPrune(doc, released)
+{
+  const queue = released.slice();
+
+  while (queue.length > 0)
+  {
+    const item = queue.shift();
+    const section = contractSection(doc, item[0], item[1]);
+
+    if (!section || (contractReferences(doc, item[0], item[1]) > 0))
+    {
+      continue;
+    }
+
+    doc.splice(doc.indexOf(section), 1);
+    contractList(section, "registerIds").forEach((id) => queue.push(["Register", id]));
+    contractList(section, "scheduleIds").forEach((id) => queue.push(["Schedule", id]));
+
+    if (contractGet(section, "rateId"))
+    {
+      queue.push(["Rate", contractGet(section, "rateId")]);
+    }
+  }
+}
+
+//-- One rate as the editor shows it. VAT is added by the engine only for a
+//-- retail price with taxTreatment add (also the default) that does not
+//-- include VAT already; every other combination is a price as entered.
+function contractRateForm(doc, rateId)
+{
+  const rate = rateId ? contractSection(doc, "Rate", rateId) : null;
+  const added = !!rate && (contractGet(rate, "priceBasis").toLowerCase() === "retail") &&
+      ((contractGet(rate, "taxTreatment") || "add").toLowerCase() === "add") &&
+      !contractList(rate, "includedComponents").map((item) => item.toLowerCase()).includes("vat");
+
+  return {value: rate ? contractGet(rate, "unitRate") : "",
+          addVat: added,
+          vat: added ? contractGet(rate, "vatPercentOverride") : ""};
+}
+
+//-- The register of a plan that reads one OBIS code.
+function contractRegisterFor(doc, plan, obis)
+{
+  return contractList(plan, "registerIds").find(
+      (id) => contractGet(contractSection(doc, "Register", id), "registerId") === obis) || "";
+}
+
+function contractChannelForm(doc, revision, channel)
+{
+  const planId = contractGet(revision, channel.key);
+  const plan = planId ? contractSection(doc, "Plan", planId) : null;
+  const form = {mode: "none", unit: (channel.name === "gas") ? "m3" : "kwh",
+                rates: [contractRateForm(doc, ""), contractRateForm(doc, "")]};
+
+  if (plan === null)
+  {
+    return form;
+  }
+
+  const mode = contractGet(plan, "pricingMode").toLowerCase();
+
+  if (channel.name === "gas")
+  {
+    form.unit = contractGet(plan, "gasBillingUnit").toLowerCase() || "kwh";
+  }
+
+  if (mode === "dynamic")
+  {
+    form.mode = "dynamic";
+  }
+  else if (mode === "fixed")
+  {
+    const rateId = contractGet(plan, "rateId");
+    form.mode = "single";
+    form.rates[0] = contractRateForm(doc, rateId);
+    form.unit = contractGet(contractSection(doc, "Rate", rateId), "rateUnit").toLowerCase() ||
+        form.unit;
+  }
+  else if ((mode === "register") && (channel.name !== "gas"))
+  {
+    form.mode = "dual";
+    channel.obis.forEach((obis, slot) =>
+    {
+      const registerId = contractRegisterFor(doc, plan, obis);
+      const rateId = contractGet(contractSection(doc, "Register", registerId), "rateId");
+      form.rates[slot] = contractRateForm(doc, registerId ? rateId : "");
+    });
+  }
+  else
+  {
+    form.mode = "keep";
+  }
+
+  return form;
+}
+
+//-- Everything the editor shows of one revision.
+function contractRevisionForm(doc, revisionId)
+{
+  const revision = contractSection(doc, "Revision", revisionId);
+  const form = {effectiveFrom: contractGet(revision, "effectiveFrom"),
+                defaultVat: contractGet(contractSection(doc, "Contract"), "defaultVatPercent"),
+                channels: {}, charges: [], otherCharges: []};
+
+  CONTRACT_CHANNELS.forEach((channel) =>
+  {
+    form.channels[channel.name] = contractChannelForm(doc, revision, channel);
+  });
+
+  contractList(revision, "chargeIds").forEach((id) =>
+  {
+    const charge = contractSection(doc, "Charge", id);
+
+    if (contractGet(charge, "basis").toLowerCase() !== "recurring")
+    {
+      form.otherCharges.push(id);
+      return;
+    }
+
+    const tax = contractGet(charge, "taxTreatment") || "add";
+
+    form.charges.push({id: id, name: contractGet(charge, "chargeName"),
+                       category: contractGet(charge, "category") || "variableSupply",
+                       amount: contractGet(charge, "amount"),
+                       period: contractGet(charge, "period") || "day",
+                       tax: tax,
+                       vat: (tax === "add") ? contractGet(charge, "vatPercentOverride") : ""});
+  });
+
+  return form;
+}
+
+function contractApplyRate(rate, after, before)
+{
+  contractSet(rate, "unitRate", after.value);
+
+  if (before && (before.addVat === after.addVat) && (before.vat === after.vat))
+  {
+    return;
+  }
+
+  if (after.addVat)
+  {
+    contractSet(rate, "priceBasis", "retail");
+    contractSet(rate, "taxTreatment", "add");
+    contractSet(rate, "vatPercentOverride", after.vat);
+    contractSet(rate, "includedComponents",
+                contractList(rate, "includedComponents")
+                    .filter((item) => item.toLowerCase() !== "vat").join(","));
+  }
+  else
+  {
+    contractSet(rate, "priceBasis", "finalGross");
+    contractSet(rate, "taxTreatment", "gross");
+    contractSet(rate, "vatPercentOverride", "");
+  }
+}
+
+function contractNewRate(doc, base, form, unit)
+{
+  const id = contractNewId(doc, "Rate", base);
+
+  contractApplyRate(contractAddSection(doc, "Rate", id, [["rateUnit", unit]]), form, null);
+  return id;
+}
+
+function contractNewRegister(doc, base, obis, rateId)
+{
+  const id = contractNewId(doc, "Register", base);
+
+  contractAddSection(doc, "Register", id, [["registerId", obis], ["rateId", rateId]]);
+  return id;
+}
+
+//-- A new plan for a channel whose kind of pricing changed.
+function contractNewPlan(doc, revision, channel, after)
+{
+  const oldId = contractGet(revision, channel.key);
+  const old = oldId ? contractSection(doc, "Plan", oldId) : null;
+
+  if (after.mode === "none")
+  {
+    contractSet(revision, channel.key, "");
+  }
+  else
+  {
+    const name = channel.prefix + revision.name.slice("Revision.".length);
+    const id = contractNewId(doc, "Plan", name);
+    const modes = {single: "fixed", dual: "register", dynamic: "dynamic"};
+    const plan = contractAddSection(doc, "Plan", id, [["channel", channel.name],
+                                                     ["pricingMode", modes[after.mode]]]);
+    let unit = "kwh";
+
+    if (channel.name === "gas")
+    {
+      //-- The gas conversion settings belong to the meter, not to the mode.
+      ["gasBillingUnit", "gasVolumeCorrectionFactor", "gasEnergyPerCorrectedM3",
+       "gasDayStartHour"].forEach((key) => contractSet(plan, key, contractGet(old, key)));
+
+      if (!old)
+      {
+        contractSet(plan, "gasBillingUnit", "m3");
+      }
+
+      unit = contractGet(plan, "gasBillingUnit") || "kwh";
+    }
+
+    if (after.mode === "single")
+    {
+      contractSet(plan, "rateId", contractNewRate(doc, name, after.rates[0], unit));
+    }
+    else if (after.mode === "dual")
+    {
+      const registers = [];
+
+      channel.obis.forEach((obis, slot) =>
+      {
+        if (after.rates[slot].value !== "")
+        {
+          const base = channel.prefix + "T" + (slot + 1) + revision.name.slice("Revision.".length);
+          registers.push(contractNewRegister(doc, base, obis,
+              contractNewRate(doc, base, after.rates[slot], unit)));
+        }
+      });
+
+      contractSet(plan, "registerIds", registers.join(","));
+    }
+
+    contractSet(revision, channel.key, id);
+  }
+
+  if (old)
+  {
+    contractPrune(doc, [["Plan", oldId]]);
+  }
+}
+
+//-- Changes the rates of a channel that keeps its mode, copying what is shared.
+function contractApplyRates(doc, revision, channel, after, before)
+{
+  let planId = contractOwn(doc, "Plan", contractGet(revision, channel.key));
+  contractSet(revision, channel.key, planId);
+  const plan = contractSection(doc, "Plan", planId);
+  const changedSlot = (slot) =>
+      JSON.stringify(after.rates[slot]) !== JSON.stringify(before.rates[slot]);
+
+  if (after.mode === "single")
+  {
+    const rateId = contractOwn(doc, "Rate", contractGet(plan, "rateId"));
+    contractSet(plan, "rateId", rateId);
+    contractApplyRate(contractSection(doc, "Rate", rateId), after.rates[0], before.rates[0]);
+    return;
+  }
+
+  channel.obis.forEach((obis, slot) =>
+  {
+    if (!changedSlot(slot))
+    {
+      return;
+    }
+
+    const registers = contractList(plan, "registerIds");
+    const oldRegister = contractRegisterFor(doc, plan, obis);
+    const base = channel.prefix + "T" + (slot + 1) + revision.name.slice("Revision.".length);
+
+    if (after.rates[slot].value === "")
+    {
+      contractSet(plan, "registerIds", registers.filter((id) => id !== oldRegister).join(","));
+      contractPrune(doc, [["Register", oldRegister]]);
+    }
+    else if (oldRegister === "")
+    {
+      const other = contractSection(doc, "Register", registers[0]);
+      const otherRate = contractSection(doc, "Rate", contractGet(other, "rateId"));
+      const rateId = contractNewRate(doc, base, after.rates[slot],
+                                     contractGet(otherRate, "rateUnit") || "kwh");
+      registers.push(contractNewRegister(doc, base, obis, rateId));
+      contractSet(plan, "registerIds", registers.join(","));
+    }
+    else
+    {
+      const registerId = contractOwn(doc, "Register", oldRegister);
+      contractSet(plan, "registerIds",
+                  registers.map((id) => (id === oldRegister) ? registerId : id).join(","));
+      const register = contractSection(doc, "Register", registerId);
+      const rateId = contractOwn(doc, "Rate", contractGet(register, "rateId"));
+      contractSet(register, "rateId", rateId);
+      contractApplyRate(contractSection(doc, "Rate", rateId), after.rates[slot],
+                        before.rates[slot]);
+    }
+  });
+}
+
+function contractWriteCharge(section, after, before)
+{
+  contractSet(section, "chargeName", after.name);
+  contractSet(section, "category", after.category);
+  contractSet(section, "amount", after.amount);
+  contractSet(section, "period", after.period);
+
+  if (!before || (before.tax !== after.tax) || (before.vat !== after.vat))
+  {
+    contractSet(section, "taxTreatment", after.tax);
+    contractSet(section, "vatPercentOverride", (after.tax === "add") ? after.vat : "");
+  }
+}
+
+function contractApplyCharges(doc, revision, charges, before)
+{
+  let ids = contractList(revision, "chargeIds");
+  const released = [];
+
+  before.forEach((old) =>
+  {
+    if (!charges.some((charge) => charge.id === old.id))
+    {
+      ids = ids.filter((id) => id !== old.id);
+      released.push(["Charge", old.id]);
+    }
+  });
+
+  charges.forEach((charge) =>
+  {
+    const old = before.find((item) => item.id === charge.id);
+
+    if (old === undefined)
+    {
+      const id = contractNewId(doc, "Charge", "Fixed" + revision.name.slice("Revision.".length));
+      contractWriteCharge(contractAddSection(doc, "Charge", id,
+          [["channel", "import"], ["basis", "recurring"], ["proration", "calendarDays"]]),
+          charge, null);
+      ids.push(id);
+    }
+    else if (JSON.stringify(old) !== JSON.stringify(charge))
+    {
+      const id = contractOwn(doc, "Charge", charge.id);
+      ids = ids.map((item) => (item === charge.id) ? id : item);
+      contractWriteCharge(contractSection(doc, "Charge", id), charge, old);
+    }
+  });
+
+  contractSet(revision, "chargeIds", ids.join(","));
+  contractPrune(doc, released);
+}
+
+//-- Writes the editor form into the document. Only changed values are written.
+function contractApplyForm(doc, revisionId, after)
+{
+  const before = contractRevisionForm(doc, revisionId);
+  const revision = contractSection(doc, "Revision", revisionId);
+
+  if (after.effectiveFrom !== before.effectiveFrom)
+  {
+    contractSet(revision, "effectiveFrom", after.effectiveFrom);
+    contractSet(revision, "effectiveOffsetMinutes", "");
+  }
+
+  contractSet(contractSection(doc, "Contract"), "defaultVatPercent", after.defaultVat);
+
+  CONTRACT_CHANNELS.forEach((channel) =>
+  {
+    const next = after.channels[channel.name];
+    const old = before.channels[channel.name];
+
+    if (next.mode !== old.mode)
+    {
+      contractNewPlan(doc, revision, channel, next);
+    }
+    else if (((next.mode === "single") || (next.mode === "dual")) &&
+             (JSON.stringify(next.rates) !== JSON.stringify(old.rates)))
+    {
+      contractApplyRates(doc, revision, channel, next, old);
+    }
+  });
+
+  if (JSON.stringify(after.charges) !== JSON.stringify(before.charges))
+  {
+    contractApplyCharges(doc, revision, after.charges, before.charges);
+  }
+}
+
+//-- What is missing before the form can be written ("" when complete).
+function contractFormProblem(form)
+{
+  const vatKnown = (own) => (own !== "") || (form.defaultVat !== "");
+
+  for (const channel of CONTRACT_CHANNELS)
+  {
+    const entry = form.channels[channel.name];
+    const used = (entry.mode === "single") ? [entry.rates[0]]
+                 : (entry.mode === "dual") ? entry.rates.filter((rate) => rate.value !== "") : [];
+
+    if (((entry.mode === "single") && (entry.rates[0].value === "")) ||
+        ((entry.mode === "dual") && (used.length === 0)))
+    {
+      return "Enter the " + channel.name + " rate.";
+    }
+
+    if (used.some((rate) => rate.addVat && !vatKnown(rate.vat)))
+    {
+      return "Enter the VAT percentage of the " + channel.name + " rate, or the contract default.";
+    }
+  }
+
+  for (const charge of form.charges)
+  {
+    if (charge.amount === "")
+    {
+      return "Enter the amount of every recurring charge.";
+    }
+
+    if ((charge.tax === "add") && !vatKnown(charge.vat))
+    {
+      return "Enter the VAT percentage of the charge '" + charge.name + "', or the contract default.";
+    }
+  }
+
+  return "";
+}
+
+//-- Appends a revision, sharing the definitions of copyId until it is edited.
+//-- Creates the document when there is none. Returns the new id.
+function contractAddRevision(doc, effectiveFrom, copyId)
+{
+  if (contractSection(doc, "Contract") === null)
+  {
+    doc.unshift({name: "Contract", entries: [{key: "schemaVersion", value: "1"},
+                                             {key: "contractCurrency", value: "EUR"}]});
+  }
+
+  let number = 1;
+
+  while (contractSection(doc, "Revision", "R" + number) !== null)
+  {
+    number++;
+  }
+
+  const source = copyId ? contractSection(doc, "Revision", copyId) : null;
+  const revision = contractAddSection(doc, "Revision", "R" + number, []);
+  contractSet(revision, "effectiveFrom", effectiveFrom);
+  ["importPlan", "exportPlan", "gasPlan", "chargeIds"].forEach(
+      (key) => contractSet(revision, key, contractGet(source, key)));
+
+  return "R" + number;
+}
+//-- ---- contract document model (end) ----
+
+//-- Removes the themed menus of selects that are about to be discarded.
+function contractDisposeSelects(container)
+{
+  container.querySelectorAll("select").forEach((select) =>
+  {
+    const component = customSelectComponents.get(select);
+
+    if (component)
+    {
+      closeCustomSelectMenus();
+      component.menu.remove();
+      customSelectComponents.delete(select);
+    }
+  });
+}
+
+//-- One labelled row of the editor.
+function contractRow(container, label, control, tip)
+{
+  const row = document.createElement("div");
+  const caption = document.createElement("label");
+  row.className = "iosRow";
+  caption.textContent = label;
+
+  if (tip)
+  {
+    caption.dataset.tip = tip;
+  }
+
+  if (control.tagName !== "BUTTON")
+  {
+    contractControlSequence++;
+    control.id = "contractEdit" + contractControlSequence;
+    caption.htmlFor = control.id;
+  }
+
+  row.appendChild(caption);
+  row.appendChild(control);
+  container.appendChild(row);
+  return row;
+}
+
+let contractControlSequence = 0;
+
+function contractInput(type, value, placeholder)
+{
+  const input = document.createElement("input");
+  input.type = type;
+  input.value = value;
+  input.placeholder = placeholder || "";
+
+  if (type === "number")
+  {
+    input.step = "any";
+    input.inputMode = "decimal";
+  }
+
+  return input;
+}
+
+//-- options: [value, text] pairs. A value outside them is added, so an
+//-- advanced setting survives a save.
+function contractSelect(options, value)
+{
+  const select = document.createElement("select");
+  const all = options.some((option) => option[0] === value)
+      ? options
+      : options.concat([[value, value]]);
+
+  all.forEach((option) =>
+  {
+    const element = document.createElement("option");
+    element.value = option[0];
+    element.textContent = option[1];
+    select.appendChild(element);
+  });
+
+  select.value = value;
+  return select;
+}
+
+//-- The rows of one rate; returns a function that reads them back.
+function contractRateRows(container, label, rate)
+{
+  const value = contractInput("number", rate.value, "price per unit");
+  const tax = contractSelect([["gross", "VAT included in the price"],
+                              ["add", "Add VAT to the price"]], rate.addVat ? "add" : "gross");
+  const vat = contractInput("number", rate.vat, "contract default");
+
+  contractRow(container, label, value);
+  contractRow(container, label + " VAT", tax);
+  const vatRow = contractRow(container, label + " VAT %", vat,
+      "Added to this price. Empty: the contract default percentage.");
+  const update = () => vatRow.hidden = (tax.value !== "add");
+  tax.addEventListener("change", update);
+  update();
+
+  return () => ({value: value.value.trim(), addVat: (tax.value === "add"),
+                 vat: (tax.value === "add") ? vat.value.trim() : ""});
+}
+
+function contractChannelRows(container, channel, entry)
+{
+  const titles = {import: "Electricity import", export: "Electricity export", gas: "Gas"};
+  const options = [["none", "No plan"], ["single", "Fixed single rate"]];
+
+  if (channel.name !== "gas")
+  {
+    options.push(["dual", "Fixed dual rate (T1 + T2)"]);
+  }
+
+  options.push(["dynamic", "Dynamic tariff feed"]);
+
+  if (entry.mode === "keep")
+  {
+    options.push(["keep", "Advanced plan (kept as it is)"]);
+  }
+
+  const mode = contractSelect(options, entry.mode);
+  contractRow(container, titles[channel.name] + " plan", mode);
+
+  const group = document.createElement("div");
+  group.className = "contractRateGroup";
+  container.appendChild(group);
+  let readers = [];
+
+  const render = () =>
+  {
+    contractDisposeSelects(group);
+    group.textContent = "";
+    const unit = (entry.unit === "kwh") ? "kWh" : ((entry.unit === "m3") ? "m³" : entry.unit);
+    const count = (mode.value === "single") ? 1 : ((mode.value === "dual") ? 2 : 0);
+    readers = [];
+
+    for (let slot = 0; slot < count; slot++)
+    {
+      const tariff = (count === 2) ? (" T" + (slot + 1)) : "";
+      readers.push(contractRateRows(group, titles[channel.name] + tariff + " rate (per " + unit +
+                                    ")", entry.rates[slot]));
+    }
+
+    initializeCustomSelects();
+  };
+
+  mode.addEventListener("change", render);
+  render();
+
+  return () => ({mode: mode.value, unit: entry.unit,
+                 rates: [0, 1].map((slot) => readers[slot] ? readers[slot]() : entry.rates[slot])});
+}
+
+//-- The rows of one recurring charge; returns a function that reads them back
+//-- (null once removed).
+function contractChargeRows(container, charge)
+{
+  const group = document.createElement("div");
+  group.className = "contractRateGroup";
+  container.appendChild(group);
+
+  const name = contractInput("text", charge.name, "name");
+  name.maxLength = 60;
+  const category = contractSelect([["fixedSupply", "Fixed supply"], ["network", "Network"],
+                                   ["tax", "Tax or tax credit"], ["exportFee", "Feed-in fee"],
+                                   ["credit", "Credit"]], charge.category);
+  const amount = contractInput("number", charge.amount, "negative is a credit");
+  const period = contractSelect([["day", "Per day"], ["month", "Per month"], ["year", "Per year"]],
+                                charge.period);
+  const tax = contractSelect([["gross", "VAT included in the amount"],
+                              ["add", "Add VAT to the amount"], ["zero", "Zero rated"],
+                              ["exempt", "VAT exempt"]], charge.tax);
+  const vat = contractInput("number", charge.vat, "contract default");
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.textContent = "Remove charge";
+
+  contractRow(group, "Recurring charge", name);
+  contractRow(group, "Category", category);
+  contractRow(group, "Amount", amount);
+  contractRow(group, "Period", period);
+  contractRow(group, "VAT", tax);
+  const vatRow = contractRow(group, "VAT %", vat,
+      "Added to this amount. Empty: the contract default percentage.");
+  contractRow(group, "", remove);
+
+  const update = () => vatRow.hidden = (tax.value !== "add");
+  tax.addEventListener("change", update);
+  update();
+
+  let removed = false;
+  remove.addEventListener("click", () =>
+  {
+    removed = true;
+    contractDisposeSelects(group);
+    group.remove();
+  });
+
+  return () => removed ? null : {id: charge.id, name: name.value.trim(), category: category.value,
+                                 amount: amount.value.trim(), period: period.value,
+                                 tax: tax.value,
+                                 vat: (tax.value === "add") ? vat.value.trim() : ""};
+}
+
+function contractCloseEditor()
+{
+  contractDisposeSelects(el.contractEditorBody);
+  el.contractEditorBody.textContent = "";
+  el.contractEditor.hidden = true;
+  contract.editor = null;
+}
+
+//-- Opens the editor on a revision of doc. isNew: the revision exists only in
+//-- this draft until Save.
+function contractOpenEditor(doc, revisionId, isNew)
+{
+  contractCloseEditor();
+
+  const form = contractRevisionForm(doc, revisionId);
+  const body = el.contractEditorBody;
+  const from = contractInput("datetime-local", form.effectiveFrom.replace(" ", "T"));
+  const defaultVat = contractInput("number", form.defaultVat, "none");
+
+  el.contractEditorTitle.textContent = (isNew ? "New revision " : "Edit revision ") + revisionId;
+  contractRow(body, "Effective from", from,
+              "Local date and time. Only the first revision may be left empty.");
+  contractRow(body, "Contract default VAT % (all revisions)", defaultVat,
+      "Used by every price with 'Add VAT' that has no percentage of its own, in all revisions.");
+
+  const channels = CONTRACT_CHANNELS.map((channel) =>
+      contractChannelRows(body, channel, form.channels[channel.name]));
+
+  const chargeList = document.createElement("div");
+  chargeList.className = "contractRateGroup";
+  body.appendChild(chargeList);
+  const charges = form.charges.map((charge) => contractChargeRows(chargeList, charge));
+
+  const add = document.createElement("button");
+  add.type = "button";
+  add.textContent = "Add recurring charge";
+  add.addEventListener("click", () =>
+  {
+    charges.push(contractChargeRows(chargeList,
+        {id: null, name: "", category: "network", amount: "", period: "month", tax: "gross",
+         vat: ""}));
+    initializeCustomSelects();
+  });
+  contractRow(body, "", add);
+
+  if (form.otherCharges.length > 0)
+  {
+    const note = document.createElement("p");
+    note.className = "settingsNote";
+    note.textContent = "Per-unit charges and other lines of this revision are kept: " +
+                       form.otherCharges.join(", ") + ". Change them through Import .ini.";
+    body.appendChild(note);
+  }
+
+  contract.editor =
+  {
+    doc: doc,
+    revisionId: revisionId,
+    isNew: isNew,
+    generation: contract.generation,
+    read: () =>
+    {
+      const after = {effectiveFrom: from.value.replace("T", " "),
+                     defaultVat: defaultVat.value.trim(), channels: {},
+                     charges: charges.map((read) => read()).filter((charge) => charge !== null),
+                     otherCharges: form.otherCharges};
+      CONTRACT_CHANNELS.forEach((channel, index) =>
+      {
+        after.channels[channel.name] = channels[index]();
+      });
+      return after;
+    }
+  };
+
+  el.contractEditor.hidden = false;
+  initializeCustomSelects();
+  contractMessage("");
+}
+
+//-- The document the open editor would save; null (with a message) when a
+//-- field is missing.
+function contractDraft()
+{
+  const editor = contract.editor;
+  const after = editor.read();
+  const problem = contractFormProblem(after);
+
+  if (problem)
+  {
+    contractMessage(problem);
+    return null;
+  }
+
+  const doc = JSON.parse(JSON.stringify(editor.doc));
+  contractApplyForm(doc, editor.revisionId, after);
+
+  return {ini: contractWriteIni(doc), after: after,
+          before: contractRevisionForm(editor.doc, editor.revisionId)};
+}
+
+//-- One POST of the contract API; resolves with the answer, rejects on an HTTP
+//-- error.
+function contractPost(url, body)
+{
+  return fetch(url, {method: "POST", cache: "no-store", body: body})
+    .then((response) => response.json().then((data) =>
+    {
+      if (!response.ok)
+      {
+        throw new Error(data.error || ("HTTP " + response.status));
+      }
+
+      return data;
+    }));
+}
+
+//-- Validates a document on the device, asks the question (if any) and saves.
+function contractStore(ini, query, question)
+{
+  if (contract.busy)
+  {
+    return;
+  }
+
+  contract.busy = true;
+  contractMessage("Validating...");
+
+  contractPost("/api/v3/contract?validateOnly=1", ini)
+    .then((verdict) =>
+    {
+      if (!verdict.ok)
+      {
+        throw new Error(verdict.problem + " (line " + verdict.line + ")");
+      }
+
+      if (question && !window.confirm(question))
+      {
+        contract.busy = false;
+        contractMessage("Not saved.");
+        return null;
+      }
+
+      contractMessage("Saving...");
+      return contractPost("/api/v3/contract?" + query, ini).then(() =>
+      {
+        contract.busy = false;
+        contractCloseEditor();
+        loadContract();
+      });
+    })
+    .catch((error) =>
+    {
+      //-- The editor stays open: nothing typed is lost.
+      contract.busy = false;
+      contractMessage("Refused: " + error.message);
+    });
+}
+
+function contractEditorSave()
+{
+  const draft = contractDraft();
+
+  if (draft === null)
+  {
+    return;
+  }
+
+  const editor = contract.editor;
+  const known = (contract.revisions || []).find((item) => item.id === editor.revisionId);
+  const now = Date.now() / 1000;
+  const warnings = [];
+
+  if (!editor.isNew && known && (known.fromUnix <= now))
+  {
+    warnings.push("Revision " + editor.revisionId + " is or was in effect. Stored amounts are " +
+                  "not recalculated: the change only prices what is measured from now on. For " +
+                  "a change from a date, add a revision instead.");
+  }
+
+  if (!editor.isNew && (draft.after.effectiveFrom !== draft.before.effectiveFrom))
+  {
+    warnings.push("The effective interval changes, also that of the revision before it.");
+  }
+
+  if (editor.isNew && draft.after.effectiveFrom &&
+      (new Date(draft.after.effectiveFrom.replace(" ", "T")).getTime() <= now * 1000))
+  {
+    warnings.push("The start lies in the past. Stored amounts are not recalculated.");
+  }
+
+  if (draft.after.defaultVat !== draft.before.defaultVat)
+  {
+    warnings.push("The contract default VAT percentage applies to all revisions that have no " +
+                  "percentage of their own.");
+  }
+
+  contractStore(draft.ini, "generation=" + editor.generation,
+                warnings.length ? (warnings.join("\n\n") + "\n\nSave?") : "");
+}
+
+function contractAddClicked()
+{
+  const doc = contractParseIni(contract.storedIni);
+  const from = el.contractAddFrom.value.replace("T", " ");
+
+  if (!from && (contractIds(doc, "Revision").length > 0))
+  {
+    contractMessage("Enter the date and time the new revision starts.");
+    return;
+  }
+
+  const id = contractAddRevision(doc, from, el.contractAddCopy.value);
+  contractOpenEditor(doc, id, true);
+}
+
+function contractDeleteRevision(revision, until)
+{
+  if (contract.busy || !window.confirm(
+      "Delete revision " + revision.id + (revision.scheduled ? ", scheduled from " : ", in effect from ") +
+      (revision.effectiveFrom || "the beginning") + " until " + until + "?\n\nIts rate " +
+      "definitions are removed. Stored amounts and history remain. Download the .ini first " +
+      "to keep a backup."))
+  {
+    return;
+  }
+
+  contract.busy = true;
+  contractPost("/api/v3/contract/delete?revision=" + encodeURIComponent(revision.id) +
+               "&generation=" + contract.generation)
+    .then(() =>
+    {
+      contract.busy = false;
+      loadContract();
+    })
+    .catch((error) =>
+    {
+      contract.busy = false;
+      contractMessage("Delete refused: " + error.message);
+    });
+}
+
+//-- The table of all revisions, oldest first; the end of each is the start of
+//-- the next.
+function contractRenderRevisions(revisions)
+{
+  const sorted = revisions.slice().sort((first, second) => first.fromUnix - second.fromUnix);
+  const tbody = el.contractRevisionTable.tBodies[0];
+  tbody.textContent = "";
+  el.contractAddCopy.textContent = "";
+
+  const empty = document.createElement("option");
+  empty.value = "";
+  empty.textContent = "Nothing (start empty)";
+  el.contractAddCopy.appendChild(empty);
+
+  sorted.forEach((revision, index) =>
+  {
+    const next = sorted[index + 1];
+    const until = next ? next.effectiveFrom : "—";
+    const status = revision.removed ? "Removed (no prices)"
+                   : revision.active ? "Active" : revision.scheduled ? "Scheduled" : "Historical";
+    const row = document.createElement("tr");
+
+    [revision.id, revision.effectiveFrom || "beginning", until, status].forEach((text) =>
+    {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.appendChild(cell);
+    });
+
+    const actions = document.createElement("td");
+
+    if (!revision.removed)
+    {
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.textContent = "Edit";
+      edit.addEventListener("click", () =>
+          contractOpenEditor(contractParseIni(contract.storedIni), revision.id, false));
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "Delete";
+      remove.disabled = !revision.deletable;
+      remove.title = revision.deletable
+          ? (revision.scheduled ? "Delete this scheduled revision" : "Delete this historical revision")
+          : "Only a scheduled revision or one that ended at least one year ago can be deleted";
+      remove.addEventListener("click", () => contractDeleteRevision(revision, until));
+
+      actions.appendChild(edit);
+      actions.appendChild(remove);
+
+      const option = document.createElement("option");
+      option.value = revision.id;
+      option.textContent = revision.id;
+      option.selected = !!revision.active;
+      el.contractAddCopy.appendChild(option);
+    }
+
+    row.appendChild(actions);
+    tbody.appendChild(row);
+  });
+
+  const upcoming = sorted.find((revision) => revision.scheduled);
+  el.contractNextChange.textContent =
+      upcoming ? (upcoming.id + " on " + upcoming.effectiveFrom) : "none";
+  initializeCustomSelects();
   refreshCustomSelects();
 }
 
-//-- What each plan drop-down choice means for the calculations: one
-//-- sentence per choice, shown in the hint row under the select. The
-//-- help popup documents the same rules in full.
-const contractModeHintText =
+//-- The prices of this moment with their source, from the resolver the pricing
+//-- engine uses (GET /api/v3/tariffs).
+function contractLoadPrices()
 {
-  contractImportMode:
+  fetch("/api/v3/tariffs", {cache: "no-store"})
+    .then((response) => response.json())
+    .then((data) =>
+    {
+      el.contractPrices.textContent = "";
+      const effective = data.effective;
+
+      if (!effective)
+      {
+        el.contractPrices.textContent = "Not available (the clock is not set).";
+        return;
+      }
+
+      const lines = [];
+
+      [["import", "Import", ["T1", "T2"]], ["export", "Export", ["T1", "T2"]],
+       ["gas", "Gas", [""]]].forEach((channel) =>
+      {
+        const price = effective[channel[0]];
+        const notes = (price.rejected ? ", feed currency differs" : "") +
+                      (price.fallback ? ", no dynamic price now" : "") +
+                      (price.estimated ? ", fallback rate" : "");
+
+        channel[2].forEach((tariff, index) =>
+        {
+          lines.push(channel[1] + (tariff ? " " + tariff : "") + ": " +
+                     ((price.price[index] === null)
+                          ? "unpriced"
+                          : (price.price[index].toFixed(5) + " " + effective.currency + " (" +
+                             price.source[index] + ")")) + notes);
+        });
+      });
+
+      lines.push("Revision: " + (effective.revision || "none"));
+      lines.push("Fixed costs: " +
+                 (effective.fixedCostsConfigured ? "configured" : "not configured"));
+
+      lines.forEach((line) =>
+      {
+        const item = document.createElement("div");
+        item.textContent = line;
+        el.contractPrices.appendChild(item);
+      });
+    })
+    .catch(() =>
+    {
+      el.contractPrices.textContent = "The prices could not be read.";
+    });
+}
+
+//-- The Import button: replaces the whole document with a file, after the
+//-- device validated it and the operator confirmed.
+function contractImport()
+{
+  const file = el.contractImportFile.files[0];
+
+  if (!file)
   {
-    fixed1: "Every imported kilowatt-hour is charged with Import rate 1, no matter which register (T1 or T2) it ran through: Import € = (ΔT1 + ΔT2) × rate 1. The meter's tariff indicator plays no role in pricing.",
-    fixed2: "Each import register is charged with its own rate: Import € = ΔT1 × rate 1 + ΔT2 × rate 2. Rate 1 prices register 1-0:1.8.1 (tariff 1), rate 2 prices register 1-0:1.8.2 (tariff 2). The tariff indicator only shows which tariff is active now — it never re-prices stored history.",
-    dynamic: "No manual import rate is used: every priced slice takes the import price of the tariff-table interval that is active at that moment (the schedule published over MQTT or POST /api/v3/newTariffs). A slice the table does not cover falls back to the manual Tariff 1 Delivered price of the Tariffs settings."
-  },
-  contractExportMode:
-  {
-    none: "The revision gets no export plan: exported kilowatt-hours earn no credit and the export amount stays 0 (the console logs this once per boot).",
-    fixed1: "Every exported kilowatt-hour is credited with Export rate 1: Export € = (ΔErT1 + ΔErT2) × rate 1 — a credit; a negative rate turns it into a charge.",
-    fixed2: "Each export register is credited with its own rate: Export € = ΔErT1 × rate 1 + ΔErT2 × rate 2. Rate 1 prices register 1-0:2.8.1, rate 2 prices register 1-0:2.8.2.",
-    dynamic: "No manual export rate is used: every priced slice takes the export price of the tariff-table interval that is active at that moment. A slice the table does not cover falls back to the manual Tariff 1 Received price of the Tariffs settings."
-  },
-  contractGasMode:
-  {
-    none: "The revision gets no gas plan: the gas amount stays 0 no matter how much gas the meter reports.",
-    fixed1: "Every cubic metre is charged with the Gas rate: Gas € = Δm³ × rate. The full document can add a volume correction factor and a billing-unit conversion (kWh, MWh or therm)."
+    return;
   }
-};
 
-//-- Writes the explanation of the currently chosen option into the hint
-//-- row under each plan drop-down. Called whenever a plan select changes
-//-- or the Contract group opens (contractUpdateBasicVisibility).
-function contractUpdateModeHints()
-{
-  const hintPairs =
-  [
-    ["contractImportMode", "contractImportModeHint"],
-    ["contractExportMode", "contractExportModeHint"],
-    ["contractGasMode", "contractGasModeHint"]
-  ];
-
-  hintPairs.forEach((pair) =>
+  file.text().then((text) =>
   {
-    const hintText = (contractModeHintText[pair[0]] || {})[el[pair[0]].value] || "";
-    const hintParagraph = el[pair[1]];
-    const hintRow = hintParagraph.parentElement;
+    el.contractImportFile.value = "";
+    const offered = contractIds(contractParseIni(text), "Revision");
+    const dropped = contractIds(contractParseIni(contract.storedIni), "Revision")
+        .filter((id) => !offered.includes(id));
 
-    hintRow.hidden = (hintText.length === 0);
-    hintParagraph.textContent = hintText;
+    contractCloseEditor();
+    contractStore(text, "replace=1&generation=" + contract.generation,
+        "Replace the whole contract with " + file.name + "?" +
+        (dropped.length ? (" It does not contain revision " + dropped.join(", ") + ".") : "") +
+        " Stored amounts are not recalculated.");
   });
 }
 
@@ -1576,164 +2732,24 @@ function contractRender(data)
   contract.activeRevisionId = active ? active.id : (data.state.activeRevision || "");
   el.contractActiveRevision.textContent = active ? active.id : (data.state.activeRevision || "—");
 
-  const list = (data.revisions || []).map((revision) =>
+  contract.revisions = data.revisions || [];
+  contract.storedIni = data.ini || "";
+  contractRenderRevisions(contract.revisions);
+  contractLoadPrices();
+
+  //-- A draft belongs to the document it was opened on.
+  if (contract.editor && (contract.editor.generation !== contract.generation))
   {
-    let tag = "";
-
-    if (revision.active)
-    {
-      tag = " (active)";
-    }
-    else if (revision.scheduled)
-    {
-      tag = " (scheduled)";
-    }
-    else if (revision.past)
-    {
-      tag = " (superseded)";
-    }
-
-    return revision.id + " from " + (revision.effectiveFrom || "?") + tag;
-  });
-
-  el.contractRevisionList.textContent = (list.length > 0) ? list.join(" · ") : "none";
-
-  //-- The document box carries the stored text; an unsaved edit survives a
-  //-- reload only while the text still matches what was loaded (the busy
-  //-- guard keeps a save from racing this). The basic setup is restored
-  //-- from the same document so saved values never have to be re-entered
-  //-- (issue #72).
-  if (!contract.busy)
-  {
-    el.contractIni.value = data.ini || "";
-    contractRestoreBasicSetup(data);
+    contractCloseEditor();
   }
 
   contract.loaded = true;
+  contractRenderReview(data.migration);
   renderTariffContractNotice();
 }
 
-//-- Restores the Contract group's basic setup from the stored document
-//-- (issue #72): the currency, the active revision's effective-from, the
-//-- three plan drop-downs and the rate inputs. The plans are read from
-//-- the ini text this panel (and the device's Seed) writes: a "register"
-//-- plan carries its registers in order, a "fixed" plan its rateId and a
-//-- "dynamic" plan no rates at all. A channel's mode follows the plan's
-//-- shape, not its id — a seeded "ImportFixed" in register mode with two
-//-- registers is the dual mode. The restore runs only on an explicit
-//-- load (the busy guard above), so it never clobbers an in-flight edit.
-function contractRestoreBasicSetup(data)
-{
-  const revisions = data.revisions || [];
-  const active = revisions.find((revision) => revision.active) || revisions[0] || null;
-
-  //-- Flat ini map: a [Section] line followed by key = value lines.
-  const sections = {};
-  let current = null;
-
-  (data.ini || "").split("\n").forEach((rawLine) =>
-  {
-    const line = rawLine.trim();
-
-    if ((line.length === 0) || line.startsWith(";"))
-    {
-      return;
-    }
-
-    if (line.startsWith("[") && line.endsWith("]"))
-    {
-      current = line.slice(1, -1);
-      sections[current] = {};
-      return;
-    }
-
-    const eq = line.indexOf("=");
-
-    if ((eq > 0) && current)
-    {
-      sections[current][line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-    }
-  });
-
-  const contractSection = sections["Contract"];
-
-  if (contractSection && contractSection.contractCurrency)
-  {
-    el.contractCurrency.value = contractSection.contractCurrency;
-  }
-
-  if (active === null)
-  {
-    return;
-  }
-
-  const fromText = active.effectiveFrom || "";
-  el.contractEffectiveFrom.value = fromText.replace(" ", "T");
-
-  const rateOf = (rateId) =>
-  {
-    const rate = sections["Rate." + rateId];
-    return (rate && rate.unitRate) ? rate.unitRate : "";
-  };
-
-  const registerRate = (registerId) =>
-  {
-    const register = sections["Register." + registerId];
-    return register ? rateOf(register.rateId) : "";
-  };
-
-  //-- Fills one channel's rate inputs from its plan and reports the mode
-  //-- the plan's shape stands for.
-  const restoreChannel = (planId, rate1El, rate2El) =>
-  {
-    if (!planId)
-    {
-      return "none";
-    }
-
-    const plan = sections["Plan." + planId];
-    const mode = plan ? plan.pricingMode : "";
-    const registerIds = (plan && plan.registerIds)
-        ? plan.registerIds.split(",").map((entry) => entry.trim())
-                       .filter((entry) => entry.length > 0)
-        : [];
-
-    if (mode === "dynamic")
-    {
-      return "dynamic";
-    }
-
-    if (mode === "register")
-    {
-      rate1El.value = registerIds[0] ? registerRate(registerIds[0]) : "";
-      rate2El.value = registerIds[1] ? registerRate(registerIds[1]) : "";
-      return (registerIds.length > 1) ? "fixed2" : "fixed1";
-    }
-
-    rate1El.value = rateOf(plan ? plan.rateId : "");
-
-    if (rate2El !== null)
-    {
-      rate2El.value = "";
-    }
-
-    return "fixed1";
-  };
-
-  el.contractImportMode.value = restoreChannel(active.importPlan, el.contractImportRate1,
-                                               el.contractImportRate2);
-  el.contractExportMode.value = restoreChannel(active.exportPlan, el.contractExportRate1,
-                                               el.contractExportRate2);
-  el.contractGasMode.value = restoreChannel(active.gasPlan, el.contractGasRate, null);
-
-  contractUpdateBasicVisibility();
-}
-
-//-- The Tariffs-group notice (issue #6, wording of issue #70): an installed
-//-- energy contract no longer prices the records - the group's own live
-//-- prices do, in both dynamic-tariff states. The notice names the active
-//-- revision and states that the contract is a stored document; it stays
-//-- hidden while no contract is installed.
+//-- The Tariffs-group notice: the contract holds the prices, and an imported
+//-- contract may await its review.
 function renderTariffContractNotice()
 {
   if (!el.tariffContractNotice)
@@ -1741,19 +2757,11 @@ function renderTariffContractNotice()
     return;
   }
 
-  if (!contract.installed)
-  {
-    el.tariffContractNotice.hidden = true;
-    el.tariffContractNotice.textContent = "";
-    return;
-  }
-
-  const revision = contract.activeRevisionId ? (" (" + contract.activeRevisionId + ")") : "";
-  el.tariffContractNotice.textContent =
-      "An energy contract" + revision + " is installed and stored on the device. The " +
-      "records are priced with the manual prices below (and their Effective-from " +
-      "changes) in both dynamic-tariff states; the contract document is kept for " +
-      "export and audit and does not price the records.";
+  const revision = contract.activeRevisionId ? (" (revision " + contract.activeRevisionId + ")") : "";
+  el.tariffContractNotice.textContent = (contract.installed
+      ? "Prices and fixed costs come from the energy contract" + revision + "."
+      : "No energy contract is installed: only dynamic tariffs are priced.") +
+      (contract.reviewPending ? " An imported contract awaits your review in the Contract group." : "");
   el.tariffContractNotice.hidden = false;
 }
 
@@ -1780,6 +2788,7 @@ function refreshTariffContractNotice()
         contract.installed = !!data.installed;
         const active = (data.revisions || []).find((revision) => revision.active);
         contract.activeRevisionId = active ? active.id : (data.state.activeRevision || "");
+        contract.reviewPending = !!data.migration && (data.migration.state === "review");
         renderTariffContractNotice();
       });
     })
@@ -1838,11 +2847,13 @@ function loadContract()
     });
 }
 
-//-- The Validate button: parses the document box on the device without
-//-- saving anything and reports the verdict.
+//-- The Validate button: checks the open draft, else the stored document,
+//-- without saving anything.
 function contractValidate()
 {
-  if (contract.busy)
+  const draft = contract.editor ? contractDraft() : {ini: contract.storedIni};
+
+  if (contract.busy || (draft === null))
   {
     return;
   }
@@ -1850,33 +2861,13 @@ function contractValidate()
   contract.busy = true;
   contractMessage("Validating...");
 
-  fetch("/api/v3/contract?validateOnly=1", {method: "POST", cache: "no-store",
-                                            body: el.contractIni.value})
-    .then((response) =>
-    {
-      return response.json().then((data) =>
-      {
-        if (!response.ok)
-        {
-          throw new Error(data.error || ("HTTP " + response.status));
-        }
-
-        return data;
-      });
-    })
+  contractPost("/api/v3/contract?validateOnly=1", draft.ini)
     .then((data) =>
     {
       contract.busy = false;
-
-      if (data.ok)
-      {
-        contractMessage("The document parses and validates. Press Save to apply it.");
-      }
-      else
-      {
-        contractMessage("Refused: " + (data.problem || "the document does not parse") +
-                        " (line " + (data.line || 0) + ").");
-      }
+      contractMessage(data.ok
+          ? "The document parses and validates."
+          : ("Refused: " + data.problem + " (line " + data.line + ")."));
     })
     .catch((error) =>
     {
@@ -1885,339 +2876,117 @@ function contractValidate()
     });
 }
 
-//-- The Save button: sends the document box with the generation token; a
-//-- stale token (another page saved in between) is refused by the device.
-function contractSave()
-{
-  if (contract.busy)
-  {
-    return;
-  }
-
-  contract.busy = true;
-  contractMessage("Saving...");
-
-  fetch("/api/v3/contract?generation=" + contract.generation,
-        {method: "POST", cache: "no-store", body: el.contractIni.value})
-    .then((response) =>
-    {
-      return response.json().then((data) =>
-      {
-        if (!response.ok)
-        {
-          throw new Error(data.error || ("HTTP " + response.status));
-        }
-
-        return data;
-      });
-    })
-    .then((data) =>
-    {
-      contract.busy = false;
-      contractMessage("Saved. Reloading...");
-      loadContract();
-    })
-    .catch((error) =>
-    {
-      contract.busy = false;
-      contractMessage("Save refused: " + error.message);
-      loadContract();
-    });
-}
-
-//-- The Download button: saves the document box as energyContract.ini.
+//-- The Download button: the stored document as energyContract.ini.
 function contractDownload()
 {
-  const blob = new Blob([el.contractIni.value], {type: "text/plain;charset=utf-8"});
-  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
-  link.href = url;
+  link.href = "/api/v3/contract?ini=on";
   link.download = "energyContract.ini";
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
 }
 
-//-- The Seed button: builds the document from the current Tariffs settings
-//-- on the device and saves it (the legacy pricing keeps running until the
-//-- save installs the contract).
-function contractSeed()
+//-- The review of a contract the price migration set aside: what it would
+//-- change, then accept it or keep the current prices.
+function contractRenderReview(migration)
 {
-  if (contract.busy)
+  const state = (migration && migration.state) || "none";
+  contract.review = (state === "review") ? migration : null;
+  contract.reviewPending = (contract.review !== null);
+  el.contractReview.hidden = (state === "none");
+  el.contractReviewDownload.hidden = (contract.review === null);
+  el.contractReviewDismiss.hidden = (contract.review === null);
+  el.contractReviewAccept.hidden = (contract.review === null) || !migration.valid;
+
+  if (state === "failed")
+  {
+    el.contractReviewText.textContent =
+        "The price migration could not be stored. The previous settings are kept and the " +
+        "device tries again after a restart.";
+    return;
+  }
+
+  if (contract.review === null)
   {
     return;
   }
 
-  if (!window.confirm("Build the contract from the current Tariffs settings and save it? " +
-                      "The legacy pricing keeps running until the save installs it."))
+  if (!migration.valid)
+  {
+    el.contractReviewText.textContent =
+        "The contract that was on the device does not parse and is not used.";
+    return;
+  }
+
+  const names = ["Import T1", "Import T2", "Export T1", "Export T2", "Gas", "Fixed costs/month"];
+  const show = (value) => (value === null) ? "none" : String(value);
+  const differences = names
+      .map((name, index) => (migration.live[index] === migration.offered[index]) ? "" :
+           name + ": now " + show(migration.live[index]) + ", imported " +
+           show(migration.offered[index]))
+      .filter((line) => line !== "");
+
+  if (migration.futureRevisions > 0)
+  {
+    differences.push("Scheduled revisions in the imported contract: " +
+                     migration.futureRevisions);
+  }
+
+  el.contractReviewText.textContent =
+      "Your previous settings are the contract now. The contract that was already on the " +
+      "device differs and is not used until you accept it. " +
+      (differences.join("; ") || "Rates of this moment are equal.") +
+      ". Accepting replaces the current contract for what is measured from then on.";
+}
+
+function contractReviewResolve(action)
+{
+  if (contract.busy || (contract.review === null) ||
+      ((action === "accept") &&
+       !window.confirm("Replace the current prices with the imported contract?")))
   {
     return;
   }
 
   contract.busy = true;
-  contractMessage("Seeding from the current rates...");
-
-  fetch("/api/v3/contract/seed?generation=" + contract.generation,
+  fetch("/api/v3/contract/migration?action=" + action + "&generation=" + contract.generation,
         {method: "POST", cache: "no-store"})
-    .then((response) =>
+    .then((response) => response.json().then((data) =>
     {
-      return response.json().then((data) =>
+      if (!response.ok)
       {
-        if (!response.ok)
-        {
-          throw new Error(data.error || ("HTTP " + response.status));
-        }
-
-        return data;
-      });
-    })
+        throw new Error(data.error || ("HTTP " + response.status));
+      }
+    }))
     .then(() =>
     {
       contract.busy = false;
-      contractMessage("Seeded. Reloading...");
       loadContract();
     })
     .catch((error) =>
     {
       contract.busy = false;
-      contractMessage("Seed refused: " + error.message);
+      contractMessage("Refused: " + error.message);
+      loadContract();
     });
 }
 
-//-- The Build INI button: assembles a minimal document from the basic setup
-//-- fields into the (hidden) document box. The box is not on screen any
-//-- more, so a rebuild can never lose a hand-edited document and the old
-//-- confirmation guard is gone with the visible box.
-function contractBuild()
+function contractReviewDownload()
 {
-  if (contractBuildDocument())
+  if (contract.review === null)
   {
-    contractMessage("Document built. Press Save to apply it.");
-  }
-}
-
-//-- Builds the document from the basic setup fields and writes it into the
-//-- document box; returns false (with the missing field named in the
-//-- contract message) when a required field is empty. The bottom [Save] of
-//-- the Contract group runs this before it saves the contract.
-function contractBuildDocument()
-{
-  const currency = (el.contractCurrency.value || "EUR").trim().toUpperCase() || "EUR";
-
-  //-- The effective-from text: the browser's date/time control yields
-  //-- "YYYY-MM-DDTHH:mm"; the contract wants "YYYY-MM-DD HH:mm".
-  let effectiveFrom = "";
-
-  if (el.contractEffectiveFrom.value)
-  {
-    effectiveFrom = el.contractEffectiveFrom.value.replace("T", " ");
-  }
-
-  if (!effectiveFrom)
-  {
-    contractMessage("Set the effective-from date and time first.");
     return;
   }
 
-  const importMode = el.contractImportMode.value;
-  const exportMode = el.contractExportMode.value;
-  const gasMode = el.contractGasMode.value;
-
-  const importRate1 = parseFloat(el.contractImportRate1.value);
-  const importRate2 = parseFloat(el.contractImportRate2.value);
-  const exportRate1 = parseFloat(el.contractExportRate1.value);
-  const exportRate2 = parseFloat(el.contractExportRate2.value);
-  const gasRate = parseFloat(el.contractGasRate.value);
-
-  if (!Number.isFinite(importRate1) && (importMode !== "dynamic"))
-  {
-    contractMessage("Enter the import rate 1 first.");
-    return;
-  }
-
-  if ((importMode === "fixed2") && !Number.isFinite(importRate2))
-  {
-    contractMessage("Enter the import rate 2 first.");
-    return;
-  }
-
-  if ((exportMode === "fixed1") && !Number.isFinite(exportRate1))
-  {
-    contractMessage("Enter the export rate 1 first.");
-    return;
-  }
-
-  if ((exportMode === "fixed2") && !Number.isFinite(exportRate2))
-  {
-    contractMessage("Enter the export rate 2 first.");
-    return;
-  }
-
-  if ((gasMode === "fixed1") && !Number.isFinite(gasRate))
-  {
-    contractMessage("Enter the gas rate first.");
-    return;
-  }
-
-  //-- The plan ids the revision points at; "none" leaves the channel
-  //-- without a plan (its amount stays unknown).
-  const importPlanId = (importMode === "dynamic") ? "ImportDynamic"
-                       : (importMode === "fixed2") ? "ImportDual" : "ImportFixed";
-  const exportPlanId = (exportMode === "none") ? ""
-                       : (exportMode === "dynamic") ? "ExportDynamic"
-                       : (exportMode === "fixed2") ? "ExportDual" : "ExportFixed";
-  const gasPlanId = (gasMode === "fixed1") ? "GasFixed" : "";
-
-  const lines = [];
-
-  lines.push("[Contract]");
-  lines.push("schemaVersion = 1");
-  lines.push("contractCurrency = " + currency);
-  lines.push("");
-  lines.push("[Revision.R1]");
-  lines.push("effectiveFrom = " + effectiveFrom);
-  lines.push("importPlan = " + importPlanId);
-
-  if (exportPlanId.length > 0)
-  {
-    lines.push("exportPlan = " + exportPlanId);
-  }
-
-  if (gasPlanId.length > 0)
-  {
-    lines.push("gasPlan = " + gasPlanId);
-  }
-
-  //-- The import plan and its rates.
-  lines.push("");
-
-  if (importMode === "dynamic")
-  {
-    lines.push("[Plan.ImportDynamic]");
-    lines.push("channel = import");
-    lines.push("pricingMode = dynamic");
-  }
-  else if (importMode === "fixed2")
-  {
-    lines.push("[Register.ImportT1]");
-    lines.push("registerId = 1-0:1.8.1");
-    lines.push("rateId = ImportRate1");
-    lines.push("");
-    lines.push("[Register.ImportT2]");
-    lines.push("registerId = 1-0:1.8.2");
-    lines.push("rateId = ImportRate2");
-    lines.push("");
-    lines.push("[Plan.ImportDual]");
-    lines.push("channel = import");
-    lines.push("pricingMode = register");
-    lines.push("registerIds = ImportT1,ImportT2");
-    lines.push("");
-    lines.push("[Rate.ImportRate1]");
-    lines.push("unitRate = " + importRate1);
-    lines.push("rateUnit = kwh");
-    lines.push("priceBasis = finalGross");
-    lines.push("");
-    lines.push("[Rate.ImportRate2]");
-    lines.push("unitRate = " + importRate2);
-    lines.push("rateUnit = kwh");
-    lines.push("priceBasis = finalGross");
-  }
-  else
-  {
-    lines.push("[Plan.ImportFixed]");
-    lines.push("channel = import");
-    lines.push("pricingMode = fixed");
-    lines.push("rateId = ImportRate");
-    lines.push("");
-    lines.push("[Rate.ImportRate]");
-    lines.push("unitRate = " + importRate1);
-    lines.push("rateUnit = kwh");
-    lines.push("priceBasis = finalGross");
-  }
-
-  //-- The export plan and its rates.
-  if (exportMode !== "none")
-  {
-    lines.push("");
-
-    if (exportMode === "dynamic")
-    {
-      lines.push("[Plan.ExportDynamic]");
-      lines.push("channel = export");
-      lines.push("pricingMode = dynamic");
-    }
-    else if (exportMode === "fixed2")
-    {
-      lines.push("[Register.ExportT1]");
-      lines.push("registerId = 1-0:2.8.1");
-      lines.push("rateId = ExportRate1");
-      lines.push("");
-      lines.push("[Register.ExportT2]");
-      lines.push("registerId = 1-0:2.8.2");
-      lines.push("rateId = ExportRate2");
-      lines.push("");
-      lines.push("[Plan.ExportDual]");
-      lines.push("channel = export");
-      lines.push("pricingMode = register");
-      lines.push("registerIds = ExportT1,ExportT2");
-      lines.push("");
-      lines.push("[Rate.ExportRate1]");
-      lines.push("unitRate = " + exportRate1);
-      lines.push("rateUnit = kwh");
-      lines.push("priceBasis = finalGross");
-      lines.push("");
-      lines.push("[Rate.ExportRate2]");
-      lines.push("unitRate = " + exportRate2);
-      lines.push("rateUnit = kwh");
-      lines.push("priceBasis = finalGross");
-    }
-    else
-    {
-      lines.push("[Plan.ExportFixed]");
-      lines.push("channel = export");
-      lines.push("pricingMode = fixed");
-      lines.push("rateId = ExportRate");
-      lines.push("");
-      lines.push("[Rate.ExportRate]");
-      lines.push("unitRate = " + exportRate1);
-      lines.push("rateUnit = kwh");
-      lines.push("priceBasis = finalGross");
-    }
-  }
-
-  //-- The gas plan and its rate.
-  if (gasMode === "fixed1")
-  {
-    lines.push("");
-    lines.push("[Plan.GasFixed]");
-    lines.push("channel = gas");
-    lines.push("pricingMode = fixed");
-    lines.push("rateId = GasRate");
-    lines.push("gasBillingUnit = m3");
-    lines.push("");
-    lines.push("[Rate.GasRate]");
-    lines.push("unitRate = " + gasRate);
-    lines.push("rateUnit = m3");
-    lines.push("priceBasis = finalGross");
-  }
-
-  el.contractIni.value = lines.join("\r\n") + "\r\n";
-
-  return true;
-}
-
-//-- The Contract group's share of the bottom [Save]: rebuilds the document
-//-- from the basic setup fields and saves it beside the settings POST of
-//-- the same button press. A build that misses a required field reports
-//-- itself in the contract message and skips the contract save; the
-//-- settings save of the press is unaffected.
-function contractSaveFromSettings()
-{
-  if (contractBuildDocument())
-  {
-    contractSave();
-  }
+  const url = URL.createObjectURL(new Blob([contract.review.ini], {type: "text/plain"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "energyContract.imported.ini";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 }
 
 //-- --------------------------------------------------------------------------
@@ -2225,9 +2994,8 @@ function contractSaveFromSettings()
 //-- --------------------------------------------------------------------------
 //
 // The popup shows the contract help document as markdown: GET
-// /api/v3/help?doc=contractHelp_en or contractHelp_nl returns the
-// storage-volume copy when the volume carries one (upload it through the
-// SMB share to customise the text) and the built-in default otherwise.
+// /api/v3/help?doc=contractHelp_en or contractHelp_nl returns the text built
+// into the firmware.
 // The English/Dutch radios pick the document and the choice is
 // remembered in localStorage (English is the default). [Close], clicking
 // the dim overlay or pressing Escape closes the popup.
@@ -2235,7 +3003,7 @@ function contractSaveFromSettings()
 // The tiny markdown renderer below covers the documents' own subset:
 // comments, headings, --- rules, pipe tables, (nested) lists and the
 // **bold** and `code` runs. The text is HTML-escaped before anything
-// else happens, so a document on the volume can never inject markup.
+// else happens, so a document can never inject markup.
 
 const contractHelp =
 {
@@ -2662,124 +3430,6 @@ function updateRfsWearEstimate()
   });
 }
 
-// Clamps one manual tariff price to the device bounds and writes the
-// accepted value back into the field.
-function clampTariff(input)
-{
-  let value = parseFloat(input.value);
-
-  if (!Number.isFinite(value))
-  {
-    value = 0;
-  }
-
-  if (value < -5)
-  {
-    value = -5;
-  }
-
-  if (value > 5)
-  {
-    value = 5;
-  }
-
-  input.value = String(value);
-  return value;
-}
-
-// Clamps the fixed monthly network and transport amount to the device
-// bounds (0 .. 1000 EUR) and writes the accepted value back into the
-// field.
-function clampNetworkCosts(input)
-{
-  let value = parseFloat(input.value);
-
-  if (!Number.isFinite(value))
-  {
-    value = 0;
-  }
-
-  if (value < 0)
-  {
-    value = 0;
-  }
-
-  if (value > 1000)
-  {
-    value = 1000;
-  }
-
-  input.value = String(value);
-  return value;
-}
-
-// Formats a UTC epoch second as the "YYYY-MM-DDTHH:MM" a datetime-local
-// field holds, in the browser's local time: the schedule travels as an
-// absolute instant and comes back as the local time it was set to. Empty
-// when the instant is absent or unusable.
-function epochToDatetimeLocalText(epochSeconds)
-{
-  if (!Number.isFinite(epochSeconds) || (epochSeconds <= 0))
-  {
-    return "";
-  }
-
-  const date = new Date(epochSeconds * 1000);
-
-  if (Number.isNaN(date.getTime()))
-  {
-    return "";
-  }
-
-  const pad = (value) => String(value).padStart(2, "0");
-
-  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
-         "T" + pad(date.getHours()) + ":" + pad(date.getMinutes());
-}
-
-// Reads a datetime-local field back as a UTC epoch second: the absolute
-// instant the browser converts the local date-time to (a date-time without
-// an offset is local time). 0 when the field is empty or unusable, which
-// means no scheduled change.
-function datetimeLocalToEpochSeconds(value)
-{
-  const text = (value || "").trim();
-
-  if (text === "")
-  {
-    return 0;
-  }
-
-  const date = new Date(text);
-
-  if (Number.isNaN(date.getTime()))
-  {
-    return 0;
-  }
-
-  return Math.floor(date.getTime() / 1000);
-}
-
-// The five scheduled tariff changes ("Effective from"), each as its rate
-// field, its date field, the two config keys the schedule travels under and
-// the English name for the rejection message. Built on call because the
-// element bindings only exist after bindElements ran.
-function tariffScheduleFields()
-{
-  return [
-    {rate: el.inpTariff1Scheduled, from: el.inpTariff1From,
-     scheduledKey: "tariff1Scheduled", fromKey: "tariff1From", label: "Tariff 1 Delivered"},
-    {rate: el.inpTariff2Scheduled, from: el.inpTariff2From,
-     scheduledKey: "tariff2Scheduled", fromKey: "tariff2From", label: "Tariff 2 Delivered"},
-    {rate: el.inpTariff1ExportScheduled, from: el.inpTariff1ExportFrom,
-     scheduledKey: "tariff1ExportScheduled", fromKey: "tariff1ExportFrom", label: "Tariff 1 Received"},
-    {rate: el.inpTariff2ExportScheduled, from: el.inpTariff2ExportFrom,
-     scheduledKey: "tariff2ExportScheduled", fromKey: "tariff2ExportFrom", label: "Tariff 2 Received"},
-    {rate: el.inpTariffGasScheduled, from: el.inpTariffGasFrom,
-     scheduledKey: "tariffGasScheduled", fromKey: "tariffGasFrom", label: "Tariff Gas"},
-  ];
-}
-
 function renderSettings(message)
 {
   state.config = message;
@@ -2866,48 +3516,13 @@ function renderSettings(message)
   el.inpFixedIp.value = (settings && settings.fixedIpLastOctet) ? String(settings.fixedIpLastOctet) : "0";
 
   // Meter store and tariffs prefill from storage: the three per-ring sync
-  // intervals, the manual tariff prices (the import and export price of both
-  // energy tariffs and the gas price) and the dynamic tariffs switch.
+  // intervals and the dynamic tariffs switch.
   el.inpRfsSyncHours.value =
       (settings && settings.rfsSyncHoursMinutes) ? String(settings.rfsSyncHoursMinutes) : "10";
   el.inpRfsSyncDays.value =
       (settings && settings.rfsSyncDaysMinutes) ? String(settings.rfsSyncDaysMinutes) : "60";
   el.inpRfsSyncMonths.value =
       (settings && settings.rfsSyncMonthsMinutes) ? String(settings.rfsSyncMonthsMinutes) : "360";
-  el.inpTariff1.value =
-      (settings && Number.isFinite(settings.tariff1ImportPricePerKwh)) ? String(settings.tariff1ImportPricePerKwh) : "0";
-  el.inpTariff2.value =
-      (settings && Number.isFinite(settings.tariff2ImportPricePerKwh)) ? String(settings.tariff2ImportPricePerKwh) : "0";
-  el.inpTariff1Export.value =
-      (settings && Number.isFinite(settings.tariff1ExportPricePerKwh)) ? String(settings.tariff1ExportPricePerKwh) : "0";
-  el.inpTariff2Export.value =
-      (settings && Number.isFinite(settings.tariff2ExportPricePerKwh)) ? String(settings.tariff2ExportPricePerKwh) : "0";
-  el.inpTariffGas.value =
-      (settings && Number.isFinite(settings.tariffGasPricePerM3)) ? String(settings.tariffGasPricePerM3) : "0";
-
-  // The scheduled tariff changes ("Effective from"): only a pending schedule
-  // (a non-zero effective instant) fills both fields — the rate it takes over
-  // at and the local date-time it arrives at. An empty date means no change
-  // is scheduled, so both fields stay empty.
-  tariffScheduleFields().forEach((entry) =>
-  {
-    const fromEpoch = (settings && Number.isFinite(settings[entry.fromKey])) ? settings[entry.fromKey] : 0;
-    const scheduledRate = (settings && Number.isFinite(settings[entry.scheduledKey])) ? settings[entry.scheduledKey] : 0;
-
-    if (fromEpoch > 0)
-    {
-      entry.rate.value = String(scheduledRate);
-      entry.from.value = epochToDatetimeLocalText(fromEpoch);
-    }
-    else
-    {
-      entry.rate.value = "";
-      entry.from.value = "";
-    }
-  });
-
-  el.inpNetworkCosts.value =
-      (settings && Number.isFinite(settings.networkCostsPerMonthEuro)) ? String(settings.networkCostsPerMonthEuro) : "0";
   el.inpDynamicTariffs.checked = !!(settings && settings.dynamicTariffsEnabled);
   updateDynamicTariffsLabels();
   updateRfsWearEstimate();
@@ -3048,66 +3663,14 @@ function saveSettings(event)
 
   el.inpFixedIp.value = String(fixedIp);
 
-  // The three per-ring rfs sync intervals and the manual tariff prices (the
-  // import and export price of both energy tariffs and the gas price) are
-  // clamped to the published bounds; the wear estimates follow the values
-  // that will be applied. The switch position maps to the stored
-  // dynamicTariffsEnabled flag.
+  // The three per-ring rfs sync intervals are clamped to the published
+  // bounds; the wear estimates follow the values that will be applied. The
+  // switch position maps to the stored dynamicTariffsEnabled flag.
   const rfsSyncHours = clampRfsSync(el.inpRfsSyncHours);
   const rfsSyncDays = clampRfsSync(el.inpRfsSyncDays);
   const rfsSyncMonths = clampRfsSync(el.inpRfsSyncMonths);
   updateRfsWearEstimate();
-  const tariff1 = clampTariff(el.inpTariff1);
-  const tariff2 = clampTariff(el.inpTariff2);
-  const tariff1Export = clampTariff(el.inpTariff1Export);
-  const tariff2Export = clampTariff(el.inpTariff2Export);
-  const tariffGas = clampTariff(el.inpTariffGas);
-  const networkCosts = clampNetworkCosts(el.inpNetworkCosts);
   const dynamicTariffs = el.inpDynamicTariffs.checked ? "1" : "0";
-
-  // The scheduled tariff changes ("Effective from"): a date demands a usable
-  // rate (the save is refused otherwise, so a schedule can never go pending
-  // without a price); an empty date clears the schedule and nothing travels.
-  // The instant rides as the UTC epoch second the browser converts the local
-  // date-time to, and the rate is clamped to the device bounds like the live
-  // prices.
-  let scheduleError = "";
-  let scheduleBody = "";
-
-  tariffScheduleFields().forEach((entry) =>
-  {
-    const fromText = (entry.from.value || "").trim();
-
-    if (fromText === "")
-    {
-      return;
-    }
-
-    const fromEpoch = datetimeLocalToEpochSeconds(fromText);
-    const rateText = (entry.rate.value || "").trim();
-
-    if (rateText === "")
-    {
-      scheduleError = entry.label + ": a scheduled rate is required with the effective date";
-      return;
-    }
-
-    if (!Number.isFinite(parseFloat(rateText)))
-    {
-      scheduleError = entry.label + ": the scheduled rate is not a usable price";
-      return;
-    }
-
-    const clampedRate = clampTariff(entry.rate);
-    scheduleBody += "&" + entry.scheduledKey + "=" + encodeURIComponent(clampedRate) +
-                    "&" + entry.fromKey + "=" + encodeURIComponent(fromEpoch);
-  });
-
-  if (scheduleError !== "")
-  {
-    el.settingsMessage.textContent = "Rejected: " + scheduleError + ". The active configuration is preserved.";
-    return;
-  }
 
   const body = "cmd=save" +
                "&rxGpio=" + encodeURIComponent(rxGpio) +
@@ -3141,15 +3704,8 @@ function saveSettings(event)
                "&rfsSyncHours=" + encodeURIComponent(rfsSyncHours) +
                "&rfsSyncDays=" + encodeURIComponent(rfsSyncDays) +
                "&rfsSyncMonths=" + encodeURIComponent(rfsSyncMonths) +
-               "&tariff1=" + encodeURIComponent(tariff1) +
-               "&tariff2=" + encodeURIComponent(tariff2) +
-               "&tariff1Export=" + encodeURIComponent(tariff1Export) +
-               "&tariff2Export=" + encodeURIComponent(tariff2Export) +
-               "&tariffGas=" + encodeURIComponent(tariffGas) +
-               "&networkCosts=" + encodeURIComponent(networkCosts) +
                "&dynamicTariffs=" + dynamicTariffs +
-               "&saveCoredump=" + (el.inpSaveCoredump.checked ? "1" : "0") +
-               scheduleBody;
+               "&saveCoredump=" + (el.inpSaveCoredump.checked ? "1" : "0");
 
   wsSend(body);
 
@@ -3160,7 +3716,10 @@ function saveSettings(event)
   //-- field reports itself and skips the contract save only.
   if (document.querySelector('input[name="settingsSection"]:checked').value === "contract")
   {
-    contractSaveFromSettings();
+    if (contract.editor)
+    {
+      contractMessage("The open revision is not saved: use Save in the revision editor.");
+    }
   }
 }
 
@@ -5362,7 +5921,7 @@ function ringEditViewOpened()
 // followed by its own money column — Import (kWh) and Import (€) and the
 // electricity import tariff (amount ÷ kWh, four decimals), Export (kWh)
 // and Export (€) and the electricity export tariff (amount ÷ kWh),
-// Gas (m³) and Gas (€), the four-decimal Netw. (€)
+// Gas (m³) and Gas (€), the four-decimal Fixed costs (€)
 // share, closing with Total (€) —
 // per row, never a summed row),
 // built by renderPeriodGraphTable from the
@@ -5374,7 +5933,7 @@ function ringEditViewOpened()
 // months. Its third option Costs lists the month's money amounts in the
 // layout of the old costs page (assets/DSMR32costsView.png): Energy (the
 // import and export tariff amounts added together, the returned kWh as a
-// credit), Gas (the gas m³ times the gas tariff), Netw. (the network
+// credit), Gas (the gas m³ times the gas tariff), Fixed costs (the network
 // amount the ring stores with the record) and the bold euro-signed Total,
 // with an Average monthly amount row averaging the twelve complete months
 // immediately before the open month, and the drawn months' year-ago
@@ -5631,7 +6190,7 @@ function periodGraphTableLabel(ring, key)
 // Export (kWh) then Export (€)
 // (the exported EUR amount, a positive compensation) then the electricity
 // export tariff (stored amount ÷ returned kWh), Gas (m³) then Gas (€) (the gas
-// EUR amount the ring stores), the Netw. (€) column of the prorated network
+// EUR amount the ring stores), the Fixed costs (€) column of the prorated network
 // amount the ring stores with the record (four decimals, the share is
 // small) and closing with Total (€) (import minus the
 // export credit plus gas plus that network amount). The two electricity
@@ -5671,11 +6230,8 @@ function renderPeriodGraphTable(viewId)
     // (amount ÷ kWh), which is the manual price under a fixed tariff and
     // the energy-weighted mean of the intervals under a variable one; a
     // dash when the direction saw no kWh.
-    // The network share prints over four decimals: the day's or hour's
-    // prorated slice of the monthly amount is small and the columns are
-    // read against the Total, where it is part of the sum.
     const cells = [
-      periodGraphTableLabel(config.ring, record.key),
+      periodMarkedLabel(periodGraphTableLabel(config.ring, record.key), record),
       (typeof record.used === "number") ? record.used.toFixed(3) : "-",
       graphCellNumber(costs.electra, 2),
       graphCellNumber(periodTariffEuroPerKwh(record.ti, record.used), 4),
@@ -5684,7 +6240,7 @@ function renderPeriodGraphTable(viewId)
       graphCellNumber(periodTariffEuroPerKwh(record.te, record.returned), 4),
       (typeof record.gas === "number") ? record.gas.toFixed(3) : "-",
       graphCellNumber(costs.gas, 2),
-      graphCellNumber(costs.netw, 4),
+      graphCellNumber(costs.netw, 2),
       graphCellNumber(costs.total, 2),
     ];
 
@@ -6223,6 +6779,11 @@ function appendGraphTableRow(tbody, cells, footer)
 
     if (typeof entry === "object")
     {
+      if (entry.title)
+      {
+        cell.title = entry.title;
+      }
+
       if (entry.colspan)
       {
         cell.colSpan = entry.colspan;
@@ -6429,13 +6990,32 @@ function periodTariffEuroPerKwh(amountEuro, kwh)
   return (isFigure(amountEuro) && isFigure(kwh) && (kwh > 0)) ? (amountEuro / kwh) : null;
 }
 
-// The month's network and transport amount in EUR (the Netw. column): the
-// figure the ring stores with the record (the Settings "Network & transport
-// costs (month)" amount as it was when the record was written), or null
-// when the record carries none.
+// The period's applied fixed costs in EUR (the Fixed costs column): the amount
+// the ring stores with the record, or null when the record carries none.
 function monthsNetworkCostsEuro(record)
 {
   return ((typeof record.nc === "number") && Number.isFinite(record.nc)) ? record.nc : null;
+}
+
+// Marks a period whose amounts are incomplete or came from the dynamic feed.
+function periodMarkedLabel(text, record)
+{
+  const unpriced = (record.unpriced === true);
+  const dynamic = (record.dyn === true);
+  const titles = [];
+
+  if (unpriced)
+  {
+    titles.push("Part of this period had no price: the amounts are incomplete");
+  }
+
+  if (dynamic)
+  {
+    titles.push("Dynamic tariffs were used");
+  }
+
+  return {text: text + (unpriced ? " ⚠" : "") + (dynamic ? " ⚡" : ""),
+          title: titles.join(". "), cls: ""};
 }
 
 // The single money rule every period view shares (the months Costs table
@@ -6528,11 +7108,50 @@ function monthsPrecedingAverage(records)
 
     const costs = periodCostsOf(match);
 
-    sum += costs.total || 0;
+    if (costs.total === null)
+    {
+      continue;
+    }
+
+    sum += costs.total;
     count++;
   }
 
   return (count > 0) ? (sum / count) : null;
+}
+
+// Says when the average rests on fewer than twelve complete months ("" when
+// it does not).
+function monthsAverageNote(records)
+{
+  if (records.length === 0)
+  {
+    return "";
+  }
+
+  const openKey = Number(records[records.length - 1].key);
+  let count = 0;
+  let unpriced = 0;
+
+  for (let step = 1; step <= MONTHS_AVERAGE_WINDOW; step++)
+  {
+    const key = monthsKeyBack(openKey, step);
+    const match = records.find((candidate) => Number(candidate.key) === key);
+
+    if ((key !== 0) && match && (periodCostsOf(match).total !== null))
+    {
+      count++;
+      unpriced += (match.unpriced === true) ? 1 : 0;
+    }
+  }
+
+  if ((count === MONTHS_AVERAGE_WINDOW) && (unpriced === 0))
+  {
+    return "";
+  }
+
+  return "Incomplete: " + count + " of " + MONTHS_AVERAGE_WINDOW + " months" +
+         (unpriced ? (", " + unpriced + " with unpriced use") : "");
 }
 
 // The months view's Costs presentation, laid out after the old
@@ -6540,10 +7159,10 @@ function monthsPrecedingAverage(records)
 // the money amounts, each the EUR figure the ring stores with the record
 // — Energy (the import and export amounts added together:
 // the used kWh against the import tariff minus the returned kWh against
-// the export tariff), Gas (the gas m³ times the gas tariff), Netw. (the
+// the export tariff), Gas (the gas m³ times the gas tariff), Fixed costs (the
 // network and transport amount the ring stores with the record, the
 // Settings month amount as it was when the record was written) and their
-// bold euro-signed Total (Energy plus Gas plus Netw., from the shared
+// bold euro-signed Total (Energy plus Gas plus Fixed costs, from the shared
 // periodCostsOf) — each month paired with the same month one year back,
 // the ring partner supplying the right half. A month the ring does not
 // retain shows dashes. The Average monthly amount row prints the average
@@ -6590,17 +7209,17 @@ function renderMonthsCostsTable()
     }
 
     //-- One row exactly as the old costs page prints it: Month, Year,
-    // Energy, Gas, Netw. and the bold euro-signed Total (Energy plus Gas
-    // plus Netw.), then the same five columns of the year-ago partner.
+    // Energy, Gas, Fixed costs and the bold euro-signed Total (Energy plus Gas
+    // plus Fixed costs), then the same five columns of the year-ago partner.
     appendGraphTableRow(tbody,
     [
-      parts.monthName,
+      periodMarkedLabel(parts.monthName, record),
       parts.yearLabel,
       graphCellNumber(monthsEnergyEuro(costs), 2),
       graphCellNumber(costs.gas, 2),
       graphCellNumber(costs.netw, 2),
       {text: graphCellEuro(costs.total), cls: "valueNumeric graphMoneyTotal"},
-      parts.yearAgoLabel,
+      previous ? periodMarkedLabel(parts.yearAgoLabel, previous) : parts.yearAgoLabel,
       graphCellNumber(monthsEnergyEuro(yearAgo), 2),
       graphCellNumber(yearAgo.gas, 2),
       previous ? graphCellNumber(yearAgo.netw, 2) : "-",
@@ -6616,7 +7235,9 @@ function renderMonthsCostsTable()
   appendGraphTableRow(tbody,
   [
     "",
-    {text: "Average monthly amount", colspan: 4}, {text: graphCellAverage(precedingAverage), cls: "valueNumeric graphMoneyTotal"},
+    {text: "Average monthly amount", colspan: 4},
+    {text: graphCellAverage(precedingAverage) + (monthsAverageNote(records) ? " *" : ""),
+     title: monthsAverageNote(records), cls: "valueNumeric graphMoneyTotal"},
     {text: "Average monthly amount", colspan: 4}, {text: graphCellAverage(yearAgoAverage), cls: "valueNumeric graphMoneyTotal"},
   ], true);
 }
@@ -8230,7 +8851,7 @@ const tariffsView = {intervals: [], currency: "EUR", mode: "table",
 // recently expired records come back into the table and the graph — and
 // runs a year ahead so it reaches the last stored interval whatever the
 // supplier posted. The walk returns every interval overlapping the window.
-// The graph's lighter reference lines need the fixed manual prices, so the
+// The graph's lighter reference lines need the contract prices, so the
 // view asks for the config frame as well (state.config rides along and the
 // Settings view refreshes it the same way). Plain HTTP like the API view:
 // no WebSocket command answers the schedule itself.
@@ -8238,7 +8859,7 @@ function refreshTariffs()
 {
   setTariffsState("Reading the tariff schedule from /api/v3/tariffs...");
 
-  //-- The graph draws the fixed manual prices (Tariff 1/2 Delivered,
+  //-- The graph draws the contract prices (Tariff 1/2 Delivered,
   // Tariff 1/2 Received and Tariff Gas Delivered) as lighter reference
   // lines; the config frame carries them and keeps them current.
   wsSend("cmd=config");
@@ -8279,7 +8900,7 @@ function refreshTariffs()
 
 // The schedule's last boundary: the newest finite end across all intervals
 // and its ISO text. The present at or past it means the dynamic prices are
-// over and the fixed manual prices take over — the graph then rides them
+// over and the contract prices take over — the graph then rides them
 // alone. Returns -Infinity and "" when no interval carries a parsable end.
 function tariffsLastEnd(intervals)
 {
@@ -8303,7 +8924,7 @@ function tariffsLastEnd(intervals)
 // Puts the view in the presentation its radio group selects: the table rows
 // or the graph canvas, both drawn from the cached schedule. The table empties
 // when no dynamic price is stored at all or the present lies at or past the
-// last interval's end; in that ended state the graph keeps the fixed manual
+// last interval's end; in that ended state the graph keeps the contract
 // prices as its only lines instead of vanishing (the user ruling of
 // 10-12-2026), while the table has no fixed-price rows to show.
 function showTariffsView()
@@ -8340,7 +8961,7 @@ function showTariffsView()
                       : "The dynamic price schedule ended at " + formatTariffDateTime(lastEnd.lastEndIso) +
                         " — the fixed prices are used from now on.");
 
-    //-- Once the dynamic schedule is over the graph keeps the fixed manual
+    //-- Once the dynamic schedule is over the graph keeps the contract
     // prices as its only lines (the user ruling of 10-12-2026): the expired
     // dynamic step lines must not ride along, and this redraw clears any
     // canvas left over from before the schedule ended.
@@ -8356,7 +8977,7 @@ function showTariffsView()
   {
     setTariffsState(intervals.length + ((intervals.length === 1) ? " interval" : " intervals") +
                     " plotted · prices in " + tariffsView.currency +
-                    " per kWh (import and export) and per m³ (gas) · the fixed manual prices" +
+                    " per kWh (import and export) and per m³ (gas) · the contract prices" +
                     " ride as lighter lines · read at " + new Date().toLocaleTimeString("en-GB"));
 
     drawTariffsGraph();
@@ -8455,7 +9076,7 @@ const TARIFF_TICK_STEPS_MS = [15 * 60e3, 30 * 60e3, 3600e3, 2 * 3600e3, 3 * 3600
                               30 * 86400e3];
 
 //-- The graph's series colours: the dynamic step lines ride the established
-//-- red/green/blue of the period graphs, the fixed manual prices the same
+//-- red/green/blue of the period graphs, the contract prices the same
 //-- hues in lighter shades (Tariff 1 and Tariff 2 get one shade each).
 const TARIFF_GRAPH_COLORS =
 {
@@ -8726,7 +9347,7 @@ function drawTariffsGraph()
                     .filter((record) => Number.isFinite(record.startMs) && Number.isFinite(record.endMs));
 
   //-- Once the dynamic schedule is over (the present at or past the newest
-  // stored end) the graph rides the fixed manual prices alone: the expired
+  // stored end) the graph rides the contract prices alone: the expired
   // dynamic step lines are left out and the y scale and the legend follow
   // (the user ruling of 10-12-2026).
   const lastEnd = tariffsLastEnd(tariffsView.intervals);
@@ -9409,7 +10030,6 @@ function boot()
 
       if (radio.value === "contract")
       {
-        contractUpdateBasicVisibility();
         loadContract();
       }
       else if (radio.value === "tariffs")
@@ -9421,19 +10041,28 @@ function boot()
     });
   });
 
-  // The basic setup shows the rate fields that belong to the chosen plan
-  // modes only.
-  el.contractImportMode.addEventListener("change", contractUpdateBasicVisibility);
-  el.contractExportMode.addEventListener("change", contractUpdateBasicVisibility);
-  el.contractGasMode.addEventListener("change", contractUpdateBasicVisibility);
-
-  // The contract panel's own buttons (all type="button": the settings Save
-  // below never fires for them). The contract Save rides the settings Save
-  // of the Contract group (contractSaveFromSettings in saveSettings).
-  el.contractBuild.addEventListener("click", contractBuild);
+  el.contractAdd.addEventListener("click", contractAddClicked);
+  el.contractSaveRevision.addEventListener("click", contractEditorSave);
+  el.contractCancelRevision.addEventListener("click", () =>
+  {
+    contractCloseEditor();
+    contractMessage("");
+  });
+  el.contractImport.addEventListener("click", () => el.contractImportFile.click());
+  el.contractImportFile.addEventListener("change", contractImport);
+  //-- Enter in the editor must not submit the settings form.
+  el.contractEditor.addEventListener("keydown", (event) =>
+  {
+    if ((event.key === "Enter") && (event.target.tagName === "INPUT"))
+    {
+      event.preventDefault();
+    }
+  });
   el.contractValidate.addEventListener("click", contractValidate);
   el.contractDownload.addEventListener("click", contractDownload);
-  el.contractSeed.addEventListener("click", contractSeed);
+  el.contractReviewDownload.addEventListener("click", contractReviewDownload);
+  el.contractReviewDismiss.addEventListener("click", () => contractReviewResolve("dismiss"));
+  el.contractReviewAccept.addEventListener("click", () => contractReviewResolve("accept"));
 
   // The contract help popup: [Help] opens it, the language radios reload
   // the document in the chosen language, [Close], the dim overlay and the
@@ -9524,7 +10153,7 @@ function boot()
   });
 
   // [Add Tariffs] fills the editable unit rates of records that store no
-  // tariff amounts, using the fixed prices from Settings.
+  // tariff amounts, using the current prices of the energy contract.
   el.ringEditAddTariffs.addEventListener("click", () =>
   {
     ringEditAddTariffs();

@@ -126,6 +126,10 @@ typedef struct
   double importEuro;
   double exportEuro;
   double gasEuro;
+  bool setFixedCosts; //-- replace nc with fixedCostsEuro (not an addition)
+  double fixedCostsEuro;
+  bool setGasCounter; //-- replace the row's gas counter; never creates a row
+  double gasCounterM3;
 } loggerStorePeriodAmounts;
 
 //-- Which of the three period amounts one operation names. The open-period
@@ -159,6 +163,7 @@ typedef struct
   uint64_t firstUnix;               //-- UTC seconds of the first priced slice
   uint64_t lastUnix;                //-- UTC seconds of the last priced slice
   bool estimated;                   //-- a proportional allocation was needed
+  uint8_t priceFlags;               //-- LOGGER_PRICING_AUX_UNPRICED / _DYNAMIC
   uint64_t firstUtcHourUnix;        //-- UTC hour of the first slice (0: unset)
   uint64_t dupSecondStartUnix;      //-- UTC hour of the second occurrence (0: none)
   uint64_t dupSecondCoveredSec;     //-- coverage of the second occurrence
@@ -190,6 +195,21 @@ typedef struct
   //-- Drops one pending amount after the operator replaced it in the row.
   void (*discardOpenAmount)(loggerMeterRing_t ring, uint64_t ringKey,
                             loggerStorePeriodAmountKind_t kind);
+
+  //-- The open period's accrued fixed costs (NAN: leave the row's nc).
+  //-- False: the row keeps its nc. Amend lock held.
+  bool (*getOpenFixedCosts)(loggerMeterRing_t ring, uint64_t ringKey, double* outEuro);
+
+  //-- The fixed costs of a whole period for an imported row without nc.
+  bool (*periodFixedCosts)(loggerMeterRing_t ring, uint64_t ringKey, double* outEuro);
+
+  //-- The import, export and gas price at the start of a period, for imported
+  //-- rows without amounts. False when one of them is unavailable (NAN).
+  bool (*periodRates)(loggerMeterRing_t ring, uint64_t ringKey, float rates[3]);
+
+  //-- Marks a period whose imported amounts were derived (estimated) or had no
+  //-- price for part of the use (unpriced).
+  void (*markImported)(loggerMeterRing_t ring, uint64_t ringKey, bool unpriced);
 } loggerStorePricingHooks;
 
 //-- Registers (or with NULL, unregisters) the pricing hooks used for every
@@ -209,6 +229,11 @@ void loggerStoreAmendUnlock(void);
 //-- creating the row when the ring has none. The caller holds the amend lock.
 esp_err_t loggerStoreAmendPeriod(loggerMeterRing_t ring, uint64_t ringKey,
                                  const loggerStorePeriodAmounts* delta);
+
+//-- The nc of a period's row; ESP_ERR_NOT_FOUND when it has none. The caller
+//-- holds the amend lock.
+esp_err_t loggerStoreReadPeriodFixedCosts(loggerMeterRing_t ring, uint64_t ringKey,
+                                          double* outEuro);
 
 //-- --------------------------------------------------------------------------
 //-- Operations

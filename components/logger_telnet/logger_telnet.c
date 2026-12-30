@@ -2423,7 +2423,14 @@ static void answerContractLoadName(int fd, const char* name)
   fclose(file);
   text[readCount] = '\0';
 
-  loggerContract* model = calloc(1, sizeof *model);
+  //-- PSRAM first: the model is too large to take from internal RAM.
+  loggerContract* model = heap_caps_calloc(1, sizeof *model, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
+  if (model == NULL)
+  {
+    model = calloc(1, sizeof *model);
+  }
+
   loggerContractParseResult parse;
   memset(&parse, 0, sizeof parse);
 
@@ -2439,9 +2446,17 @@ static void answerContractLoadName(int fd, const char* name)
     return;
   }
 
-  esp_err_t saved = loggerContractSave(model);
+  char kept[LOGGER_CONTRACT_ID_MAX];
+  esp_err_t saved = loggerContractSaveOperator(model, (int64_t)time(NULL), kept, sizeof kept);
 
-  if (saved != ESP_OK)
+  if (saved == ESP_ERR_NOT_ALLOWED)
+  {
+    telnetPrintf(fd,
+                 "contract load of %s refused: revision '%s' must stay, it took effect and has not "
+                 "ended at least one year ago\r\n",
+                 name, kept);
+  }
+  else if (saved != ESP_OK)
   {
     telnetPrintf(fd, "contract parse of %s was ok but the save failed: %s\r\n", name,
                  esp_err_to_name(saved));

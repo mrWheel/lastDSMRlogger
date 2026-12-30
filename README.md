@@ -2,10 +2,10 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 127
+Buildnumber: 130
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
-Last update-date: 2026-12-29
+Last update-date: 2026-12-30
 -->
 **Read your smart meter with plain, off-the-shelf hardware.** lastDSMRlogger
 is an ESP-IDF application for the ESP32-S3 that reads P1 telegrams from the
@@ -55,10 +55,11 @@ What the logger offers, in short — every topic is covered in its own section:
   (section 6);
 - **MQTT** — the newest accepted telegram published on an interval, the
   dynamic tariff schedule subscribed retained (section 6);
-- **Dynamic pricing** — every minute of use valued against the Tariffs-group
-  prices you enter (the dynamic tariff schedule stays published and
-  queryable; the `tools/` scripts turn a day-ahead feed into a tariff
-  document) (section 6, `dynamicPricing.md`, `how2GetTariffs.md`);
+- **Contract pricing** — every minute of use valued against the energy
+  contract (`energyContract.ini`, dated revisions), or against the dynamic
+  tariff feed while **Dynamic Tariffs** is on; recurring costs accrue into the
+  Fixed costs column (section 6, `contractPricing.md`, `dynamicPricing.md`,
+  `how2GetTariffs.md`, examples in `examples/`);
 - **Meter store and history editor** — three ring files (hours, days,
   months) with `ring2csv` and exact-API-JSON `ring2json` exports and `populate`
   import from CSV or JSON, plus an in-browser editor (the **Edit** view header
@@ -476,51 +477,53 @@ restart, with the popup saying so.
   the flash cycle rating (uniform wear assumed). The shortest interval
   dominates the wear of the whole system, so changing any interval moves
   all three estimates (a little);
-  a **Tariffs** group carries the **Dynamic Tariffs** switch, the manual
-  prices **Tariff 1 Delivered (kWh)**, **Tariff 2 Delivered (kWh)**,
-  **Tariff 1 Received (kWh)**, **Tariff 2 Received (kWh)** and **Tariff Gas
-  Delivered (m3)** in EUR, each accepted to five decimals and validated
-  within ±5 EUR (negative spot prices are valid; see *Dynamic
-  electricity tariffs*), and a fixed
-  monthly **Network &
-  transport costs (month)** amount in EUR (validated 0..1000) — every ring record stores this
-  amount prorated to its period (the days ring a thirtieth of the month,
-  the hours ring a thirtieth of a day) and the *Netw.* column of the
-  Months Graph *Costs* presentation prints the figure stored with the
-  month — the Hours and Days tables' *Total (€)* column adds the same
-  stored figure (a more advanced treatment of the network costs may
-  follow later). The
-  manual prices follow the direction of the energy: *Delivered* is what the
-  grid delivers to the home (the used energy, a cost), *Received* is what
-  the home delivers back to the grid (returned energy, a credit). The
-  meter's tariff indicator (OBIS `0-0:96.14.0`) names which of the two
-  tariff prices of a direction values a reading; a meter that names no
-  active tariff prices like tariff 1. Gas is only ever delivered to the
-  home, so it needs no Received price.
-  A **Contract** group holds the energy-contract panel: the installed state,
-  the active revision and the revision summary; and a basic setup (contract
-  currency, effective from, the import/export/gas plan drop-downs — each
-  with a hint row explaining the chosen option's calculation — and the rate
-  fields the choice needs) that builds a minimal `energyContract.ini`. The
-  document box itself stays hidden — the operator never needs to see the
-  raw INI — while **Validate**, **Download .ini** and **Seed from current
-  rates** act on it (a save on a stale generation is refused and the panel
-  reloads the current document). The single **Save** button below the
-  groups is the contract's Save on this group too: one press rebuilds the
-  document from the basic setup and saves it beside the settings save; it
-  sticks to the bottom of the settings view so every group — the long
-  Tariffs group included — reaches it without scrolling. The
-  panel's **[Help]** button opens the contract help document in English or
-  Dutch — the storage-volume copy when the volume carries one, else the
-  built-in default that ships with the firmware — explaining every field
-  and how the amounts are calculated. An installed contract no longer
-  prices the records: the ring amounts carry the Tariffs-group prices in
-  both dynamic-tariff states (operator ruling 17-12-2026, issue #70); the
-  contract document stays on the device for export and audit, and the
-  Seed action rebuilds it from the Tariffs prices. Save validates and
-  applies the complete configuration as one operation and stores it in NVS;
-  on any failure the active configuration is preserved and the reason is
-  shown.
+  a **Tariffs** group carries the **Dynamic Tariffs** switch. All fixed
+  prices and recurring costs live in the energy contract (the **Contract**
+  group); the former price and network-cost settings were removed and are
+  turned into the contract once, on the first start with this firmware
+  (section *Migration to contract pricing*).
+  A **Contract** group holds the revision manager: the active revision, the
+  next change, the prices of this moment and a table of all revisions
+  (Effective from/until, status) with **Edit** and **Delete**, plus **Add
+  revision**, **Validate**, **Import .ini**, **Download .ini** and **Help**
+  (English or Dutch). The editor has its own **Save** and **Cancel**; the
+  settings **Save** is hidden on this group. Saving a setting elsewhere never
+  touches the contract.
+
+  *Prices.* Per channel: the dynamic price covering the moment when **Dynamic
+  Tariffs** is on, else the active revision's rate (T1/T2 where configured),
+  else unpriced — never zero. Zero and negative prices are prices. Revisions
+  take effect by themselves at their local start time. Stored amounts are
+  never recalculated; a row with use and no price is marked ⚠.
+
+  *Editing and deleting.* A scheduled revision can be changed or deleted
+  freely (it disappears; the previous one continues). A historical revision
+  can be deleted once it ended at least one calendar year ago and leaves a
+  *Removed* interval. The active revision and more recent history cannot be
+  deleted. All deletion needs a synchronised clock. The same rule applies to
+  an imported or loaded document that leaves revisions out (web Import, the
+  migration's Accept, telnet `contract load`), which also may not move a
+  started revision into the future. A file copied over `energyContract.ini`
+  through the SMB share is not checked.
+
+  *Recurring costs.* Daily or monthly charges of the revision in effect,
+  negative credits included, prorated per local day or period, also without
+  telegrams. 75.00 per month for 1–7 January and 44.08 for 8–31 January is
+  51.06.
+
+  *Examples.* [`examples/energyContract.single.ini`](examples/energyContract.single.ini)
+  (one revision) and
+  [`examples/energyContract.multi.ini`](examples/energyContract.multi.ini)
+  (three dated revisions). Their values are illustrations, not supplier rates.
+
+  *Migration to contract pricing.* The legacy settings (five prices, pending
+  "effective from" changes, network amount) become the contract: revision R1
+  holds the live values from the beginning of time, each pending change
+  instant adds a revision, and the network amount is a monthly charge
+  prorated by calendar days. A contract already on the device that bills
+  something else is kept as `energyContract.imported.ini` and is only used
+  after **Accept imported contract**. The retired values are also written to
+  `premigration-settings.ini`; the NVS values are not changed.
 - **Telegrams**: opens directly with the **decoded summary** of the newest
   accepted telegram; the read-only **scrolling log window** over the retained
   records was dropped from this view, so the sequence number, the **meter
@@ -563,7 +566,7 @@ restart, with the popup saying so.
   meter counters (kWh and m³), the three tariff amounts (EUR) per
   direction of the energy — *Import* (what the used energy costs), *Export*
   (what the delivered-back energy earns) and *Gas* — fictional billing cents
-  while no tariff calculator runs — and the stored *Netw. €* figure.
+  while no tariff calculator runs — and the stored *Fixed costs €* figure.
   `cmd=ringfile&ring=<period>` on the WebSocket, `GET /api/v3/ringfile` with
   the optional `?ring=` query serve the same JSON.
 - **Events**: the complete persistent serious-event log from `GET /api/v3/events`.
@@ -616,12 +619,12 @@ restart, with the popup saying so.
   per retained period: period, then each electricity quantity followed by
   its own money column and the tariff that valued it — *Import (kWh)*,
   *Import (€)* and *Import (€/kWh)*, *Export (kWh)*, *Export (€)* and
-  *Export (€/kWh)* — then *Gas (m³)*, *Gas (€)*, *Netw. (€)* and
+  *Export (€/kWh)* — then *Gas (m³)*, *Gas (€)*, *Fixed costs (€)* and
   *Total (€)*. The money columns print the EUR amounts stored with the
   record (the tariff calculator valued every minute of the period against
   the tariff active at that instant); the two electricity tariff columns
   back-calculate what the period was valued with — stored amount ÷ kWh on
-  four decimals: the manual price itself under a fixed tariff, the
+  four decimals: the contract price itself under a fixed tariff, the
   energy-weighted mean of the price intervals under a variable one, a dash
   when the direction saw no kWh. Every figure stands on its own row, these
   tables never
@@ -640,12 +643,10 @@ restart, with the popup saying so.
   stores with the record minus the stored export EUR amount — what the used
   energy cost, the delivered-back energy netted out as a credit), the
   *Gas* amount (the stored gas EUR
-  amount), *Netw.* (the network and transport amount stored with the
-  record: the Settings month amount as saved when the record was written)
-  and their
-  *Total* (Energy plus Gas plus Netw. — the very rule the
-  Hours and Days *Total (€)* columns share), each month paired
-  with the same month one year back, and an
+  amount), *Fixed costs* (the recurring contract costs accrued over the month)
+  and their *Total* (Energy plus Gas plus Fixed costs — the rule the Hours and
+  Days *Total (€)* columns, the API's `allin` and the CSV/JSON exports share),
+  each month paired with the same month one year back, and an
   **Average monthly amount** row: the left half averages the twelve complete
   months immediately before the open month — the open month left out of both
   the sum and the divisor, the divisor being the months the ring actually
@@ -712,7 +713,7 @@ restart, with the popup saying so.
   **graph** draws the same window as step lines — dynamic import/export/gas
   in clear colours (red, green — dashed, so a schedule publishing one price
   for both directions keeps its import line visible — and blue) plus the
-  five manual fixed prices as lighter reference lines (fixed import T1/T2
+  contract's current prices as lighter reference lines (fixed import T1/T2
   solid, fixed export T1/T2 dashed so an identical fixed import price stays
   visible underneath, fixed gas) — with a wrapping legend, a price scale and
   time labels, and scales with the window and the canvas size. Hovering the
@@ -725,7 +726,7 @@ restart, with the popup saying so.
   stored end. The view reads `GET /api/v3/tariffs?from=<now-7d>&to=<now+366d>&resolution=raw`
   over plain HTTP when the view opens and on **Refresh** (like the API
   view the tariff table needs no WebSocket command; the graph's fixed
-  reference lines come from the `config` frame), so it always shows
+  reference lines come from the `config` frame, derived from the contract), so it always shows
   what the tariff store holds right now.
 
 On-device TFT debug lines show the parserDSMR version, the active browser
@@ -782,7 +783,7 @@ left aligned caption and beside a black-framed tariff price box (`Cost
 kWh` and `Return kWh`) carrying the active price per kWh of its direction
 as `<currency> <price>`. Those prices follow the same rule as the meter
 store calculator: the dynamic table's prices while the dynamic tariffs
-switch is on and the table covers the frame's instant, the manual prices
+switch is on and the table covers the frame's instant, the contract prices
 otherwise, picked by the frame's tariff indicator (OBIS `0-0:96.14.0`; a
 frame naming none prices like tariff 1). The three **SYSTEM INFO**
 screens group the device facts in `name : value` sections (a line too
@@ -896,7 +897,7 @@ proxy, are refused.
 |GET    |`/api/v3/ringfile?ring=hours\|days\|months` |Records of one meter ring (hours by default), newest first, with cumulative readings, consumption deltas, amounts and editor row pins |
 |POST   |`/api/v3/ringfile`                      |Imports a complete `"type":"ringfile"` JSON document with overwrite semantics; any other JSON body applies pinned consumption/amount edits like `/api/v3/ringedit`; a binary body replaces the selected ring with a complete raw `.rfs` upload |
 |GET    |`/api/v3/events`                        |Complete persistent serious-event log, oldest first, with timestamp, subsystem and reason |
-|GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and network costs (`nc`) stored with the period, oldest first |
+|GET    |`/api/v3/graph?ring=hours\|days\|months`|Per-period used/returned kWh and gas m³ of one ring (hours by default; differences of consecutive counters), plus the tariff amounts (`ti`/`te`/`tG`) and fixed costs (`nc`) stored with the period, their total (`allin`) and the `est`, `unpriced` and `dyn` flags, oldest first |
 |GET    |`/api/v3/actualgraph`                   |Rolling table of the newest ~100 accepted telegrams: delivered and returned watts per phase, held gas m³/h and sample time, oldest first |
 |GET    |`/api/v3/store`                         |Console `filesystem list` command as JSON: every LittleFS volume file with its size, plus capacity, used and free bytes |
 |GET    |`/api/v3/csv?ring=hours\|days\|months`  |Console `ring2csv` content as a `text/csv` download: English consumption columns and per-period deltas, re-importable through populate with the latest-telegram anchor (the download lists oldest first while the volume file lists newest first), without touching the volume; bounded chunked streaming from a consistent ring snapshot |
@@ -908,9 +909,10 @@ proxy, are refused.
 |GET    |`/api/v3/tariffs?from=<utc>&to=<utc>&resolution=raw\|hour\|day\|month` |Stored intervals (`raw`) or time-weighted price averages for the UTC range; gas prices only come back with `raw` — averaged buckets do not carry them |
 |POST   |`/api/v3/newTariffs`                    |Accepts the shared newTariff schedule JSON document (the exact same format as on the MQTT topic); invalid documents answer 400 with the validator's reason |
 |GET    |`/api/v3/contract`                      |The stored energy contract (`energyContract.ini`) with its parse verdict and activation state: installed flag, generation, revisions with their effective-from instants and states |
-|POST   |`/api/v3/contract`                      |Validates a candidate document (`?validateOnly=1`) or saves it (`?generation=N`); a stale generation answers 409, a document that does not parse answers 400 with the validator's reason |
-|POST   |`/api/v3/contract/seed`                 |Builds the contract from the legacy Tariffs settings (Tariff 1/2 Delivered and Received, Tariff Gas, the monthly network amount as a recurring charge) and saves it (`?generation=N`) |
-|GET    |`/api/v3/help?doc=contractHelp_en\|contractHelp_nl` |The contract help document as markdown (`text/markdown`): the storage-volume copy when the volume carries one (upload it through the SMB share to customise it), else the built-in default that ships with the firmware — the text behind the SPA's Contract panel [Help] popup |
+|POST   |`/api/v3/contract`                      |Validates a candidate document (`?validateOnly=1`) or saves it (`?generation=N`). A stale generation or a document that drops a revision answers 409; `?replace=1` (import) allows dropping scheduled revisions and those that ended at least one year ago. A document that does not parse answers `ok:false` with line and reason |
+|POST   |`/api/v3/contract/delete?revision=ID&generation=N` |Deletes a scheduled revision, or one that ended at least one calendar year ago; 404 unknown id, 409 refused |
+|POST   |`/api/v3/contract/migration`            |Ends the review of a contract preserved by the price migration (`?action=accept|dismiss&generation=N`); `GET /api/v3/contract` reports it under `migration` |
+|GET    |`/api/v3/help?doc=contractHelp_en\|contractHelp_nl` |The contract help document as markdown (`text/markdown`), built into the firmware (copies an earlier firmware left on the storage volume are removed at boot) — the text behind the SPA's Contract panel [Help] popup |
 
 ### Test data mode
 
@@ -1327,21 +1329,13 @@ minute of used energy is priced with the single `importPricePerKwh` the
 table holds for that instant and each minute of delivered-back energy with
 the `exportPricePerKwh` it holds (a dynamic tariff has no normal/off-peak
 distinction); minutes the table does not cover — or prices it does not
-carry — fall back to the manual prices. Gas is priced with the
+carry — fall back to the contract. Gas is priced with the
 **gasPricePerM3** the table holds for that instant when it carries one, and
-with the manual **Tariff Gas Delivered (m3)** price otherwise. With the
-switch off all three amounts use the manual prices.
+with the contract gas rate otherwise. With the
+switch off all three amounts use the contract.
 
-The manual prices come in pairs per direction: **Tariff 1 Delivered (kWh)**
-and **Tariff 2 Delivered (kWh)** for the used energy, **Tariff 1 Received
-(kWh)** and **Tariff 2 Received (kWh)** for the delivered-back energy. The
-meter's tariff indicator (OBIS `0-0:96.14.0`, published with every reading)
-names the tariff that is active at that moment and picks which price of a
-direction values that minute's energy; a meter that names no active tariff
-prices like tariff 1. Both registers of a direction (the tariff 1 and
-tariff 2 counters) grow into the one amount of their direction, so meters
-that publish everything in a single register per direction price correctly
-too. The
+The meter's tariff indicator (OBIS `0-0:96.14.0`) is not needed for pricing:
+a dual-register contract plan prices each register's own counter. The
 amounts accumulate inside the current period; a new period starts from
 nothing, and a reboot inside an open period continues the amounts the ring
 already holds for that period (the store hands the stored row to the
@@ -1390,7 +1384,7 @@ for the input file, relative to the volume root (typically `RINGmonths.csv` or
 The ring files carry a record layout marker on the volume (the tariff
 amounts moved from one per tariff — `t1`, `t2` — to one per direction of the
 energy — `ti`, `te`, `tg` — so the old amounts would read back under the
-wrong heading, and every record later grew the prorated `nc` network costs
+wrong heading, and every record later grew the `nc` fixed costs
 field). A volume whose marker names another layout rebuilds its
 three rings empty once, and the log asks for a repopulate; a retained file
 whose header disagrees with the current record size rebuilds the same way.
@@ -1429,7 +1423,12 @@ not cumulative meter readings, and all five must be present exactly once:
 |`ti`            |import amount (used)       |€   |
 |`te`            |export amount (returned)   |€   |
 |`tg`            |gas amount                 |€   |
-|`nc`            |network costs              |€   |
+|`nc`            |fixed costs                |€   |
+
+A blank or missing `ti`, `te` or `tg` is priced with the contract's rates at
+the start of that period (T1/T2 averaged) and the row is flagged estimated;
+where the contract has no price the amount is 0 and the row is flagged
+unpriced (⚠). Supplied amounts are kept unchanged.
 
 Legacy files whose quantity columns are named by OBIS code (with or without
 the `*255` method suffix) remain accepted as cumulative-reading imports for
@@ -1460,11 +1459,10 @@ period, and each older cumulative reading is rebuilt as
 `reading(older) = reading(newer) − consumption(newer)` on the rounded integer
 millivalue grid. The oldest row is the baseline and carries zero quantity. A
 blank or missing `ti`, `te`, `tg` or `nc` is stored anyway: the tariff amounts
-become the entered period usage times the mean of the manual **Tariff 1** and
-**Tariff 2** prices of that direction (gas times its single manual rate), and
-`nc` becomes the Settings **Network & transport costs (month)** amount prorated
-to the ring's period (days a thirtieth of the month, hours a thirtieth of a
-day).
+become the entered period usage times the contract price at the start of the
+period (the mean of the two registers), and `nc` becomes the contract's
+recurring costs of that period. Without a contract price the amount stays 0
+and the log says so.
 
 The optional mode argument picks what happens to the records the ring
 already holds:

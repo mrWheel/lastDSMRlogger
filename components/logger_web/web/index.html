@@ -255,35 +255,14 @@
           </fieldset>
         </div>
 
-        <!-- Tariffs: the manual prices follow the direction of the
-             energy. Delivered is what the grid delivers to the home (the
-             used energy, a cost); Received is what the home delivers back
-             (returned energy, a credit). The meter's tariff indicator
-             (OBIS 0-0:96.14.0) names which of the two tariff prices of a
-             direction values a reading. With Dynamic Tariffs on the stored
-             tariff amounts come from the dynamic tariff table (one price
-             that always applies per direction, gas included when the table
-             carries one); periods or prices the table does not carry fall
-             back to the manual prices below. Gas is only ever delivered to
-             the home, so it needs no Received price. -->
+        <!-- Tariffs: the energy contract holds every price (Contract group);
+             only the dynamic feed switch lives here. -->
         <div class="settingsGroup" data-group="tariffs" hidden>
           <fieldset class="iosGroup">
             <legend>Tariffs</legend>
-            <!-- The installed-contract notice (issue #6): an installed
-                 energy contract is the authoritative pricing source, so the
-                 manual prices below only price what the contract does not
-                 cover. The notice names the active revision and points at
-                 the Contract group; app.js renders it from the contract
-                 frame and hides it while no contract is installed. -->
+            <!-- Rendered by app.js: where the prices live, and a pending
+                 review of an imported contract. -->
             <div id="tariffContractNotice" class="tariffContractNotice" hidden></div>
-            <!-- Every manual tariff price is shown twice: the "Now used"
-                 price the pricing engine values the readings with, and an
-                 "Effective from" change (a scheduled rate plus the local
-                 date and time it takes over at, with the calendar popup of
-                 the Contract panel). When the instant arrives the device
-                 copies the scheduled rate into the live price and clears the
-                 schedule on its own, so the engine only ever reads the "Now
-                 used" values. An empty date means no change is scheduled. -->
             <div class="iosRow">
               <label for="inpDynamicTariffs">Dynamic Tariffs</label>
               <div class="toggleRow">
@@ -295,109 +274,27 @@
               </div>
             </div>
 
-            <div class="iosRow">
-              <label for="inpTariff1">Tariff 1 Delivered (kWh) — Now used</label>
-              <input id="inpTariff1" type="number" step="0.00001" min="-5" max="5" value="0"
-                     inputmode="decimal" placeholder="EUR per kWh used">
-            </div>
-
-            <div class="iosRow scheduleRow">
-              <label for="inpTariff1Scheduled">Effective from</label>
-              <input id="inpTariff1Scheduled" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="Scheduled rate"
-                     aria-label="Tariff 1 Delivered scheduled rate (EUR per kWh used)">
-              <input id="inpTariff1From" type="datetime-local"
-                     aria-label="Tariff 1 Delivered effective from (local date and time)">
-            </div>
-
-            <div class="iosRow">
-              <label for="inpTariff2">Tariff 2 Delivered (kWh) — Now used</label>
-              <input id="inpTariff2" type="number" step="0.00001" min="-5" max="5" value="0"
-                     inputmode="decimal" placeholder="EUR per kWh used">
-            </div>
-
-            <div class="iosRow scheduleRow">
-              <label for="inpTariff2Scheduled">Effective from</label>
-              <input id="inpTariff2Scheduled" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="Scheduled rate"
-                     aria-label="Tariff 2 Delivered scheduled rate (EUR per kWh used)">
-              <input id="inpTariff2From" type="datetime-local"
-                     aria-label="Tariff 2 Delivered effective from (local date and time)">
-            </div>
-
-            <div class="iosRow">
-              <label for="inpTariff1Export">Tariff 1 Received (kWh) — Now used</label>
-              <input id="inpTariff1Export" type="number" step="0.00001" min="-5" max="5" value="0"
-                     inputmode="decimal" placeholder="EUR per kWh returned">
-            </div>
-
-            <div class="iosRow scheduleRow">
-              <label for="inpTariff1ExportScheduled">Effective from</label>
-              <input id="inpTariff1ExportScheduled" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="Scheduled rate"
-                     aria-label="Tariff 1 Received scheduled rate (EUR per kWh returned)">
-              <input id="inpTariff1ExportFrom" type="datetime-local"
-                     aria-label="Tariff 1 Received effective from (local date and time)">
-            </div>
-
-            <div class="iosRow">
-              <label for="inpTariff2Export">Tariff 2 Received (kWh) — Now used</label>
-              <input id="inpTariff2Export" type="number" step="0.00001" min="-5" max="5" value="0"
-                     inputmode="decimal" placeholder="EUR per kWh returned">
-            </div>
-
-            <div class="iosRow scheduleRow">
-              <label for="inpTariff2ExportScheduled">Effective from</label>
-              <input id="inpTariff2ExportScheduled" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="Scheduled rate"
-                     aria-label="Tariff 2 Received scheduled rate (EUR per kWh returned)">
-              <input id="inpTariff2ExportFrom" type="datetime-local"
-                     aria-label="Tariff 2 Received effective from (local date and time)">
-            </div>
-
-            <div class="iosRow">
-              <label for="inpTariffGas">Tariff Gas Delivered (m3) — Now used</label>
-              <input id="inpTariffGas" type="number" step="0.00001" min="-5" max="5" value="0"
-                     inputmode="decimal" placeholder="EUR per m3">
-            </div>
-
-            <div class="iosRow scheduleRow">
-              <label for="inpTariffGasScheduled">Effective from</label>
-              <input id="inpTariffGasScheduled" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="Scheduled rate"
-                     aria-label="Tariff Gas scheduled rate (EUR per m3)">
-              <input id="inpTariffGasFrom" type="datetime-local"
-                     aria-label="Tariff Gas effective from (local date and time)">
-            </div>
-
-            <!-- Fixed monthly network and transport fee: every ring record
-                 stores this amount (prorated to its period: days a
-                 thirtieth, hours a thirtieth of a day) and the Costs
-                 presentation of the Months view prints the stored figure in
-                 its Netw. column. A more advanced treatment of the
-                 network costs may follow later. -->
-            <div class="iosRow">
-              <label for="inpNetworkCosts">Network &amp; transport costs (month)</label>
-              <input id="inpNetworkCosts" type="number" step="0.01" min="0" max="1000" value="0"
-                     inputmode="decimal" placeholder="EUR per month">
-            </div>
           </fieldset>
         </div>
 
-        <!-- Energy contract: the billing document the pricing engine runs
-             on. The panel shows the installed state and the revision
-             summary and a basic setup that builds a fixed single, fixed
-             dual or dynamic document without advanced fields. The raw INI
-             document box stays hidden: the operator works with the basic
-             setup only, [Build INI] fills the box and the [Save] button
-             below the groups rebuilds the document from the setup and
-             saves it (contractSaveFromSettings in app.js); the Validate,
-             Download .ini and Seed actions act on the box as before.
-             Every plan drop-down carries a hint row that explains the
-             chosen option and its calculation (contractUpdateModeHints in
-             app.js); the [Help] button opens the two-language help
-             document (GET /api/v3/help). -->
+        <!-- Energy contract: the billing document the pricing engine runs on.
+             The panel shows the prices of this moment, all revisions with
+             their Edit and Delete actions, the revision editor (built by
+             app.js) and the whole-document actions; the [Help] button opens
+             the two-language help document (GET /api/v3/help). -->
         <div class="settingsGroup" data-group="contract" hidden>
+          <!-- Shown after the price migration when the stored contract did not
+               match the live settings (app.js fills the text). -->
+          <fieldset class="iosGroup" id="contractReview" hidden>
+            <legend>Imported contract</legend>
+            <p id="contractReviewText" class="settingsNote"></p>
+            <div class="contractButtonRow">
+              <button id="contractReviewDownload" type="button">Download imported .ini</button>
+              <button id="contractReviewDismiss" type="button">Keep current prices</button>
+              <button id="contractReviewAccept" type="button">Accept imported contract</button>
+            </div>
+          </fieldset>
+
           <fieldset class="iosGroup">
             <legend>Energy contract</legend>
             <div class="iosRow">
@@ -409,8 +306,12 @@
               <span id="contractActiveRevision" class="contractValue">—</span>
             </div>
             <div class="iosRow">
-              <label>Revisions</label>
-              <span id="contractRevisionList" class="contractValue">—</span>
+              <label>Next change</label>
+              <span id="contractNextChange" class="contractValue">—</span>
+            </div>
+            <div class="iosRow">
+              <label>Prices now</label>
+              <div id="contractPrices" class="contractValue">—</div>
             </div>
             <div class="iosRow">
               <label></label>
@@ -421,123 +322,51 @@
           </fieldset>
 
           <fieldset class="iosGroup">
-            <legend>Basic setup</legend>
-            <div class="iosRow">
-              <label for="contractCurrency"
-                     data-tip="The ISO code written next to every contract amount (three letters, EUR default). It labels the amounts; the logger never converts currencies.">
-                Contract currency</label>
-              <input id="contractCurrency" type="text" maxlength="3" value="EUR"
-                     aria-label="Contract currency (ISO code)">
+            <legend>Revisions</legend>
+            <div class="contractTableWrap">
+              <table id="contractRevisionTable">
+                <thead>
+                  <tr><th>ID</th><th>Effective from</th><th>Effective until</th><th>Status</th><th>Actions</th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
             </div>
             <div class="iosRow">
-              <label for="contractEffectiveFrom"
-                     data-tip="Starts this revision at the selected local date and time in the billing timezone. The device switches over by itself when the moment arrives; consumption before that instant keeps the rates that were active then — history is never re-priced.">
-                Effective from</label>
-              <input id="contractEffectiveFrom" type="datetime-local"
-                     aria-label="Effective from (local date and time)">
+              <label for="contractAddFrom">New revision from</label>
+              <input id="contractAddFrom" type="datetime-local">
             </div>
             <div class="iosRow">
-              <label for="contractImportMode"
-                     data-tip="Selects the rate rules used to calculate charges for imported electricity.">
-                Electricity import plan</label>
-              <select id="contractImportMode" aria-label="Electricity import plan">
-                <option value="fixed1">Fixed single rate</option>
-                <option value="fixed2">Fixed dual rate (T1 + T2)</option>
-                <option value="dynamic">Dynamic tariff feed</option>
-              </select>
-            </div>
-            <div class="iosRow planHintRow">
-              <p id="contractImportModeHint" class="planHint"></p>
-            </div>
-            <div class="iosRow" id="contractImportRate1Row">
-              <label for="contractImportRate1"
-                     data-tip="The price per kilowatt-hour for imported electricity, all-in (VAT and levies included).">
-                Import rate 1 (EUR/kWh)</label>
-              <input id="contractImportRate1" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="EUR per kWh used">
-            </div>
-            <div class="iosRow" id="contractImportRate2Row" hidden>
-              <label for="contractImportRate2"
-                     data-tip="The price per kilowatt-hour for the second import register (tariff 2).">
-                Import rate 2 (EUR/kWh)</label>
-              <input id="contractImportRate2" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="EUR per kWh used">
-            </div>
-            <div class="iosRow">
-              <label for="contractExportMode"
-                     data-tip="Selects the rates used to calculate credit or charges for exported electricity.">
-                Electricity export plan</label>
-              <select id="contractExportMode" aria-label="Electricity export plan">
-                <option value="none">No export</option>
-                <option value="fixed1">Fixed single rate</option>
-                <option value="fixed2">Fixed dual rate (T1 + T2)</option>
-                <option value="dynamic">Dynamic tariff feed</option>
-              </select>
-            </div>
-            <div class="iosRow planHintRow">
-              <p id="contractExportModeHint" class="planHint"></p>
-            </div>
-            <div class="iosRow" id="contractExportRate1Row" hidden>
-              <label for="contractExportRate1"
-                     data-tip="The credit per kilowatt-hour for exported electricity, all-in.">
-                Export rate 1 (EUR/kWh)</label>
-              <input id="contractExportRate1" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="EUR per kWh returned">
-            </div>
-            <div class="iosRow" id="contractExportRate2Row" hidden>
-              <label for="contractExportRate2"
-                     data-tip="The credit per kilowatt-hour for the second export register (tariff 2).">
-                Export rate 2 (EUR/kWh)</label>
-              <input id="contractExportRate2" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="EUR per kWh returned">
-            </div>
-            <div class="iosRow">
-              <label for="contractGasMode"
-                     data-tip="Selects the rates used to calculate costs for billable gas quantities.">
-                Gas plan</label>
-              <select id="contractGasMode" aria-label="Gas plan">
-                <option value="none">No gas</option>
-                <option value="fixed1">Fixed single rate (per m³)</option>
-              </select>
-            </div>
-            <div class="iosRow planHintRow">
-              <p id="contractGasModeHint" class="planHint"></p>
-            </div>
-            <div class="iosRow" id="contractGasRateRow" hidden>
-              <label for="contractGasRate"
-                     data-tip="The price per cubic metre of gas, all-in.">
-                Gas rate (EUR/m³)</label>
-              <input id="contractGasRate" type="number" step="0.00001" min="-5" max="5"
-                     inputmode="decimal" placeholder="EUR per m3">
+              <label for="contractAddCopy">Copy of</label>
+              <select id="contractAddCopy" aria-label="Revision to copy"></select>
             </div>
             <div class="iosRow">
               <label></label>
-              <button id="contractBuild" type="button"
-                      data-tip="Builds a minimal contract document for the chosen plans; the Save below applies it.">
-                Build INI</button>
+              <button id="contractAdd" type="button">Add revision</button>
+            </div>
+          </fieldset>
+
+          <fieldset class="iosGroup" id="contractEditor" hidden>
+            <legend id="contractEditorTitle">Edit revision</legend>
+            <div id="contractEditorBody"></div>
+            <div class="contractButtonRow">
+              <button id="contractSaveRevision" type="button">Save</button>
+              <button id="contractCancelRevision" type="button">Cancel</button>
             </div>
           </fieldset>
 
           <fieldset class="iosGroup">
             <legend>Document</legend>
-            <!-- The document box carries the INI text the actions act on
-                 (contractRender loads the stored document into it, Build
-                 INI and the group's Save write the built document); it
-                 stays off screen — the operator never needs to see the
-                 raw INI. -->
-            <textarea id="contractIni" class="contractTextarea" spellcheck="false" rows="16"
-                      aria-label="Contract INI document" hidden
-                      placeholder="[Contract]&#10;schemaVersion = 1&#10;contractCurrency = EUR"></textarea>
             <div class="contractButtonRow">
               <button id="contractValidate" type="button"
-                      data-tip="Parses the contract document and reports the first problem without saving anything.">
+                      data-tip="Checks the open revision, or else the stored document, without saving anything.">
                 Validate</button>
+              <button id="contractImport" type="button"
+                      data-tip="Replaces the whole contract with an .ini file, after validation and a confirmation.">
+                Import .ini</button>
+              <input id="contractImportFile" type="file" accept=".ini,text/plain" hidden>
               <button id="contractDownload" type="button"
-                      data-tip="Downloads the contract document as energyContract.ini.">
+                      data-tip="Downloads the stored contract document as energyContract.ini.">
                 Download .ini</button>
-              <button id="contractSeed" type="button"
-                      data-tip="Builds the contract from the current Tariffs settings and saves it; the legacy pricing keeps running until then.">
-                Seed from current rates</button>
             </div>
             <div id="contractMessage" class="message"></div>
           </fieldset>
@@ -546,10 +375,8 @@
         <!-- The one Save button of the settings screen: it stands below the
              sections and is visible on all of them, submitting the complete
              configuration (every group's fields, shown or not) as one
-             operation. On the Contract group the same press also saves the
-             energy contract (contractSaveFromSettings in app.js): the
-             document is rebuilt from the basic setup and posted beside the
-             settings save. -->
+             operation. The energy contract is not part of it: the revision
+             editor has its own Save. -->
         <button id="saveSettings" type="submit">Save</button>
       </form>
     </section>
@@ -633,7 +460,7 @@
       <div class="tableWrap">
         <table id="ringFileTable">
           <thead>
-            <tr><th id="ringFileKeyHeader">Hour</th><th class="valueNumeric">Import T1 kWh</th><th class="valueNumeric">Import T2 kWh</th><th class="valueNumeric">Export T1 kWh</th><th class="valueNumeric">Export T2 kWh</th><th class="valueNumeric">Gas m³</th><th class="valueNumeric">Import €</th><th class="valueNumeric">Export €</th><th class="valueNumeric">Gas €</th><th class="valueNumeric">Netw. €</th></tr>
+            <tr><th id="ringFileKeyHeader">Hour</th><th class="valueNumeric">Import T1 kWh</th><th class="valueNumeric">Import T2 kWh</th><th class="valueNumeric">Export T1 kWh</th><th class="valueNumeric">Export T2 kWh</th><th class="valueNumeric">Gas m³</th><th class="valueNumeric">Import €</th><th class="valueNumeric">Export €</th><th class="valueNumeric">Gas €</th><th class="valueNumeric">Fixed costs €</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -678,7 +505,7 @@
         <button id="ringEditLoad" type="button">Load</button>
         <button id="ringEditCancel" type="button">Cancel</button>
         <!-- [Add Tariffs] fills the editable unit rates of records that
-             store no tariff amounts, using the fixed prices from Settings.
+             store no tariff amounts, using the current prices of the energy contract.
              The rates remain pending until [Save]. -->
         <button id="ringEditAddTariffs" type="button" disabled>Add Tariffs</button>
         <!-- Toolbar twin of the [Save] button below the table: same
@@ -748,7 +575,7 @@
            valued with (amount ÷ kWh, four decimals), Export (kWh) then
            Export (€) then the electricity export tariff (amount ÷ kWh),
            Gas (m³) then Gas (€) (the amounts the
-           ring stores), the Netw. (€) column of the prorated
+           ring stores), the Fixed costs (€) column of the prorated
            network amount the total closes with (four decimals, the share
            is small) — closing with Total (€) (import minus
            the export credit plus gas plus that network
@@ -757,7 +584,7 @@
       <div class="tableWrap" id="hoursGraphTableWrap" hidden>
         <table id="hoursGraphTable">
           <thead>
-            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Import (€/kWh)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Export (€/kWh)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th></tr>
+            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Import (€/kWh)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Export (€/kWh)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Fixed costs (€)</th><th class="valueNumeric">Total (€)</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -792,7 +619,7 @@
            valued with (amount ÷ kWh, four decimals), Export (kWh) then
            Export (€) then the electricity export tariff (amount ÷ kWh),
            Gas (m³) then Gas (€) (the amounts the
-           ring stores), the Netw. (€) column of the prorated
+           ring stores), the Fixed costs (€) column of the prorated
            network amount the total closes with (four decimals, the share
            is small) — closing with Total (€) (import minus
            the export credit plus gas plus that network
@@ -801,7 +628,7 @@
       <div class="tableWrap" id="daysGraphTableWrap" hidden>
         <table id="daysGraphTable">
           <thead>
-            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Import (€/kWh)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Export (€/kWh)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Netw. (€)</th><th class="valueNumeric">Total (€)</th></tr>
+            <tr><th>Period</th><th class="valueNumeric">Import (kWh)</th><th class="valueNumeric">Import (€)</th><th class="valueNumeric">Import (€/kWh)</th><th class="valueNumeric">Export (kWh)</th><th class="valueNumeric">Export (€)</th><th class="valueNumeric">Export (€/kWh)</th><th class="valueNumeric">Gas (m³)</th><th class="valueNumeric">Gas (€)</th><th class="valueNumeric">Fixed costs (€)</th><th class="valueNumeric">Total (€)</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -871,10 +698,10 @@
            import and export tariff amounts added together: the used kWh
            against the import tariff minus the returned kWh against the
            export tariff), Gas (the gas m³ times the gas tariff) and
-           Netw. (the network and transport amount the ring stores with
+           Fixed costs (the network and transport amount the ring stores with
            the record — the Settings month amount as saved when the record
            was written), closing with the bold euro-signed Total (Energy
-           plus Gas plus Netw., the old page's Totaal) — each month paired
+           plus Gas plus Fixed costs, the old page's Totaal) — each month paired
            with the same month of the year before. The Average monthly
            amount row averages the twelve complete months immediately
            before the open month on the left, and the drawn months'
@@ -889,9 +716,9 @@
           <thead>
             <tr>
               <th>Month</th><th class="valueNumeric">Year</th>
-              <th class="valueNumeric">Energy</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Netw.</th><th class="valueNumeric">Total</th>
+              <th class="valueNumeric">Energy</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Fixed costs</th><th class="valueNumeric">Total</th>
               <th class="valueNumeric">Year</th>
-              <th class="valueNumeric">Energy</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Netw.</th><th class="valueNumeric">Total</th>
+              <th class="valueNumeric">Energy</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Fixed costs</th><th class="valueNumeric">Total</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -970,7 +797,7 @@
           <!-- Presentation radio group (see app.js): Table lists the stored
                schedule rows (the view's original presentation, the default),
                Graph draws the same intervals as price lines over time with
-               the fixed manual prices of the Settings as lighter reference
+               the contract prices of this moment as lighter reference
                lines; switching never needs a device round trip. The tariff
                table is read over plain HTTP from GET
                /api/v3/tariffs?from=<utc>&to=<utc>&resolution=raw (see
@@ -1004,8 +831,8 @@
       <!-- The graph presentation of the same schedule (see drawTariffsGraph
            in app.js): the import (red), export (green) and gas (blue) prices
            of every interval as step lines on a scaled time axis, with the
-           fixed manual prices (Tariff 1/2 Delivered, Tariff 1/2 Received and
-           Tariff Gas Delivered from the Settings) as lighter reference lines.
+           contract prices of this moment (import and export T1 and T2 and
+           gas) as lighter reference lines.
            The canvas is drawn by app.js. -->
       <div class="hoursGraphWrap" id="tariffsGraphCanvasWrap" hidden>
         <canvas id="tariffsGraphCanvas" class="graphCanvas"></canvas>
@@ -1081,8 +908,7 @@
   <!-- Contract help popup (see the contract help flow in app.js): the
        [Help] button of the Contract settings group opens it. The
        English/Dutch radios pick the document — GET /api/v3/help serves
-       the storage-volume copy when the volume carries one and the
-       built-in default otherwise. The choice is remembered in
+       the texts built into the firmware. The choice is remembered in
        localStorage (English is the default). [Close], clicking the dim
        overlay or pressing Escape closes the popup. -->
   <div id="contractHelpModal" class="modal" hidden>
