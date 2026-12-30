@@ -1089,6 +1089,23 @@ static bool openMeterRings(void)
     LOGGER_LOGI(tag, "removed the retired minute ring file %s", STORE_LEGACY_RING_PATH);
   }
 
+  //-- Earlier firmware read the contract help from the volume; it is built
+  //-- into the firmware now. The LittleFS VFS has no access(): just unlink.
+  static const char* const retiredHelp[] = {STORE_MOUNT_POINT "/contractHelp_en.md",
+                                            STORE_MOUNT_POINT "/contractHelp_nl.md"};
+
+  for (size_t index = 0; index < (sizeof retiredHelp / sizeof retiredHelp[0]); index++)
+  {
+    if (unlink(retiredHelp[index]) == 0)
+    {
+      LOGGER_LOGI(tag, "removed the retired help file %s", retiredHelp[index]);
+    }
+    else if (errno != ENOENT)
+    {
+      LOGGER_LOGW(tag, "the retired help file %s could not be removed", retiredHelp[index]);
+    }
+  }
+
   ensureRingRecordLayout();
 
   //-- An editor Save interrupted by a power loss leaves its journal and

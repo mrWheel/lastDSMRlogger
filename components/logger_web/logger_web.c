@@ -109,8 +109,7 @@ extern const char styleCssStart[] asm("_binary_style_css_start");
 extern const char styleCssEnd[] asm("_binary_style_css_end");
 
 //-- The built-in contract help documents (EMBED_TXTFILES in CMakeLists.txt):
-//-- the [Help] popup defaults GET /api/v3/help falls back to when the
-//-- storage volume carries no copy of its own.
+//-- the texts of the [Help] popup, served by GET /api/v3/help.
 extern const char contractHelpEnStart[] asm("_binary_contractHelp_en_md_start");
 extern const char contractHelpEnEnd[] asm("_binary_contractHelp_en_md_end");
 extern const char contractHelpNlStart[] asm("_binary_contractHelp_nl_md_start");
@@ -4098,8 +4097,7 @@ static const ApiV3Entry apiV3Entries[] = {
      "accept or dismiss the contract preserved by the price migration "
      "(?action=accept|dismiss&generation=N)"},
     {"GET", "/api/v3/help?doc=contractHelp_en|contractHelp_nl",
-     "the contract help document as markdown (text/markdown; the volume copy when the "
-     "storage volume carries one, else the built-in default)"},
+     "the contract help document as markdown (text/markdown), built into the firmware"},
 };
 
 static esp_err_t handleApiV3IndexGet(httpd_req_t* req)
@@ -6102,47 +6100,10 @@ static esp_err_t handleApiV3ContractMigrationPost(httpd_req_t* req)
 //-- Contract help documents (the SPA's [Help] button)
 //-- --------------------------------------------------------------------------
 
-//-- The largest help document the endpoint serves from the volume (the
-//-- embedded defaults are far below it; a larger volume file is refused and
-//-- the built-in text stands).
-#define WEB_HELP_MAX_BYTES (32u * 1024u)
-
-//-- The help texts earlier firmware put on the volume (size and FNV-1a). Such a
-//-- copy is not a customisation and must not hide the text of this firmware.
-static bool isShippedHelpCopy(const char* text, size_t length)
-{
-  static const struct
-  {
-    uint32_t size;
-    uint32_t hash;
-  } shipped[] = {
-      {16385u, 0x208fd85du}, {16448u, 0x712e95b1u}, {16501u, 0x5e66fd44u}, {16503u, 0x86c4e93cu},
-      {17839u, 0xd3d28c98u}, {17944u, 0xce971540u}, {18005u, 0x1f32d422u}, {18007u, 0xef15cd46u},
-      {15320u, 0xeb805bf0u}, {16841u, 0x3bd956e1u},
-  };
-  uint32_t hash = 0x811C9DC5u;
-
-  for (size_t position = 0; position < length; position++)
-  {
-    hash = (hash ^ (uint8_t)text[position]) * 0x01000193u;
-  }
-
-  for (size_t index = 0; index < (sizeof shipped / sizeof shipped[0]); index++)
-  {
-    if ((shipped[index].size == length) && (shipped[index].hash == hash))
-    {
-      return true;
-    }
-  }
-
-  return false;
-}
-
 //-- The GET: ?doc=contractHelp_en|contractHelp_nl answers the contract help
-//-- document as markdown. The storage volume copy wins when the volume
-//-- carries one (the operator uploads it through the SMB share to customise
-//-- the text); the built-in embedded default stands while the volume holds
-//-- no file of its own. An unknown document name is refused.
+//-- document as markdown. The document is embedded in the firmware image and
+//-- streamed from flash; the storage volume plays no part. An unknown document
+//-- name is refused.
 static esp_err_t handleApiV3HelpGet(httpd_req_t* req)
 {
   const char* query = strchr(req->uri, '?');
@@ -6153,76 +6114,17 @@ static esp_err_t handleApiV3HelpGet(httpd_req_t* req)
     return sendError(req, 400, "the help document name is missing (?doc=contractHelp_en)");
   }
 
-  const char* start;
-  const char* end;
-
   if (strcmp(docText, "contractHelp_en") == 0)
   {
-    start = contractHelpEnStart;
-    end = contractHelpEnEnd;
+    return sendAsset(req, contractHelpEnStart, contractHelpEnEnd, "text/markdown; charset=utf-8");
   }
-  else if (strcmp(docText, "contractHelp_nl") == 0)
+
+  if (strcmp(docText, "contractHelp_nl") == 0)
   {
-    start = contractHelpNlStart;
-    end = contractHelpNlEnd;
-  }
-  else
-  {
-    return sendError(req, 400, "unknown help document");
+    return sendAsset(req, contractHelpNlStart, contractHelpNlEnd, "text/markdown; charset=utf-8");
   }
 
-  //-- The volume copy first: uploading contractHelp_en.md / contractHelp_nl.md
-  //-- to the volume root through the SMB share replaces the built-in text.
-  //-- A file that cannot be read (or is larger than the bound) falls back to
-  //-- the embedded default.
-  const char* mountPoint = loggerStoreMountPoint();
-
-  if (mountPoint != NULL)
-  {
-    char path[160];
-    snprintf(path, sizeof path, "%s/%s.md", mountPoint, docText);
-
-    FILE* file = fopen(path, "rb");
-
-    if (file != NULL)
-    {
-      fseek(file, 0, SEEK_END);
-      long fileSize = ftell(file);
-      fseek(file, 0, SEEK_SET);
-
-      if ((fileSize >= 0) && ((size_t)fileSize <= WEB_HELP_MAX_BYTES))
-      {
-        char* text = webAllocate((size_t)fileSize + 1u);
-
-        if (text != NULL)
-        {
-          size_t readBytes = fread(text, 1, (size_t)fileSize, file);
-          text[readBytes] = '\0';
-          fclose(file);
-
-          if (isShippedHelpCopy(text, readBytes))
-          {
-            free(text);
-            return sendAsset(req, start, end, "text/markdown; charset=utf-8");
-          }
-
-          httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-          httpd_resp_set_type(req, "text/markdown; charset=utf-8");
-
-          esp_err_t result = httpd_resp_send(req, text, (ssize_t)readBytes);
-          free(text);
-          return result;
-        }
-      }
-
-      fclose(file);
-      LOGGER_LOGW(tag,
-                  "help document %s.md on the volume could not be read, the built-in text stands",
-                  docText);
-    }
-  }
-
-  return sendAsset(req, start, end, "text/markdown; charset=utf-8");
+  return sendError(req, 400, "unknown help document");
 }
 
 //-- --------------------------------------------------------------------------

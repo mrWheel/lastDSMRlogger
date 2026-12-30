@@ -1,6 +1,6 @@
 # Contract-based pricing (issue #187): design note
 
-Buildnumber: 5 - Last update-date: 2026-12-30
+Buildnumber: 6 - Last update-date: 2026-12-30
 
 `energyContract.ini` becomes the only source of baseline prices and recurring
 costs. The work was split in five steps.
@@ -164,8 +164,8 @@ load with a usable clock, until the NVS key `priceMigr` is set.
 - Coverage tombstone: `[Revision.<id>]` with `effectiveFrom` and
   `removed = true`. Adjacent tombstones merge; a deleted first revision is
   removed. A tombstone uses one of the eight revision slots.
-- Help: a volume copy equal to a text shipped by earlier firmware no longer
-  overrides the built-in one; `storageImage/` no longer carries help files.
+- Help: the documents are built into the firmware and served from flash only.
+  The store task removes the copies earlier firmware left on the volume.
 
 ## 5. Gas rows, imports and documentation (step 5)
 

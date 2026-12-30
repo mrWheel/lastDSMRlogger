@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 129
+Buildnumber: 130
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-30
@@ -912,7 +912,7 @@ proxy, are refused.
 |POST   |`/api/v3/contract`                      |Validates a candidate document (`?validateOnly=1`) or saves it (`?generation=N`). A stale generation or a document that drops a revision answers 409; `?replace=1` (import) allows dropping scheduled revisions and those that ended at least one year ago. A document that does not parse answers `ok:false` with line and reason |
 |POST   |`/api/v3/contract/delete?revision=ID&generation=N` |Deletes a scheduled revision, or one that ended at least one calendar year ago; 404 unknown id, 409 refused |
 |POST   |`/api/v3/contract/migration`            |Ends the review of a contract preserved by the price migration (`?action=accept|dismiss&generation=N`); `GET /api/v3/contract` reports it under `migration` |
-|GET    |`/api/v3/help?doc=contractHelp_en\|contractHelp_nl` |The contract help document as markdown (`text/markdown`): the storage-volume copy when the volume carries one (upload it through the SMB share to customise it), else the built-in default that ships with the firmware — the text behind the SPA's Contract panel [Help] popup |
+|GET    |`/api/v3/help?doc=contractHelp_en\|contractHelp_nl` |The contract help document as markdown (`text/markdown`), built into the firmware (copies an earlier firmware left on the storage volume are removed at boot) — the text behind the SPA's Contract panel [Help] popup |
 
 ### Test data mode
 

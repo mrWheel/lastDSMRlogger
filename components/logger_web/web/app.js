@@ -2994,9 +2994,8 @@ function contractReviewDownload()
 //-- --------------------------------------------------------------------------
 //
 // The popup shows the contract help document as markdown: GET
-// /api/v3/help?doc=contractHelp_en or contractHelp_nl returns the
-// storage-volume copy when the volume carries one (upload it through the
-// SMB share to customise the text) and the built-in default otherwise.
+// /api/v3/help?doc=contractHelp_en or contractHelp_nl returns the text built
+// into the firmware.
 // The English/Dutch radios pick the document and the choice is
 // remembered in localStorage (English is the default). [Close], clicking
 // the dim overlay or pressing Escape closes the popup.
@@ -3004,7 +3003,7 @@ function contractReviewDownload()
 // The tiny markdown renderer below covers the documents' own subset:
 // comments, headings, --- rules, pipe tables, (nested) lists and the
 // **bold** and `code` runs. The text is HTML-escaped before anything
-// else happens, so a document on the volume can never inject markup.
+// else happens, so a document can never inject markup.
 
 const contractHelp =
 {
