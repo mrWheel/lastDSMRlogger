@@ -175,6 +175,78 @@ static void storedProtectedDrop(const loggerContract* candidate, int64_t nowUnix
   free(text);
 }
 
+static int lackCount(uint8_t lacks)
+{
+  int count = 0;
+
+  for (; lacks != 0u; lacks &= (uint8_t)(lacks - 1u))
+  {
+    count++;
+  }
+
+  return count;
+}
+
+bool loggerContractPriceProblem(const loggerContract* installed, const loggerContract* candidate,
+                                int64_t nowUnix, char* out, size_t outSize)
+{
+  int total = 0;
+  int totalBefore = 0;
+  int live = 0;
+  int liveBefore = 0;
+  int first = -1;
+  int gained = -1;
+
+  for (int index = 0; (installed != NULL) && (index < installed->revisionCount); index++)
+  {
+    totalBefore += lackCount(loggerContractRevisionLacks(installed, &installed->revisions[index]));
+    liveBefore += installed->revisions[index].removed ? 0 : 1;
+  }
+
+  for (int index = 0; index < candidate->revisionCount; index++)
+  {
+    const loggerContractRevision* revision = &candidate->revisions[index];
+    const uint8_t lacks = loggerContractRevisionLacks(candidate, revision);
+    const int old = (installed != NULL) ? findRevision(installed, revision->id) : -1;
+    const uint8_t before =
+        (old >= 0) ? loggerContractRevisionLacks(installed, &installed->revisions[old]) : 0u;
+
+    live += revision->removed ? 0 : 1;
+    total += lackCount(lacks);
+    first = ((first < 0) && (lacks != 0u)) ? index : first;
+    gained = ((gained < 0) && ((lacks & (uint8_t)~before) != 0u)) ? index : gained;
+  }
+
+  //-- An incomplete document is accepted only as a step towards a complete
+  //-- one, or as a pure removal.
+  const int refused = (gained >= 0)                                                     ? gained
+                      : ((total > 0) && (total >= totalBefore) && (live >= liveBefore)) ? first
+                                                                                        : -1;
+
+  if (refused >= 0)
+  {
+    const uint8_t lacks = loggerContractRevisionLacks(candidate, &candidate->revisions[refused]);
+    snprintf(
+        out, outSize, "revision %s has no price for %s (0 is a price)",
+        candidate->revisions[refused].id,
+        (lacks & (LOGGER_CONTRACT_LACKS_IMPORT_T1 | LOGGER_CONTRACT_LACKS_IMPORT_T2))   ? "import"
+        : (lacks & (LOGGER_CONTRACT_LACKS_EXPORT_T1 | LOGGER_CONTRACT_LACKS_EXPORT_T2)) ? "export"
+                                                                                        : "gas");
+    return true;
+  }
+
+  //-- A document whose revisions all start later leaves today without a tariff.
+  if ((nowUnix >= EDIT_CLOCK_FLOOR) &&
+      (loggerContractActiveRevisionAt(candidate, (time_t)nowUnix) == NULL) &&
+      ((installed == NULL) || (loggerContractActiveRevisionAt(installed, (time_t)nowUnix) != NULL)))
+  {
+    snprintf(out, outSize, "no revision is in effect now");
+    return true;
+  }
+
+  return false;
+}
+
 esp_err_t loggerContractSaveOperator(const loggerContract* contract, int64_t nowUnix, char* kept,
                                      size_t keptSize)
 {
@@ -201,7 +273,17 @@ esp_err_t loggerContractSaveOperator(const loggerContract* contract, int64_t now
     storedProtectedDrop(contract, nowUnix, kept, keptSize);
   }
 
-  return (kept[0] == '\0') ? loggerContractSave(contract) : ESP_ERR_NOT_ALLOWED;
+  if (kept[0] != '\0')
+  {
+    return ESP_ERR_NOT_ALLOWED;
+  }
+
+  loggerContractLock();
+  const bool incomplete =
+      loggerContractPriceProblem(loggerContractActive(), contract, nowUnix, kept, keptSize);
+  loggerContractUnlock();
+
+  return incomplete ? ESP_ERR_NOT_SUPPORTED : loggerContractSave(contract);
 }
 
 //-- --------------------------------------------------------------------------

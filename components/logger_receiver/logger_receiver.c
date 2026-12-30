@@ -689,16 +689,48 @@ static bool extractGasReading(const dsmrTelegramResult* result, loggerGasReading
   return false;
 }
 
+//-- A hash of the first published equipment identifier among two codes.
+static uint32_t equipmentHash(const dsmrTelegramResult* result, const char* obis,
+                              const char* alternative)
+{
+  for (uint16_t index = 0u; index < result->fieldCount; index++)
+  {
+    const dsmrTelegramField* field = &result->fields[index];
+
+    if ((field->obis == NULL) || (field->value.text == NULL) ||
+        ((strcmp(field->obis, obis) != 0) && (strcmp(field->obis, alternative) != 0)))
+    {
+      continue;
+    }
+
+    uint32_t hash = 2166136261u;
+
+    for (const char* at = field->value.text; *at != '\0'; at++)
+    {
+      hash = (hash ^ (uint8_t)*at) * 16777619u;
+    }
+
+    return hash;
+  }
+
+  return 0u;
+}
+
 //-- Builds the coherent reading of one accepted telegram (see
 //-- loggerTelegramReading): the counters as integer thousandths, the
 //-- measurement time from the meter's own timestamp with the device clock
 //-- as fallback and the gas reading's own timestamp when the frame carries
 //-- one. Runs in the receive task right after the record is retained.
-static void extractReading(const dsmrTelegramResult* result, uint32_t sequence,
+static void extractReading(const dsmrTelegramResult* result, uint32_t sequence, bool testData,
                            loggerTelegramReading* reading)
 {
   memset(reading, 0, sizeof *reading);
   reading->sequence = sequence;
+
+  //-- Test data never continues a live counter, or the other way round.
+  const uint32_t source = testData ? 0x54455354u : 0u;
+  reading->meterId = equipmentHash(result, "0-0:96.1.1", "0-0:96.1.0") ^ source;
+  reading->gasMeterId = equipmentHash(result, "0-1:96.1.0", "0-1:96.1.1") ^ source;
 
   //-- Cumulative electricity counters: whole watt hours, first published
   //-- value per OBIS code, negative refused as unavailable.
@@ -1397,7 +1429,11 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
       if (readingHook != NULL)
       {
         loggerTelegramReading reading;
-        extractReading(result, 0u, &reading);
+        xSemaphoreTake(self->mutex, portMAX_DELAY);
+        const bool testData =
+            self->hasActiveConfig && loggerSettingsIsTestGpio(self->activeConfig.rxGpio);
+        xSemaphoreGive(self->mutex);
+        extractReading(result, 0u, testData, &reading);
 
         if (reading.hasGas)
         {
@@ -1505,7 +1541,7 @@ static void onParserEvent(const dsmrParser* parser, const dsmrParserEvent* event
     if (readingHook != NULL)
     {
       loggerTelegramReading reading;
-      extractReading(result, stagingRecord->meta.sequence, &reading);
+      extractReading(result, stagingRecord->meta.sequence, testDataMode, &reading);
       readingHook(&reading);
     }
 

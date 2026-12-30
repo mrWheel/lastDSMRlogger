@@ -319,9 +319,10 @@ static uint64_t at(int year, int month, int day, int hour, int minute)
 
 static void removeFiles(void)
 {
-  const char* files[] = {"ring0.rfs", "ring1.rfs", "ring2.rfs", "pricing.aux", "fixed.state"};
+  const char* files[] = {"ring0.rfs",   "ring1.rfs",   "ring2.rfs",
+                         "pricing.aux", "fixed.state", "baseline.state"};
 
-  for (int index = 0; index < 5; index++)
+  for (int index = 0; index < 6; index++)
   {
     remove(files[index]);
   }
@@ -370,6 +371,12 @@ static void restartLogger(void)
   fixedActive = false;
   fixedDamaged = false;
   fixedLoadAttempted = false;
+#ifndef SABOTAGE_NO_RESUME
+  memset(&marks, 0, sizeof marks);
+  memset(&resume, 0, sizeof resume);
+  memset(resumePending, 0, sizeof resumePending);
+  marksLoaded = false;
+#endif
 #endif
 }
 

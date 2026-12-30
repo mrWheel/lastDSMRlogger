@@ -3700,6 +3700,142 @@ static bool useFallbackRate(const loggerContract* contract, const loggerContract
   return true;
 }
 
+//-- A rate that can price a channel billed per 'unit'.
+static bool rateUsable(const loggerContract* contract, const char* rateId,
+                       loggerContractUnit_t unit)
+{
+  const loggerContractRate* rate = loggerContractFindRate(contract, rateId);
+  double value = 0.0;
+  double factor = 1.0;
+
+  return (rate != NULL) && normalizeRate(contract, rate, &value) &&
+         priceUnitFactor(rate->rateUnit, unit, &factor);
+}
+
+//-- True when the rules of a time-of-use plan leave no minute of the week out.
+static bool weekCovered(const loggerContract* contract, const loggerContractPlan* plan)
+{
+  for (int day = 0; day < 7; day++)
+  {
+    int covered = 0; //-- minutes from midnight without a hole
+    bool grew = true;
+
+    while (grew && (covered < 1440))
+    {
+      grew = false;
+
+      for (uint8_t position = 0; position < plan->scheduleCount; position++)
+      {
+        const loggerContractSchedule* rule =
+            loggerContractFindSchedule(contract, plan->scheduleIds[position]);
+
+        if ((rule == NULL) || (rule->holidayMode != 0u) || ((rule->weekdays & (1u << day)) == 0u))
+        {
+          continue;
+        }
+
+        int starts[2];
+        int ends[2];
+        const uint8_t count = scheduleIntervals(rule, starts, ends);
+
+        for (uint8_t index = 0; index < count; index++)
+        {
+          if ((starts[index] <= covered) && (ends[index] > covered))
+          {
+            covered = ends[index];
+            grew = true;
+          }
+        }
+      }
+    }
+
+    if (covered < 1440)
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+//-- The price gaps of one channel's plan, as the two register bits (1: T1).
+static uint8_t planLacks(const loggerContract* contract, loggerContractChannel_t channel,
+                         const char* planId)
+{
+  const loggerContractPlan* plan = loggerContractFindPlan(contract, planId);
+  const bool gas = (channel == LOGGER_CONTRACT_CHANNEL_GAS);
+  const uint8_t all = gas ? 1u : 3u;
+
+  if ((plan == NULL) || (plan->channel != channel))
+  {
+    return all;
+  }
+
+  const loggerContractUnit_t unit = gas ? plan->gasBillingUnit : LOGGER_CONTRACT_UNIT_KWH;
+  const bool fallback =
+      (plan->missingPricePolicy == LOGGER_CONTRACT_MISSING_FALLBACK) && plan->hasFallbackUnitRate;
+
+  switch (plan->pricingMode)
+  {
+  case LOGGER_CONTRACT_MODE_DYNAMIC:
+    return fallback ? 0u : all;
+
+  case LOGGER_CONTRACT_MODE_FIXED:
+    return rateUsable(contract, plan->rateId, unit) ? 0u : all;
+
+  case LOGGER_CONTRACT_MODE_SCHEDULE:
+    for (uint8_t position = 0; position < plan->scheduleCount; position++)
+    {
+      const loggerContractSchedule* rule =
+          loggerContractFindSchedule(contract, plan->scheduleIds[position]);
+
+      if ((rule == NULL) || !rateUsable(contract, rule->rateId, unit))
+      {
+        return all;
+      }
+    }
+
+    return (fallback || weekCovered(contract, plan)) ? 0u : all;
+
+  case LOGGER_CONTRACT_MODE_REGISTER:
+  {
+    uint8_t lacks = all;
+    const int firstSlot = gas ? 4 : (channel == LOGGER_CONTRACT_CHANNEL_EXPORT) ? 2 : 0;
+
+    for (uint8_t position = 0; position < plan->registerCount; position++)
+    {
+      const loggerContractRegisterMap* map =
+          loggerContractFindRegister(contract, plan->registerIds[position]);
+      const int offset = (map != NULL) ? registerSlotOf(map->registerId) - firstSlot : -1;
+
+      if ((offset >= 0) && (offset < (gas ? 1 : 2)) && rateUsable(contract, map->rateId, unit))
+      {
+        lacks &= (uint8_t)~(1u << offset);
+      }
+    }
+
+    return lacks;
+  }
+
+  default:
+    return all;
+  }
+}
+
+uint8_t loggerContractRevisionLacks(const loggerContract* contract,
+                                    const loggerContractRevision* revision)
+{
+  if (revision->removed)
+  {
+    return 0u;
+  }
+
+  return (
+      uint8_t)(planLacks(contract, LOGGER_CONTRACT_CHANNEL_IMPORT, revision->importPlan) |
+               (planLacks(contract, LOGGER_CONTRACT_CHANNEL_EXPORT, revision->exportPlan) << 2) |
+               (planLacks(contract, LOGGER_CONTRACT_CHANNEL_GAS, revision->gasPlan) << 4));
+}
+
 bool loggerContractResolveChannel(const loggerContract* contract, loggerContractChannel_t channel,
                                   int64_t instantUnix, loggerContractResolvedChannel* out)
 {

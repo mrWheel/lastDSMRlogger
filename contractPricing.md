@@ -1,6 +1,6 @@
 # Contract-based pricing (issue #187): design note
 
-Buildnumber: 6 - Last update-date: 2026-12-30
+Buildnumber: 7 - Last update-date: 2026-12-30
 
 `energyContract.ini` becomes the only source of baseline prices and recurring
 costs. The work was split in five steps.
@@ -180,3 +180,41 @@ load with a usable clock, until the NVS key `priceMigr` is set.
 
 To test on the ESP32-S3: migration, reboot/OTA, MQTT/HTTP feed, editor, heap
 and stack high-water marks, P1 reception.
+
+## 6. A tariff always applies (issue #189)
+
+### Saving
+
+`loggerContractRevisionLacks()` names the gaps of a revision: import and export
+T1/T2 and gas. A `dynamic` plan needs `missingPricePolicy = fallback` with
+`fallbackUnitRate` (the editor's contract rate), a `schedule` plan needs that
+or rules for the whole week. `loggerContractPriceProblem()` refuses, on every
+operator path and in `validateOnly`:
+
+- a revision that gains a gap, or a new revision with one;
+- an incomplete document that neither has fewer gaps than the one in force nor
+  only removes revisions (so several old gaps can be repaired one at a time);
+- a document that leaves today without a revision.
+
+The parser is unchanged: installed documents load.
+
+### Pricing across a restart
+
+`baseline.state` holds, per ring and channel, the counter, its measurement
+time and the meter identity (equipment identifier, test data apart) up to
+which that ring has been priced. It is written just before the ring
+synchronises (also before an editor Save, import, upload or removal commits
+it), and only then, so it matches the rows on storage.
+
+- At the first timed reading each ring prices from its own baseline, with the
+  stored feed or the contract of that time, marked estimated. Rows of missed
+  periods are created and every closed period gets its counters split by time.
+- The new baseline is stored before any amount is added. A power cut in the
+  middle loses that gap; it never prices it twice.
+- Not priced: no baseline (earlier firmware), another meter or data source, a
+  falling or implausible counter (the per-minute caps over the whole gap).
+- A ring holds 73 hours, 47 days or 37 months: an older share of a longer gap
+  is left out of that ring only.
+- Not covered: the ring store commits by itself when eight records are staged.
+  A gap that long inside one run followed by a power cut before the
+  synchronisation that follows in the same store pass could price a part twice.

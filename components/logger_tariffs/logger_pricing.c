@@ -79,6 +79,13 @@ static const char* tag = "pricing";
 #define PRICING_FIXED_FILE_TMP_NAME "fixed.state.tmp"
 #define PRICING_FIXED_MAGIC "FXC1"
 
+#define PRICING_MARK_FILE_NAME "baseline.state"
+#define PRICING_MARK_FILE_TMP_NAME "baseline.state.tmp"
+#define PRICING_MARK_MAGIC "BSL1"
+
+//-- Slice bound of a restart gap, per ring: 47 days of quarter-hour prices.
+#define PRICING_MAX_SLICES_PER_RESUME 6000u
+
 //-- The bucket flags the auxiliary record keeps.
 #define PRICING_PRICE_FLAGS (LOGGER_PRICING_AUX_UNPRICED | LOGGER_PRICING_AUX_DYNAMIC)
 
@@ -87,12 +94,14 @@ static const char* tag = "pricing";
 //-- --------------------------------------------------------------------------
 
 //-- One cumulative channel's baseline: the counter value of the previous
-//-- accepted reading and the measurement time it was taken at.
+//-- accepted reading, the measurement time it was taken at and the meter (or
+//-- data source) it came from.
 typedef struct
 {
   bool haveBaseline;
   int64_t baseline;
   uint64_t baselineTimeUnix;
+  uint32_t identity;
 } PricingChannel;
 
 static PricingChannel channelEdT1;
@@ -100,6 +109,41 @@ static PricingChannel channelEdT2;
 static PricingChannel channelErT1;
 static PricingChannel channelErT2;
 static PricingChannel channelGas;
+
+//-- The channels by number: import T1 and T2, export T1 and T2, gas.
+#define PRICING_CHANNEL_COUNT 5
+#define PRICING_GAS_CHANNEL 4
+#define PRICING_ELECTRIC_BITS 0x0Fu
+
+static PricingChannel* const pricingChannels[PRICING_CHANNEL_COUNT] = {
+    &channelEdT1, &channelEdT2, &channelErT1, &channelErT2, &channelGas};
+
+//-- The persisted baselines (baseline.state): per ring, how far each channel
+//-- has been priced into the rows that ring has committed to storage. It is
+//-- written just before the ring synchronises, so after a restart or power
+//-- loss the consumption since then is priced and nothing is priced twice.
+typedef struct
+{
+  int64_t value;
+  uint64_t timeUnix;
+  uint32_t identity;
+  uint32_t valid;
+} BaselineMark;
+
+typedef struct
+{
+  char magic[4];
+  uint32_t checksum;
+  BaselineMark mark[LOGGER_RING_COUNT][PRICING_CHANNEL_COUNT];
+} MarkFile;
+
+static MarkFile marks;                           //-- what the file holds
+static MarkFile resume;                          //-- as loaded at boot, still to be priced from
+static uint8_t resumePending[LOGGER_RING_COUNT]; //-- channel bits
+static bool marksLoaded;
+
+//-- A restart gap closes many periods: the auxiliary file is written once.
+static bool deferAuxSave;
 
 //-- Per ring: the newest period the engine has priced into. Its bucket
 //-- amounts are only what the ring row does not hold yet; the store adds them
@@ -109,6 +153,7 @@ typedef struct
 {
   bool openValid;
   bool auxRestored; //-- the auxiliary record was merged into the open bucket
+  bool amended;     //-- amounts went into a row since the last synchronisation
   loggerStorePeriodBucket open;
 } PricingRing;
 
@@ -625,6 +670,13 @@ static void auxClosePeriod(loggerMeterRing_t ring, const loggerStorePeriodBucket
   loggerPricingAuxRecord record;
   auxBuildRecord(ring, bucket, &record);
   auxUpsert(&record);
+
+  if (deferAuxSave)
+  {
+    auxDirty = true;
+    return;
+  }
+
   auxSave();
 }
 
@@ -641,6 +693,146 @@ static void auxUpdateOpen(loggerMeterRing_t ring, const loggerStorePeriodBucket*
   loggerPricingAuxRecord record;
   auxBuildRecord(ring, bucket, &record);
   auxUpsert(&record);
+}
+
+//-- --------------------------------------------------------------------------
+//-- Persisted baselines
+//-- --------------------------------------------------------------------------
+
+static void marksSave(void)
+{
+  char temporaryPath[96];
+  char path[96];
+  auxPath(temporaryPath, sizeof temporaryPath, PRICING_MARK_FILE_TMP_NAME);
+  auxPath(path, sizeof path, PRICING_MARK_FILE_NAME);
+
+  memcpy(marks.magic, PRICING_MARK_MAGIC, 4);
+  marks.checksum = fnv1a(marks.mark, sizeof marks.mark);
+
+  FILE* file = fopen(temporaryPath, "wb");
+  bool written = (file != NULL) && (fwrite(&marks, sizeof marks, 1u, file) == 1u) &&
+                 (fflush(file) == 0) && (fsync(fileno(file)) == 0);
+
+  if (file != NULL)
+  {
+    fclose(file);
+  }
+
+  if (!written || (rename(temporaryPath, path) != 0))
+  {
+    LOGGER_LOGW(tag, "pricing baselines could not be saved");
+    remove(temporaryPath);
+  }
+}
+
+//-- A missing file (first boot, or earlier firmware) or a damaged one leaves
+//-- nothing to resume: the first reading only sets the starting point.
+static void marksLoad(void)
+{
+  if (marksLoaded || (loggerStoreMountPoint() == NULL))
+  {
+    return;
+  }
+
+  marksLoaded = true;
+
+  char path[96];
+  auxPath(path, sizeof path, PRICING_MARK_FILE_NAME);
+  FILE* file = fopen(path, "rb");
+
+  if (file == NULL)
+  {
+    return;
+  }
+
+  bool intact = (fread(&resume, sizeof resume, 1u, file) == 1u) &&
+                (memcmp(resume.magic, PRICING_MARK_MAGIC, 4) == 0) &&
+                (resume.checksum == fnv1a(resume.mark, sizeof resume.mark));
+  fclose(file);
+
+  if (!intact)
+  {
+    LOGGER_LOGW(tag, "pricing baselines unreadable; the time the logger was off stays unpriced");
+    memset(&resume, 0, sizeof resume);
+    return;
+  }
+
+  marks = resume;
+
+  for (int ring = 0; ring < LOGGER_RING_COUNT; ring++)
+  {
+    for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
+    {
+      if (resume.mark[ring][channel].valid != 0u)
+      {
+        resumePending[ring] |= (uint8_t)(1u << channel);
+      }
+    }
+  }
+}
+
+void loggerTariffsPricingRingSync(loggerMeterRing_t ring)
+{
+  if ((ring < LOGGER_RING_HOURS) || (ring >= LOGGER_RING_COUNT) || (pricingMutex == NULL))
+  {
+    return;
+  }
+
+  xSemaphoreTake(pricingMutex, portMAX_DELAY);
+
+  if (marksLoaded)
+  {
+    PricingRing* state = &pricingRings[ring];
+    //-- Amounts still waiting for a snapshot are not in the rows yet.
+    const bool waiting = state->openValid && ((state->open.amounts.importEuro != 0.0) ||
+                                              (state->open.amounts.exportEuro != 0.0) ||
+                                              (state->open.amounts.gasEuro != 0.0));
+    bool changed = false;
+
+    for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
+    {
+      const PricingChannel* now = pricingChannels[channel];
+      BaselineMark* mark = &marks.mark[ring][channel];
+
+      if ((resumePending[ring] & (1u << channel)) != 0u)
+      {
+        continue;
+      }
+
+      const bool timed = now->haveBaseline && (now->baselineTimeUnix >= PRICING_CLOCK_FLOOR);
+      BaselineMark next = {.value = now->baseline,
+                           .timeUnix = now->baselineTimeUnix,
+                           .identity = now->identity,
+                           .valid = 1u};
+
+      if (waiting || !timed)
+      {
+        //-- Rows were amended but not all of it: better to lose the gap than
+        //-- to price a part of it twice.
+        if (!state->amended)
+        {
+          continue;
+        }
+
+        next = (BaselineMark){0};
+      }
+
+      if (memcmp(mark, &next, sizeof next) != 0)
+      {
+        *mark = next;
+        changed = true;
+      }
+    }
+
+    state->amended = false;
+
+    if (changed)
+    {
+      marksSave();
+    }
+  }
+
+  xSemaphoreGive(pricingMutex);
 }
 
 //-- --------------------------------------------------------------------------
@@ -1143,6 +1335,7 @@ static void amendStoredPeriod(loggerMeterRing_t ring, uint64_t key,
 
   esp_err_t result =
       storeLocked ? loggerStoreAmendPeriod(ring, key, amounts) : ESP_ERR_INVALID_STATE;
+  pricingRings[ring].amended = true;
 
   if (result != ESP_OK)
   {
@@ -1256,15 +1449,15 @@ static void accumulateSlice(loggerMeterRing_t ring, loggerStorePeriodBucket* buc
 //-- three periods are unambiguous). The quantities and amounts accumulate;
 //-- the coverage seconds grow by the slice length and the estimated flag
 //-- sticks.
-static void addPricedSlice(uint64_t fromUnix, uint64_t toUnix, double importEuro, double exportEuro,
-                           double gasEuro, double importWh, double exportWh, double gasMilliM3,
-                           bool estimated, uint8_t priceFlags)
+static void addPricedSlice(int onlyRing, uint64_t fromUnix, uint64_t toUnix, double importEuro,
+                           double exportEuro, double gasEuro, double importWh, double exportWh,
+                           double gasMilliM3, bool estimated, uint8_t priceFlags)
 {
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
     uint64_t key = periodKeyFor(ring, fromUnix);
 
-    if (key == 0u)
+    if ((key == 0u) || ((onlyRing >= 0) && (onlyRing != (int)ring)))
     {
       continue;
     }
@@ -1413,61 +1606,90 @@ static void addAmount(const loggerContractChannelPrice* price, int index, double
 
 //-- Values one slice of one gap: the slice's share of every channel delta
 //-- (the spread inside the gap is unknown, so it follows the elapsed
-//-- seconds). The fan-out lands the slice in the three buckets.
-static void priceSlice(uint64_t fromUnix, uint64_t toUnix, double frac, double deltaEdT1Wh,
-                       double deltaEdT2Wh, double deltaErT1Wh, double deltaErT2Wh,
-                       double deltaGasMilliM3, const loggerContractPrices* prices, bool estimated)
+//-- seconds). The fan-out lands the slice in the buckets.
+static void priceSlice(int onlyRing, uint64_t fromUnix, uint64_t toUnix, const double electricWh[4],
+                       double electricFrac, double deltaGasMilliM3, double gasFrac,
+                       const loggerContractPrices* prices, bool estimated)
 {
   const loggerContractChannelPrice* used = &prices->channel[LOGGER_CONTRACT_CHANNEL_IMPORT];
   const loggerContractChannelPrice* returned = &prices->channel[LOGGER_CONTRACT_CHANNEL_EXPORT];
   const loggerContractChannelPrice* gas = &prices->channel[LOGGER_CONTRACT_CHANNEL_GAS];
-  double importWh = (deltaEdT1Wh + deltaEdT2Wh) * frac;
-  double exportWh = (deltaErT1Wh + deltaErT2Wh) * frac;
-  double gasMilliM3 = deltaGasMilliM3 * frac;
+  double importWh = (electricWh[0] + electricWh[1]) * electricFrac;
+  double exportWh = (electricWh[2] + electricWh[3]) * electricFrac;
+  double gasMilliM3 = deltaGasMilliM3 * gasFrac;
   double importEuro = 0.0;
   double exportEuro = 0.0;
   double gasEuro = 0.0;
   uint8_t flags = 0u;
 
-  addAmount(used, 0, (deltaEdT1Wh * frac) / 1000.0, &importEuro, &estimated, &flags);
-  addAmount(used, 1, (deltaEdT2Wh * frac) / 1000.0, &importEuro, &estimated, &flags);
-  addAmount(returned, 0, (deltaErT1Wh * frac) / 1000.0, &exportEuro, &estimated, &flags);
-  addAmount(returned, 1, (deltaErT2Wh * frac) / 1000.0, &exportEuro, &estimated, &flags);
+  addAmount(used, 0, (electricWh[0] * electricFrac) / 1000.0, &importEuro, &estimated, &flags);
+  addAmount(used, 1, (electricWh[1] * electricFrac) / 1000.0, &importEuro, &estimated, &flags);
+  addAmount(returned, 0, (electricWh[2] * electricFrac) / 1000.0, &exportEuro, &estimated, &flags);
+  addAmount(returned, 1, (electricWh[3] * electricFrac) / 1000.0, &exportEuro, &estimated, &flags);
   addAmount(gas, 0, gasMilliM3 / 1000.0, &gasEuro, &estimated, &flags);
 
-  addPricedSlice(fromUnix, toUnix, importEuro, exportEuro, gasEuro, importWh, exportWh, gasMilliM3,
-                 estimated, flags);
+  addPricedSlice(onlyRing, fromUnix, toUnix, importEuro, exportEuro, gasEuro, importWh, exportWh,
+                 gasMilliM3, estimated, flags);
 }
 
 //-- --------------------------------------------------------------------------
 //-- The gap walk
 //-- --------------------------------------------------------------------------
 
-//-- Prices one validated channel delta over the gap it grew in: the gap
-//-- splits at every local hour boundary (the day and month boundaries travel
-//-- with them), contract price boundary and dynamic interval edge. A gap that
-//-- crosses a price boundary is an estimate. Past the slice bounds only the
-//-- contract boundaries still split, without the dynamic feed. The energies
-//-- stay whole: the split only decides each slice's share.
-static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, double deltaEdT2Wh,
-                     double deltaErT1Wh, double deltaErT2Wh, double deltaGasMilliM3,
-                     bool dynamicEnabled)
+//-- The stretch a delta grew in; an empty one (to <= from) carries nothing.
+typedef struct
 {
-  if ((toUnix <= fromUnix) || (fromUnix < PRICING_CLOCK_FLOOR))
+  uint64_t from;
+  uint64_t to;
+} GapSpan;
+
+static bool spanUsable(const GapSpan* span)
+{
+  return (span->to > span->from) && (span->from >= PRICING_CLOCK_FLOOR);
+}
+
+static bool periodAround(loggerMeterRing_t ring, uint64_t atUnix, uint64_t* outStart,
+                         uint64_t* outEnd);
+
+//-- Prices the validated deltas over the gaps they grew in: the walk splits at
+//-- every local hour boundary (the day and month boundaries travel with them),
+//-- contract price boundary and dynamic interval edge. A gap that crosses a
+//-- price boundary is an estimate. Past the slice bounds only the contract
+//-- boundaries still split, without the dynamic feed. The energies stay whole:
+//-- the split only decides each slice's share. With onlyRing >= 0 (a restart
+//-- gap) only that ring takes the slices, split at its own period ends.
+static void walkGap(int onlyRing, const GapSpan* electric, const double electricWh[4],
+                    const GapSpan* gas, double gasMilliM3, bool dynamicEnabled)
+{
+  const bool resumed = (onlyRing >= 0);
+  const GapSpan* spans[2] = {electric, gas};
+  uint64_t fromUnix = UINT64_MAX;
+  uint64_t toUnix = 0u;
+
+  for (int index = 0; index < 2; index++)
+  {
+    if (spanUsable(spans[index]))
+    {
+      fromUnix = (spans[index]->from < fromUnix) ? spans[index]->from : fromUnix;
+      toUnix = (spans[index]->to > toUnix) ? spans[index]->to : toUnix;
+    }
+  }
+
+  if (toUnix == 0u)
   {
     return;
   }
 
-  uint64_t gapSec = toUnix - fromUnix;
-  bool estimated = (gapSec > PRICING_ESTIMATED_GAP_SEC);
+  bool estimated = resumed || ((toUnix - fromUnix) > PRICING_ESTIMATED_GAP_SEC);
   uint32_t sliceCount = 0u;
   uint32_t hourCount = 0u;
   uint64_t cursor = fromUnix;
 
   while (cursor < toUnix)
   {
-    bool bounded =
-        (sliceCount < PRICING_MAX_SLICES_PER_FEED) && (hourCount < PRICING_MAX_HOURS_PER_FEED);
+    bool bounded = resumed ? (sliceCount < PRICING_MAX_SLICES_PER_RESUME)
+                           : ((sliceCount < PRICING_MAX_SLICES_PER_FEED) &&
+                              (hourCount < PRICING_MAX_HOURS_PER_FEED));
     loggerContractPrices prices;
     int64_t edge = INT64_MAX;
 
@@ -1482,7 +1704,35 @@ static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, dou
       estimated = true;
     }
 
-    if (bounded)
+    //-- A slice lies wholly inside or outside each span.
+    for (int index = 0; index < 2; index++)
+    {
+      if (spanUsable(spans[index]))
+      {
+        if ((spans[index]->from > cursor) && (spans[index]->from < sliceEnd))
+        {
+          sliceEnd = spans[index]->from;
+        }
+
+        if ((spans[index]->to > cursor) && (spans[index]->to < sliceEnd))
+        {
+          sliceEnd = spans[index]->to;
+        }
+      }
+    }
+
+    if (resumed)
+    {
+      uint64_t start = 0u;
+      uint64_t end = 0u;
+
+      if (periodAround((loggerMeterRing_t)onlyRing, cursor, &start, &end) && (end > cursor) &&
+          (end < sliceEnd))
+      {
+        sliceEnd = end;
+      }
+    }
+    else if (bounded)
     {
       uint64_t hourBoundary = nextLocalHourBoundary(cursor);
 
@@ -1493,48 +1743,62 @@ static void priceGap(uint64_t fromUnix, uint64_t toUnix, double deltaEdT1Wh, dou
       }
     }
 
-    double frac = (double)(sliceEnd - cursor) / (double)gapSec;
+    double frac[2] = {0.0, 0.0};
 
-    priceSlice(cursor, sliceEnd, frac, deltaEdT1Wh, deltaEdT2Wh, deltaErT1Wh, deltaErT2Wh,
-               deltaGasMilliM3, &prices, estimated || !bounded);
+    for (int index = 0; index < 2; index++)
+    {
+      if (spanUsable(spans[index]) && (cursor >= spans[index]->from) && (cursor < spans[index]->to))
+      {
+        frac[index] = (double)(sliceEnd - cursor) / (double)(spans[index]->to - spans[index]->from);
+      }
+    }
+
+    priceSlice(onlyRing, cursor, sliceEnd, electricWh, frac[0], gasMilliM3, frac[1], &prices,
+               estimated || !bounded);
 
     cursor = sliceEnd;
     sliceCount++;
   }
 }
 
-//-- A gas reading arrives after its capture time, so the snapshot of a period
-//-- that ended since the previous reading holds an older counter while the
-//-- amount above was booked in that period. Each such row gets the counter at
-//-- its period end, split by elapsed time like the amount.
-static void settleGasCounters(uint64_t fromUnix, uint64_t toUnix, uint64_t frameUnix,
-                              int64_t beforeMilliM3, int64_t deltaMilliM3)
+//-- What each ring can still hold: 73 hours, 47 days, 37 months.
+static const uint64_t ringKeptSec[LOGGER_RING_COUNT] = {73ULL * 3600ULL, 47ULL * 86400ULL,
+                                                        37ULL * 31ULL * 86400ULL};
+
+//-- A reading arrives after the counter moved past a period end, so the
+//-- snapshot of that period holds an older counter while the amount was booked
+//-- in it. Each such row gets the counter at its period end, split by elapsed
+//-- time like the amount; a missed period gets its row this way.
+static void settleCounters(int onlyRing, int channel, uint64_t fromUnix, uint64_t toUnix,
+                           uint64_t frameUnix, int64_t before, int64_t delta)
 {
-  if ((deltaMilliM3 <= 0) || (toUnix <= fromUnix) || (fromUnix < PRICING_CLOCK_FLOOR) ||
-      !storeLocked)
+  if ((delta < 0) || (toUnix <= fromUnix) || (fromUnix < PRICING_CLOCK_FLOOR) || !storeLocked)
   {
     return;
   }
 
-  //-- What each ring can still hold: 73 hours, 47 days, 37 months.
-  static const uint64_t kept[LOGGER_RING_COUNT] = {73ULL * 3600ULL, 47ULL * 86400ULL,
-                                                   37ULL * 31ULL * 86400ULL};
-
   for (loggerMeterRing_t ring = LOGGER_RING_HOURS; ring < LOGGER_RING_COUNT; ring++)
   {
+    if ((onlyRing >= 0) && (onlyRing != (int)ring))
+    {
+      continue;
+    }
+
     const uint64_t openKey = periodKeyFor(ring, frameUnix);
     uint64_t cursor = fromUnix;
 
-    if ((frameUnix > kept[ring]) && (cursor < (frameUnix - kept[ring])))
+    if ((frameUnix > ringKeptSec[ring]) && (cursor < (frameUnix - ringKeptSec[ring])))
     {
-      cursor = frameUnix - kept[ring];
+      cursor = frameUnix - ringKeptSec[ring];
     }
 
     for (;;)
     {
-      const uint64_t boundary = nextLocalHourBoundary(cursor);
+      uint64_t start = 0u;
+      uint64_t boundary = 0u;
 
-      if ((boundary <= cursor) || (boundary > frameUnix))
+      if (!periodAround(ring, cursor, &start, &boundary) || (boundary <= cursor) ||
+          (boundary > frameUnix))
       {
         break;
       }
@@ -1543,26 +1807,39 @@ static void settleGasCounters(uint64_t fromUnix, uint64_t toUnix, uint64_t frame
 
       const uint64_t key = periodKeyFor(ring, boundary - 1u);
 
-      if ((key == 0u) || (key == openKey) || (key == periodKeyFor(ring, boundary)))
+      if ((key == 0u) || (key == openKey))
       {
         continue;
       }
 
-      int64_t share = deltaMilliM3;
+      int64_t share = delta;
 
       if (boundary < toUnix)
       {
-        share = llround((double)deltaMilliM3 * (double)(boundary - fromUnix) /
-                        (double)(toUnix - fromUnix));
+        share =
+            llround((double)delta * (double)(boundary - fromUnix) / (double)(toUnix - fromUnix));
       }
 
-      const loggerStorePeriodAmounts counter = {
-          .setGasCounter = true, .gasCounterM3 = (double)(beforeMilliM3 + share) / 1000.0};
+      loggerStorePeriodAmounts counter = {0};
+      const double value = (double)(before + share) / 1000.0;
+
+      if (channel == PRICING_GAS_CHANNEL)
+      {
+        counter.setGasCounter = true;
+        counter.gasCounterM3 = value;
+      }
+      else
+      {
+        counter.electricMask = (uint8_t)(1u << channel);
+        counter.electricKwh[channel] = value;
+      }
+
       esp_err_t result = loggerStoreAmendPeriod(ring, key, &counter);
+      pricingRings[ring].amended = true;
 
       if ((result != ESP_OK) && (result != ESP_ERR_NOT_FOUND))
       {
-        LOGGER_LOGW(tag, "ring %d period %llu kept its gas counter: %s", (int)ring,
+        LOGGER_LOGW(tag, "ring %d period %llu kept its counter: %s", (int)ring,
                     (unsigned long long)key, esp_err_to_name(result));
       }
     }
@@ -1586,6 +1863,183 @@ static uint32_t pendingHead;
 static uint32_t pendingCount;
 static SemaphoreHandle_t pricingQueueMutex;
 
+//-- The counters of one reading by channel number.
+typedef struct
+{
+  bool present;
+  int64_t value;
+  uint64_t timeUnix;
+  uint32_t identity;
+  int64_t maxPerMinute;
+} ChannelReading;
+
+static void readChannels(const loggerTelegramReading* reading,
+                         ChannelReading out[PRICING_CHANNEL_COUNT])
+{
+  const bool present[PRICING_CHANNEL_COUNT] = {reading->hasEdT1, reading->hasEdT2, reading->hasErT1,
+                                               reading->hasErT2, reading->hasGas};
+  const int64_t value[PRICING_CHANNEL_COUNT] = {reading->edT1Wh, reading->edT2Wh, reading->erT1Wh,
+                                                reading->erT2Wh, reading->gasMilliM3};
+
+  for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
+  {
+    const bool gas = (channel == PRICING_GAS_CHANNEL);
+    out[channel] = (ChannelReading){
+        .present = present[channel],
+        .value = value[channel],
+        //-- Gas carries its own measurement time (the M-Bus field timestamp).
+        .timeUnix = (gas && reading->hasGasTime) ? reading->gasTimeUnix : reading->timeUnix,
+        .identity = gas ? reading->gasMeterId : reading->meterId,
+        .maxPerMinute = gas ? PRICING_MAX_M3_PER_MINUTE : PRICING_MAX_KWH_PER_MINUTE};
+  }
+}
+
+static bool plausibleMove(int64_t delta, uint64_t gapSec, int64_t maxPerMinute)
+{
+  return (delta >= 0) && (delta <= (maxPerMinute * ((int64_t)(gapSec + 59u) / 60)));
+}
+
+//-- Prices what one ring has not committed yet: from its persisted baselines
+//-- to this reading, with the prices in force at the time.
+static void resumeRing(int ring, uint8_t channelsNow,
+                       const ChannelReading now[PRICING_CHANNEL_COUNT], uint64_t frameUnix,
+                       bool dynamicEnabled)
+{
+  GapSpan electric = {0};
+  GapSpan gas = {0};
+  double electricWh[4] = {0.0, 0.0, 0.0, 0.0};
+  double gasMilliM3 = 0.0;
+  int64_t delta[PRICING_CHANNEL_COUNT] = {0};
+  uint64_t from[PRICING_CHANNEL_COUNT] = {0};
+  uint8_t usable = 0u;
+
+  for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
+  {
+    const BaselineMark* mark = &resume.mark[ring][channel];
+
+    //-- Another meter or data source, a clock that runs behind or an
+    //-- implausible move: the gap stays unpriced.
+    if (((channelsNow & (1u << channel)) == 0u) || (mark->identity != now[channel].identity) ||
+        (mark->timeUnix < PRICING_CLOCK_FLOOR) || (now[channel].timeUnix <= mark->timeUnix) ||
+        !plausibleMove(now[channel].value - mark->value, now[channel].timeUnix - mark->timeUnix,
+                       now[channel].maxPerMinute))
+    {
+      continue;
+    }
+
+    usable |= (uint8_t)(1u << channel);
+    delta[channel] = now[channel].value - mark->value;
+    from[channel] = mark->timeUnix;
+  }
+
+  for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
+  {
+    if ((usable & (1u << channel)) == 0u)
+    {
+      continue;
+    }
+
+    GapSpan* span = (channel == PRICING_GAS_CHANNEL) ? &gas : &electric;
+
+    if ((span->to == 0u) || (from[channel] < span->from))
+    {
+      span->from = from[channel];
+      span->to = now[channel].timeUnix;
+    }
+  }
+
+  //-- A ring cannot hold more than its own span: the older share is left out.
+  GapSpan* spans[2] = {&electric, &gas};
+  double share[2] = {1.0, 1.0};
+
+  for (int index = 0; index < 2; index++)
+  {
+    GapSpan* span = spans[index];
+
+    if ((span->to > ringKeptSec[ring]) && (span->from < (span->to - ringKeptSec[ring])))
+    {
+      share[index] = (double)ringKeptSec[ring] / (double)(span->to - span->from);
+      span->from = span->to - ringKeptSec[ring];
+    }
+  }
+
+  for (int channel = 0; channel < 4; channel++)
+  {
+    electricWh[channel] = (double)delta[channel] * share[0];
+  }
+
+  gasMilliM3 = (double)delta[PRICING_GAS_CHANNEL] * share[1];
+
+  walkGap(ring, &electric, electricWh, &gas, gasMilliM3, dynamicEnabled);
+
+  //-- A period that ended exactly at this reading gets its amounts now, not
+  //-- with the next one.
+  (void)bucketFor((loggerMeterRing_t)ring, periodKeyFor((loggerMeterRing_t)ring, frameUnix));
+
+  //-- Electricity first: it creates the rows of the missed periods.
+  for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
+  {
+    if ((usable & (1u << channel)) != 0u)
+    {
+      settleCounters(ring, channel, from[channel], now[channel].timeUnix, frameUnix,
+                     now[channel].value - delta[channel], delta[channel]);
+    }
+  }
+}
+
+//-- The first timed reading of a boot prices the time the logger was off. The
+//-- baselines move to this reading on storage before any amount is added: a
+//-- power cut in between loses the gap, it never prices it twice.
+static void resumeGap(const ChannelReading now[PRICING_CHANNEL_COUNT], uint64_t frameUnix,
+                      bool dynamicEnabled)
+{
+  uint8_t claimed[LOGGER_RING_COUNT] = {0};
+  uint8_t any = 0u;
+
+  for (int ring = 0; ring < LOGGER_RING_COUNT; ring++)
+  {
+    for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
+    {
+      if (now[channel].present && ((resumePending[ring] & (1u << channel)) != 0u))
+      {
+        claimed[ring] |= (uint8_t)(1u << channel);
+        marks.mark[ring][channel] = (BaselineMark){.value = now[channel].value,
+                                                   .timeUnix = now[channel].timeUnix,
+                                                   .identity = now[channel].identity,
+                                                   .valid = 1u};
+      }
+    }
+
+    resumePending[ring] &= (uint8_t)~claimed[ring];
+    any |= claimed[ring];
+  }
+
+  if (any == 0u)
+  {
+    return;
+  }
+
+  marksSave();
+
+  if (!storeLocked)
+  {
+    return;
+  }
+
+  deferAuxSave = true;
+
+  for (int ring = 0; ring < LOGGER_RING_COUNT; ring++)
+  {
+    if (claimed[ring] != 0u)
+    {
+      resumeRing(ring, claimed[ring], now, frameUnix, dynamicEnabled);
+    }
+  }
+
+  deferAuxSave = false;
+  auxDirty = true;
+}
+
 //-- Validates one channel's counter move since the previous accepted
 //-- reading: false when the telegram does not publish the channel, when the
 //-- channel has no baseline yet (the first reading only seeds it), when the
@@ -1594,45 +2048,39 @@ static SemaphoreHandle_t pricingQueueMutex;
 //-- without pricing, so the energy of that move stays unpriced and the
 //-- buckets show the coverage hole instead of a fabricated figure. On
 //-- success the delta to price and the gap's start land in the outputs.
-static bool channelDelta(PricingChannel* channel, bool hasReading, int64_t value, uint64_t timeUnix,
-                         int64_t maxPerMinute, int64_t* outDelta, uint64_t* outFrom)
+static bool channelDelta(PricingChannel* channel, const ChannelReading* reading, int64_t* outDelta,
+                         uint64_t* outFrom)
 {
   *outDelta = 0;
   *outFrom = 0u;
 
-  if (!hasReading)
+  if (!reading->present)
   {
     return false;
   }
 
-  if (!channel->haveBaseline)
+  //-- A first reading, another meter or a switch to or from test data.
+  if (!channel->haveBaseline || (channel->identity != reading->identity))
   {
     channel->haveBaseline = true;
-    channel->baseline = value;
-    channel->baselineTimeUnix = timeUnix;
+    channel->baseline = reading->value;
+    channel->baselineTimeUnix = reading->timeUnix;
+    channel->identity = reading->identity;
     return false;
   }
 
-  int64_t delta = value - channel->baseline;
+  int64_t delta = reading->value - channel->baseline;
   uint64_t from = channel->baselineTimeUnix;
-  uint64_t to = timeUnix;
+  uint64_t to = reading->timeUnix;
+
+  channel->baseline = reading->value;
+  channel->baselineTimeUnix = to;
 
   //-- The baseline time can be unusable (a reading without a measurement
   //-- time moved the baseline without a time): such a gap cannot be priced,
   //-- it only re-seeds the baseline.
-  if (from < PRICING_CLOCK_FLOOR)
-  {
-    channel->baseline = value;
-    channel->baselineTimeUnix = timeUnix;
-    return false;
-  }
-
-  uint64_t gapSec = (to > from) ? (to - from) : 60u;
-
-  channel->baseline = value;
-  channel->baselineTimeUnix = timeUnix;
-
-  if ((delta < 0) || (delta > (maxPerMinute * ((int64_t)(gapSec + 59u) / 60))))
+  if ((from < PRICING_CLOCK_FLOOR) ||
+      !plausibleMove(delta, (to > from) ? (to - from) : 60u, reading->maxPerMinute))
   {
     return false;
   }
@@ -1835,136 +2283,81 @@ static void processReading(const loggerTelegramReading* reading)
 
   storeLocked = locked;
   ensureAuxLoaded();
+  marksLoad();
 
   bool dynamicEnabled = dynamicTariffsEnabled();
+  ChannelReading now[PRICING_CHANNEL_COUNT];
+  readChannels(reading, now);
+
+  //-- A gas-only (skipped) frame waits for the first full one, so a restart
+  //-- gap is priced in one walk.
+  if (!reading->hasEdT1 && !reading->hasEdT2 && !reading->hasErT1 && !reading->hasErT2 &&
+      ((resumePending[LOGGER_RING_HOURS] & PRICING_ELECTRIC_BITS) != 0u))
+  {
+    finishReading();
+    return;
+  }
 
   if (!reading->hasTime || (reading->timeUnix < PRICING_CLOCK_FLOOR))
   {
     //-- No usable measurement time: the baselines move to the new counter
     //-- values without pricing — the energy of that gap stays unpriced and
     //-- the buckets show the coverage hole.
-    if (reading->hasEdT1)
+    for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
     {
-      channelEdT1.haveBaseline = true;
-      channelEdT1.baseline = reading->edT1Wh;
-      channelEdT1.baselineTimeUnix = 0u;
-    }
-
-    if (reading->hasEdT2)
-    {
-      channelEdT2.haveBaseline = true;
-      channelEdT2.baseline = reading->edT2Wh;
-      channelEdT2.baselineTimeUnix = 0u;
-    }
-
-    if (reading->hasErT1)
-    {
-      channelErT1.haveBaseline = true;
-      channelErT1.baseline = reading->erT1Wh;
-      channelErT1.baselineTimeUnix = 0u;
-    }
-
-    if (reading->hasErT2)
-    {
-      channelErT2.haveBaseline = true;
-      channelErT2.baseline = reading->erT2Wh;
-      channelErT2.baselineTimeUnix = 0u;
-    }
-
-    if (reading->hasGas)
-    {
-      channelGas.haveBaseline = true;
-      channelGas.baseline = reading->gasMilliM3;
-      channelGas.baselineTimeUnix = 0u;
+      if (now[channel].present)
+      {
+        *pricingChannels[channel] = (PricingChannel){.haveBaseline = true,
+                                                     .baseline = now[channel].value,
+                                                     .identity = now[channel].identity};
+      }
     }
 
     finishReading();
     return;
   }
 
-  int64_t deltaEdT1 = 0;
-  int64_t deltaEdT2 = 0;
-  int64_t deltaErT1 = 0;
-  int64_t deltaErT2 = 0;
-  int64_t deltaGas = 0;
-  uint64_t fromEd = 0u;
-  uint64_t fromGas = 0u;
-  bool anyEd = false;
-  bool anyGas = false;
-  int64_t delta = 0;
-  uint64_t from = 0u;
+  resumeGap(now, reading->timeUnix, dynamicEnabled);
 
-  if (channelDelta(&channelEdT1, reading->hasEdT1, reading->edT1Wh, reading->timeUnix,
-                   PRICING_MAX_KWH_PER_MINUTE, &delta, &from))
+  int64_t deltas[PRICING_CHANNEL_COUNT] = {0};
+  GapSpan electric = {0};
+  GapSpan gas = {0};
+
+  for (int channel = 0; channel < PRICING_CHANNEL_COUNT; channel++)
   {
-    deltaEdT1 = delta;
-    anyEd = true;
+    uint64_t from = 0u;
 
-    if ((fromEd == 0u) || (from < fromEd))
+    if (!channelDelta(pricingChannels[channel], &now[channel], &deltas[channel], &from))
     {
-      fromEd = from;
+      continue;
+    }
+
+    GapSpan* span = (channel == PRICING_GAS_CHANNEL) ? &gas : &electric;
+
+    if ((span->to == 0u) || (from < span->from))
+    {
+      span->from = from;
+      span->to = now[channel].timeUnix;
     }
   }
 
-  if (channelDelta(&channelEdT2, reading->hasEdT2, reading->edT2Wh, reading->timeUnix,
-                   PRICING_MAX_KWH_PER_MINUTE, &delta, &from))
-  {
-    deltaEdT2 = delta;
-    anyEd = true;
+  const GapSpan none = {0};
+  const double electricWh[4] = {(double)deltas[0], (double)deltas[1], (double)deltas[2],
+                                (double)deltas[3]};
+  const double noElectricity[4] = {0.0, 0.0, 0.0, 0.0};
 
-    if ((fromEd == 0u) || (from < fromEd))
+  walkGap(-1, &electric, electricWh, &none, 0.0, dynamicEnabled);
+
+  if (gas.to != 0u)
+  {
+    walkGap(-1, &none, noElectricity, &gas, (double)deltas[PRICING_GAS_CHANNEL], dynamicEnabled);
+
+    if (deltas[PRICING_GAS_CHANNEL] > 0)
     {
-      fromEd = from;
+      settleCounters(-1, PRICING_GAS_CHANNEL, gas.from, gas.to, reading->timeUnix,
+                     reading->gasMilliM3 - deltas[PRICING_GAS_CHANNEL],
+                     deltas[PRICING_GAS_CHANNEL]);
     }
-  }
-
-  if (channelDelta(&channelErT1, reading->hasErT1, reading->erT1Wh, reading->timeUnix,
-                   PRICING_MAX_KWH_PER_MINUTE, &delta, &from))
-  {
-    deltaErT1 = delta;
-    anyEd = true;
-
-    if ((fromEd == 0u) || (from < fromEd))
-    {
-      fromEd = from;
-    }
-  }
-
-  if (channelDelta(&channelErT2, reading->hasErT2, reading->erT2Wh, reading->timeUnix,
-                   PRICING_MAX_KWH_PER_MINUTE, &delta, &from))
-  {
-    deltaErT2 = delta;
-    anyEd = true;
-
-    if ((fromEd == 0u) || (from < fromEd))
-    {
-      fromEd = from;
-    }
-  }
-
-  //-- Gas carries its own measurement time (the M-Bus field timestamp):
-  //-- its gap walks on the gas clock, the electricity on the frame time.
-  uint64_t gasTime = reading->hasGasTime ? reading->gasTimeUnix : reading->timeUnix;
-
-  if (channelDelta(&channelGas, reading->hasGas, reading->gasMilliM3, gasTime,
-                   PRICING_MAX_M3_PER_MINUTE, &delta, &from))
-  {
-    deltaGas = delta;
-    anyGas = true;
-    fromGas = from;
-  }
-
-  if (anyEd)
-  {
-    priceGap(fromEd, reading->timeUnix, (double)deltaEdT1, (double)deltaEdT2, (double)deltaErT1,
-             (double)deltaErT2, 0.0, dynamicEnabled);
-  }
-
-  if (anyGas)
-  {
-    priceGap(fromGas, gasTime, 0.0, 0.0, 0.0, 0.0, (double)deltaGas, dynamicEnabled);
-    settleGasCounters(fromGas, gasTime, reading->timeUnix, reading->gasMilliM3 - deltaGas,
-                      deltaGas);
   }
 
   finishReading();
@@ -2133,6 +2526,10 @@ void loggerTariffsPricingConsumeOpenBucket(loggerMeterRing_t ring, uint64_t key,
     state->open.amounts.exportEuro -= written->exportEuro;
     state->open.amounts.gasEuro -= written->gasEuro;
   }
+
+  //-- The snapshot put amounts into the row: the next synchronisation may not
+  //-- keep the older baseline.
+  state->amended = true;
 
   xSemaphoreGive(pricingMutex);
 }

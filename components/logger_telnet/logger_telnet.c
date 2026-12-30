@@ -2446,7 +2446,7 @@ static void answerContractLoadName(int fd, const char* name)
     return;
   }
 
-  char kept[LOGGER_CONTRACT_ID_MAX];
+  char kept[96];
   esp_err_t saved = loggerContractSaveOperator(model, (int64_t)time(NULL), kept, sizeof kept);
 
   if (saved == ESP_ERR_NOT_ALLOWED)
@@ -2455,6 +2455,10 @@ static void answerContractLoadName(int fd, const char* name)
                  "contract load of %s refused: revision '%s' must stay, it took effect and has not "
                  "ended at least one year ago\r\n",
                  name, kept);
+  }
+  else if (saved == ESP_ERR_NOT_SUPPORTED)
+  {
+    telnetPrintf(fd, "contract load of %s refused: %s\r\n", name, kept);
   }
   else if (saved != ESP_OK)
   {

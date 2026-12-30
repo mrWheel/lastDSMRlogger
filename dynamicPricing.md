@@ -1,7 +1,7 @@
 # Dynamic pricing with lastDSMRlogger
 
 fileVersion: [9] - 09-12-2026 - 22:03
-Buildnumber: 10 - Last update-date: 2026-12-30
+Buildnumber: 11 - Last update-date: 2026-12-30
 
 Who is this for: users who want the logger to show real energy costs (and the
 current kWh price) instead of fixed contract rates, and who are comfortable
@@ -39,7 +39,7 @@ flash volume and uses it to price the energy your meter reports.
 - With the **Dynamic Tariffs** switch on (Settings view, **Tariffs** group),
   each minute is priced with the table's price for that instant, per channel.
   Where the table has no price, the rate of the active contract revision
-  applies; without one the amount stays unpriced. With the switch off the
+  applies (every saved revision has one). With the switch off the
   contract prices everything. See [contractPricing.md](contractPricing.md).
 - The amounts become visible in the **Show RingFile** view, in the **Hours**
   and **Days** views under **Presentation: Table** and in the **Months** view

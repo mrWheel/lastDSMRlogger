@@ -77,6 +77,11 @@ void loggerTariffsPricingConsumeOpenBucket(loggerMeterRing_t ring, uint64_t key,
 void loggerTariffsPricingDiscardOpenAmount(loggerMeterRing_t ring, uint64_t key,
                                            loggerStorePeriodAmountKind_t kind);
 
+//-- Store hook: called just before a ring commits its staged rows. Persists
+//-- how far that ring has been priced (baseline.state), which is where pricing
+//-- resumes after a restart.
+void loggerTariffsPricingRingSync(loggerMeterRing_t ring);
+
 //-- --------------------------------------------------------------------------
 //-- Auxiliary billing layer (pricing.aux)
 //-- --------------------------------------------------------------------------

@@ -30,7 +30,7 @@
 
 //-- never remove or change in this line,
 //-- it indicates the program version (the part "x.y.z" can and will change)
-static const char* PROG_VERSION = "v1.5.13";
+static const char* PROG_VERSION = "v1.5.14";
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -2061,6 +2061,7 @@ void app_main(void)
           .periodFixedCosts = loggerTariffsPricingPeriodFixedCosts,
           .periodRates = loggerTariffsPricingPeriodRates,
           .markImported = loggerTariffsPricingMarkImported,
+          .beforeSync = loggerTariffsPricingRingSync,
       };
 
       loggerReceiverSetReadingHook(loggerTariffsPricingFeedReading);

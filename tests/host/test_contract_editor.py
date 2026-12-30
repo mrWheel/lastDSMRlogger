@@ -111,12 +111,34 @@ edit(added, "R3", (form) =>
 {
   form.channels.import.mode = "single";
   form.channels.import.rates[0] = {value: "0.4", addVat: false, vat: ""};
-  form.channels.export.mode = "none";
+  form.channels.export.mode = "dynamic";
+  form.channels.export.rates[0] = {value: "0", addVat: false, vat: ""};
   form.channels.gas.mode = "dynamic";
+  form.channels.gas.rates[0] = {value: "1.1", addVat: false, vat: ""};
   form.charges = [{id: null, name: "Tax credit", category: "tax", amount: "-5",
                    period: "month", tax: "gross", vat: ""}];
 });
 save("added.ini", added);
+
+//-- The contract rate of a dynamic plan is shown, kept and editable.
+assert.strictEqual(contractRevisionForm(added, "R3").channels.gas.rates[0].value, "1.1");
+const again = edit(contractParseIni(contractWriteIni(added)), "R3", () => {});
+assert.deepStrictEqual(again, contractParseIni(contractWriteIni(added)));
+edit(again, "R3", (form) => { form.channels.gas.rates[0].value = "1.3"; });
+assert.strictEqual(contractRevisionForm(again, "R3").channels.gas.rates[0].value, "1.3");
+
+//-- No plan, a missing register rate and a dynamic plan without a contract
+//-- rate are refused.
+for (const change of [
+  (form) => { form.channels.gas.mode = "none"; },
+  (form) => { form.channels.import.rates[1].value = ""; },
+  (form) => { form.channels.export.mode = "dynamic";
+              form.channels.export.rates[0].value = ""; }])
+{
+  const form = contractRevisionForm(contractParseIni(source), "R1");
+  change(form);
+  assert.notStrictEqual(contractFormProblem(form), "");
+}
 
 //-- A new document from nothing.
 const fresh = [];
@@ -127,6 +149,8 @@ edit(fresh, "R1", (form) =>
   form.channels.import.mode = "dual";
   form.channels.import.rates[0] = {value: "0.1", addVat: true, vat: ""};
   form.channels.import.rates[1] = {value: "0.2", addVat: false, vat: ""};
+  form.channels.export.mode = "single";
+  form.channels.export.rates[0] = {value: "0", addVat: false, vat: ""};
   form.channels.gas.mode = "single";
   form.channels.gas.rates[0] = {value: "1.5", addVat: false, vat: ""};
   form.charges = [{id: null, name: "Net", category: "network", amount: "12",
@@ -171,8 +195,8 @@ expected = [
     "0.200000 0.200000 0.050000 0.050000 1.200000 1.200000 75.0000",
     "0.200000 0.363000 0.002000 0.002000 1.090000 1.090000 48.4000",
     "0.200000 0.200000 0.050000 0.050000 1.200000 1.200000 75.0000",
-    "0.400000 0.400000 - - - - -5.0000",
-    "0.121000 0.200000 - - 1.500000 1.500000 1.0849",
+    "0.400000 0.400000 0.000000 0.000000 1.100000 1.100000 -5.0000",
+    "0.121000 0.200000 0.000000 0.000000 1.500000 1.500000 1.0849",
     "0.250000 0.250000 0.050000 0.050000 1.200000 1.200000 75.0000",
     "0.184690 0.184690 0.184690 0.184690 1.205910 1.205910 75.0000",
     "0.253720 0.307990 0.002000 0.002000 1.734680 1.734680 44.0800",

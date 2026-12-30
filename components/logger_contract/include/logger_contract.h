@@ -675,9 +675,28 @@ esp_err_t loggerContractDeleteRevision(loggerContract* contract, const char* id,
 const char* loggerContractProtectedDrop(const loggerContract* installed,
                                         const loggerContract* candidate, int64_t nowUnix);
 
+//-- The prices a revision lacks: a tariff must always apply, 0 included. A
+//-- dynamic plan needs its fallback rate, a time-of-use plan a fallback or
+//-- rules for the whole week. 0 for a removed revision.
+#define LOGGER_CONTRACT_LACKS_IMPORT_T1 (1u << 0)
+#define LOGGER_CONTRACT_LACKS_IMPORT_T2 (1u << 1)
+#define LOGGER_CONTRACT_LACKS_EXPORT_T1 (1u << 2)
+#define LOGGER_CONTRACT_LACKS_EXPORT_T2 (1u << 3)
+#define LOGGER_CONTRACT_LACKS_GAS (1u << 4)
+
+uint8_t loggerContractRevisionLacks(const loggerContract* contract,
+                                    const loggerContractRevision* revision);
+
+//-- Why candidate may not be saved over installed (may be NULL) for want of a
+//-- price; false when it may. A revision may not gain a gap. A document that
+//-- is already incomplete can be repaired one revision at a time.
+bool loggerContractPriceProblem(const loggerContract* installed, const loggerContract* candidate,
+                                int64_t nowUnix, char* out, size_t outSize);
+
 //-- The save of every operator path: loggerContractSave(), refused with
 //-- ESP_ERR_NOT_ALLOWED (the protected id in kept) when the document would
-//-- drop a protected revision of the contract in force or of the stored file.
+//-- drop a protected revision of the contract in force or of the stored file,
+//-- and with ESP_ERR_NOT_SUPPORTED (the reason in kept) when it lacks a price.
 esp_err_t loggerContractSaveOperator(const loggerContract* contract, int64_t nowUnix, char* kept,
                                      size_t keptSize);
 
