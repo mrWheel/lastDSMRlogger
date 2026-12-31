@@ -193,6 +193,7 @@ function bindElements()
                "hoursGraphCanvasWrap", "hoursGraphTableWrap", "hoursGraphTable",
                "daysGraphState", "refreshDaysGraph", "daysGraphCanvas",
                "daysGraphCanvasWrap", "daysGraphTableWrap", "daysGraphTable",
+               "daysGraphCostsWrap", "daysCostsToday", "daysCostsRecent", "daysCostsPrevious",
                "monthsGraphState", "refreshMonthsGraph", "monthsGraphCanvas",
                "monthsGraphCanvasWrap", "monthsGraphTableWrap", "monthsGraphTable",
                "monthsGraphCostsTableWrap", "monthsGraphCostsTable",
@@ -6127,6 +6128,11 @@ function showPeriodGraphView(viewId)
     el.monthsGraphCostsTableWrap.hidden = !costsMode;
   }
 
+  if (viewId === "daysGraph")
+  {
+    el.daysGraphCostsWrap.hidden = !costsMode;
+  }
+
   if (graph.records.length === 0)
   {
     setPeriodGraphState(viewId, graph.available
@@ -6148,7 +6154,11 @@ function showPeriodGraphView(viewId)
                                 " records shown, newest first · " + config.api +
                                 (graph.available ? "" : " (the device walk did not finish)"));
 
-    if (costsMode)
+    if (costsMode && (viewId === "daysGraph"))
+    {
+      renderDaysCostsTables();
+    }
+    else if (costsMode)
     {
       renderMonthsCostsTable();
     }
@@ -7034,6 +7044,77 @@ function periodTariffEuroPerKwh(amountEuro, kwh)
 function monthsNetworkCostsEuro(record)
 {
   return ((typeof record.nc === "number") && Number.isFinite(record.nc)) ? record.nc : null;
+}
+
+// The days ring key (YYMMDD) `days` calendar days before `key`.
+function daysKeyBack(key, days)
+{
+  const value = Number(key);
+  const date = new Date(Date.UTC(2000 + Math.floor(value / 10000),
+                                 (Math.floor(value / 100) % 100) - 1, (value % 100) - days));
+
+  return ((date.getUTCFullYear() % 100) * 10000) + ((date.getUTCMonth() + 1) * 100) +
+         date.getUTCDate();
+}
+
+// The Days Costs layout: the newest record is the current day, then the seven
+// days before it and the seven before those. Entries are picked by date, so a
+// missing day stays in its place (record null) and row n of both weeks is the
+// same weekday.
+function daysCostsLayout(records)
+{
+  if (records.length === 0)
+  {
+    return null;
+  }
+
+  const byKey = new Map(records.map((record) => [Number(record.key), record]));
+  const today = Number(records[records.length - 1].key);
+  const entry = (back) =>
+  {
+    const key = daysKeyBack(today, back);
+
+    return {key: key, record: byKey.get(key) || null};
+  };
+  const week = (first) => [0, 1, 2, 3, 4, 5, 6].map((index) => entry(first + index));
+
+  return {today: entry(0), recent: week(1), previous: week(8)};
+}
+
+// The Days view's Costs presentation: the money rule of periodCostsOf, with
+// the export credit netted into Electricity.
+function renderDaysCostsTables()
+{
+  const layout = daysCostsLayout(periodGraphs.daysGraph.records);
+
+  if (layout === null)
+  {
+    return;
+  }
+
+  const fill = (table, entries) =>
+  {
+    const tbody = table.tBodies[0];
+
+    tbody.textContent = "";
+    entries.forEach((entry) =>
+    {
+      const label = periodGraphTableLabel("days", entry.key);
+      const costs = (entry.record === null) ? null : periodCostsOf(entry.record);
+
+      appendGraphTableRow(tbody, [
+        (entry.record === null) ? label : periodMarkedLabel(label, entry.record),
+        graphCellEuro(costs && monthsEnergyEuro(costs)),
+        graphCellEuro(costs && costs.gas),
+        graphCellEuro(costs && costs.netw),
+        {text: graphCellEuro(costs && costs.total), cls: "valueNumeric daysCostsTotal"},
+      ]);
+    });
+  };
+
+  fill(el.daysCostsToday, [layout.today]);
+  fill(el.daysCostsRecent, layout.recent);
+  fill(el.daysCostsPrevious, layout.previous);
 }
 
 // Marks a period whose amounts are incomplete or came from the dynamic feed.

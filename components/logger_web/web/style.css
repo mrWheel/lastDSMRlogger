@@ -2341,3 +2341,44 @@ button:disabled
   opacity: 0.5;
   cursor: default;
 }
+
+/* Days view, Costs: the current day on its own, then the two weeks side by
+   side; they stack when the screen is too narrow. */
+#daysGraphCostsWrap .tableWrap
+{
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.daysCostsToday,
+.daysCostsWeeks
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 1rem 2rem;
+}
+
+.daysCostsToday
+{
+  margin-bottom: 1.5rem;
+  padding-bottom: 1rem;
+  border-bottom: 2px solid currentColor;
+}
+
+#daysGraphCostsWrap caption
+{
+  text-align: left;
+  font-weight: bold;
+}
+
+#daysGraphCostsWrap th,
+#daysGraphCostsWrap td
+{
+  white-space: nowrap;
+}
+
+#daysGraphCostsWrap .daysCostsTotal
+{
+  font-weight: bold;
+}

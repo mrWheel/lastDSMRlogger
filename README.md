@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 134
+Buildnumber: 135
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-30
@@ -640,7 +640,12 @@ restart, with the popup saying so.
   a **Difference Import/Export** row that nets used against returned per
   year pair, and an **Average monthly usage** row (those nets and the gas
   totals divided by twelve). The
-  months view has a third option **Costs**, the old costs page:
+  days view has a third option **Costs** too (euros): the current, incomplete
+  day on its own, below it the last 7 days beside the 7 days before them, so
+  each row compares the same weekday, with the columns *Electricity* (import
+  minus export credit), *Gas*, *Network and other* and *Grand total*; a day
+  without a record shows dashes. The
+  months view's third option **Costs** is the old costs page:
   per drawn month the *Energy* amount (the import EUR amount the ring
   stores with the record minus the stored export EUR amount — what the used
   energy cost, the delivered-back energy netted out as a credit), the

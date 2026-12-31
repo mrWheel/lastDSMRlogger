@@ -602,6 +602,7 @@
           <span class="graphModeCaption">Presentation:</span>
           <label><input type="radio" name="daysGraphMode" value="graph" checked> Graph</label>
           <label><input type="radio" name="daysGraphMode" value="table"> Table</label>
+          <label><input type="radio" name="daysGraphMode" value="costs"> Costs</label>
         </div>
         <button id="refreshDaysGraph" type="button">Refresh</button>
       </div>
@@ -632,6 +633,36 @@
           </thead>
           <tbody></tbody>
         </table>
+      </div>
+      <!-- Costs of the days ring (see app.js): the current day on its own,
+           below it the last seven days beside the seven before them, so
+           each row compares the same weekday. -->
+      <div id="daysGraphCostsWrap" hidden>
+        <div class="daysCostsToday">
+          <div class="tableWrap">
+            <table id="daysCostsToday">
+              <caption>Current day (incomplete)</caption>
+              <thead><tr><th>Day</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network and other</th><th class="valueNumeric">Grand total</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="daysCostsWeeks">
+          <div class="tableWrap">
+            <table id="daysCostsRecent">
+              <caption>Last 7 days</caption>
+              <thead><tr><th>Day</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network and other</th><th class="valueNumeric">Grand total</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="tableWrap">
+            <table id="daysCostsPrevious">
+              <caption>7 days before</caption>
+              <thead><tr><th>Day</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network and other</th><th class="valueNumeric">Grand total</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
 
