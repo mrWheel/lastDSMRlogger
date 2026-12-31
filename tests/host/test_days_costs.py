@@ -14,7 +14,7 @@ def js_function(name):
 
 
 script = "".join(js_function(n) for n in ("daysKeyBack", "daysCostsLayout", "monthsKeyBack",
-                                          "monthsCostsLayout")) + """
+                                          "monthsCostsLayout", "hoursKeyBack", "hoursCostsLayout")) + """
 const assert = require("assert");
 assert.strictEqual(daysKeyBack(270101, 1), 261231);
 assert.strictEqual(daysKeyBack(280301, 1), 280229);
@@ -51,5 +51,34 @@ assert.strictEqual(years.previous[11].key, 2501);
 assert.strictEqual(years.recent[1].record, null);
 years.recent.forEach((e, i) => assert.strictEqual(e.key % 100, years.previous[i].key % 100));
 """
+script += """
+assert.strictEqual(hoursKeyBack(27010100, 1), 26123123);
+assert.strictEqual(hoursKeyBack(28030100, 1), 28022923);
+// spring (28-03-2027 has no 02:00) and autumn (31-10-2027 has one 02:00 record)
+for (const [now, missing] of [[27032905, 27032802], [27110105, null], [27010105, 26123103]])
+{
+  const hours = [];
+  for (let back = 60; back >= 0; back--)
+  {
+    const key = hoursKeyBack(now, back);
+    if (key !== missing && key !== 27032802) hours.push({key: key});
+  }
+  const days = hoursCostsLayout(hours);
+  assert.strictEqual(days.current.key, now);
+  assert.strictEqual(days.recent.length, 24);
+  assert.strictEqual(days.previous.length, 24);
+  days.recent.forEach((e, i) => assert.strictEqual(e.key % 100, days.previous[i].key % 100));
+  const all = days.recent.concat(days.previous);
+  assert.strictEqual(new Set(all.map((e) => e.key)).size, 48);
+  if (missing) assert.strictEqual(all.find((e) => e.key === missing).record, null);
+}
+"""
 subprocess.run(["node", "-e", script], check=True)
 print("days costs tests passed")
+
+# every Costs element app.js asks for exists in the page
+page = (Path(__file__).resolve().parents[2] / "components/logger_web/web/index.html").read_text()
+wanted = set(re.findall(r'"((?:hours|days|months)(?:Graph)?Costs\w+)"', app))
+missing = [ident for ident in wanted if 'id="%s"' % ident not in page]
+assert len(wanted) >= 12 and not missing, (wanted, missing)
+print("costs elements exist")
