@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 135
+Buildnumber: 136
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-30
@@ -645,21 +645,11 @@ restart, with the popup saying so.
   each row compares the same weekday, with the columns *Electricity* (import
   minus export credit), *Gas*, *Network and other* and *Grand total*; a day
   without a record shows dashes. The
-  months view's third option **Costs** is the old costs page:
-  per drawn month the *Energy* amount (the import EUR amount the ring
-  stores with the record minus the stored export EUR amount — what the used
-  energy cost, the delivered-back energy netted out as a credit), the
-  *Gas* amount (the stored gas EUR
-  amount), *Fixed costs* (the recurring contract costs accrued over the month)
-  and their *Total* (Energy plus Gas plus Fixed costs — the rule the Hours and
-  Days *Total (€)* columns, the API's `allin` and the CSV/JSON exports share),
-  each month paired with the same month one year back, and an
-  **Average monthly amount** row: the left half averages the twelve complete
-  months immediately before the open month — the open month left out of both
-  the sum and the divisor, the divisor being the months the ring actually
-  holds and the row reading `n/a` when it holds none — and the right half
-  averages the drawn months' year-ago partners over the partners the ring
-  holds (the old page's *Gemiddeld Maandbedrag*).
+  months view's third option **Costs** has the same layout: the current,
+  incomplete month on its own, below it the last 12 months beside the 12
+  months before them, so each row compares the same calendar month, with the
+  same columns as the days view and per block an **Average per month** over
+  the months that have figures.
 - **Actual Graph**: the realtime per-phase energy overview (issue #74). The
   device aggregates the accepted telegrams into **five-minute energy
   windows** in RAM — a ring of 100 windows (the real slot count is

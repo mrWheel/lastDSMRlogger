@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Days Costs (issue #197): weekday pairing, missing days, boundaries."""
+"""Days and Months Costs (issue #197): weekday and month pairing, missing days, boundaries."""
 import re
 import subprocess
 from pathlib import Path
@@ -13,7 +13,8 @@ def js_function(name):
     return match.group(0)
 
 
-script = js_function("daysKeyBack") + js_function("daysCostsLayout") + """
+script = "".join(js_function(n) for n in ("daysKeyBack", "daysCostsLayout", "monthsKeyBack",
+                                          "monthsCostsLayout")) + """
 const assert = require("assert");
 assert.strictEqual(daysKeyBack(270101, 1), 261231);
 assert.strictEqual(daysKeyBack(280301, 1), 280229);
@@ -34,6 +35,21 @@ assert.deepStrictEqual(layout.previous.map((e) => e.key),
 assert.strictEqual(layout.recent[2].record, null);
 assert.strictEqual(layout.recent[3].record.key, 270101);
 layout.recent.forEach((e, i) => assert.strictEqual(weekday(e.key), weekday(layout.previous[i].key)));
+"""
+script += """
+const months = [];
+for (let back = 30; back >= 0; back--)
+{
+  if (back !== 2) months.push({key: monthsKeyBack(2701, back)});
+}
+const years = monthsCostsLayout(months);
+assert.strictEqual(years.current.key, 2701);
+assert.strictEqual(years.recent[0].key, 2612);
+assert.strictEqual(years.recent[11].key, 2601);
+assert.strictEqual(years.previous[0].key, 2512);
+assert.strictEqual(years.previous[11].key, 2501);
+assert.strictEqual(years.recent[1].record, null);
+years.recent.forEach((e, i) => assert.strictEqual(e.key % 100, years.previous[i].key % 100));
 """
 subprocess.run(["node", "-e", script], check=True)
 print("days costs tests passed")

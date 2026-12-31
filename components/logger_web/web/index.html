@@ -637,8 +637,8 @@
       <!-- Costs of the days ring (see app.js): the current day on its own,
            below it the last seven days beside the seven before them, so
            each row compares the same weekday. -->
-      <div id="daysGraphCostsWrap" hidden>
-        <div class="daysCostsToday">
+      <div id="daysGraphCostsWrap" class="costsCompare" hidden>
+        <div class="costsCurrent">
           <div class="tableWrap">
             <table id="daysCostsToday">
               <caption>Current day (incomplete)</caption>
@@ -647,7 +647,7 @@
             </table>
           </div>
         </div>
-        <div class="daysCostsWeeks">
+        <div class="costsPeriods">
           <div class="tableWrap">
             <table id="daysCostsRecent">
               <caption>Last 7 days</caption>
@@ -722,38 +722,37 @@
           <tbody></tbody>
         </table>
       </div>
-      <!-- The Costs presentation of the same frame, laid out after the old
-           DSMRlogger32 costs page (assets/DSMR32costsView.png): per month
-           the money amounts, each the period's quantity times the tariff
-           the ring stores — Energy (the month's net energy amount, the
-           import and export tariff amounts added together: the used kWh
-           against the import tariff minus the returned kWh against the
-           export tariff), Gas (the gas m³ times the gas tariff) and
-           Fixed costs (the network and transport amount the ring stores with
-           the record — the Settings month amount as saved when the record
-           was written), closing with the bold euro-signed Total (Energy
-           plus Gas plus Fixed costs, the old page's Totaal) — each month paired
-           with the same month of the year before. The Average monthly
-           amount row averages the twelve complete months immediately
-           before the open month on the left, and the drawn months'
-           year-ago partners on the right, each divided by the months its
-           window holds and reading n/a when the ring holds none of them
-           (the old page's Voorschot Bedrag / Gemiddeld Maandbedrag), each
-           label spanning the four columns left of its total so the words
-           always fit on one line while the amount keeps its own Total
-           column. Rows are built by app.js. -->
-      <div class="tableWrap" id="monthsGraphCostsTableWrap" hidden>
-        <table id="monthsGraphCostsTable">
-          <thead>
-            <tr>
-              <th>Month</th><th class="valueNumeric">Year</th>
-              <th class="valueNumeric">Energy</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Fixed costs</th><th class="valueNumeric">Total</th>
-              <th class="valueNumeric">Year</th>
-              <th class="valueNumeric">Energy</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Fixed costs</th><th class="valueNumeric">Total</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
+      <!-- Costs of the months ring (see app.js): the current month on its own,
+           below it the last twelve months beside the twelve before them, so
+           each row compares the same calendar month. -->
+      <div id="monthsGraphCostsWrap" class="costsCompare" hidden>
+        <div class="costsCurrent">
+          <div class="tableWrap">
+            <table id="monthsCostsCurrent">
+              <caption>Current month (incomplete)</caption>
+              <thead><tr><th>Month</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network<br>and other</th><th class="valueNumeric">Grand<br>total</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="costsPeriods">
+          <div class="tableWrap">
+            <table id="monthsCostsRecent">
+              <caption>Last 12 months</caption>
+              <thead><tr><th>Month</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network<br>and other</th><th class="valueNumeric">Grand<br>total</th></tr></thead>
+              <tbody></tbody>
+              <tfoot></tfoot>
+            </table>
+          </div>
+          <div class="tableWrap">
+            <table id="monthsCostsPrevious">
+              <caption>12 months before</caption>
+              <thead><tr><th>Month</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network<br>and other</th><th class="valueNumeric">Grand<br>total</th></tr></thead>
+              <tbody></tbody>
+              <tfoot></tfoot>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
 

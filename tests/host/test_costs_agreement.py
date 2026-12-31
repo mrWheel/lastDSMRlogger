@@ -152,16 +152,16 @@ int main(int argc, char** argv)
 
 script = "".join(js_function(name) for name in (
     "monthsStoredEuro", "monthsElectraEuro", "monthsExportEuro", "monthsNetworkCostsEuro",
-    "periodCostsOf", "monthsEnergyEuro", "monthsKeyBack", "monthsPrecedingAverage",
-    "monthsAverageNote"))
-script = "const MONTHS_AVERAGE_WINDOW = 12;\n" + script + r"""
+    "periodCostsOf", "monthsEnergyEuro", "monthsKeyBack", "monthsCostsLayout",
+    "costsAverage"))
+script = script + r"""
 const fs = require("fs");
 const records = JSON.parse(fs.readFileSync("graph.json", "utf8")).records;
 console.log(JSON.stringify({
   costs: records.map((r) => Object.assign({key: r.key, unpriced: r.unpriced === true},
                                           periodCostsOf(r), {energy: monthsEnergyEuro(periodCostsOf(r))})),
-  average: monthsPrecedingAverage(records),
-  note: monthsAverageNote(records),
+  average: costsAverage(monthsCostsLayout(records).recent).amount,
+  unpriced: costsAverage(monthsCostsLayout(records).recent).unpriced,
 }));
 """
 
@@ -221,6 +221,6 @@ with tempfile.TemporaryDirectory() as directory:
         # An explicit zero counts and is not marked; a month with use that was
         # never priced is marked and reported.
         assert [row["key"] for row in spa["costs"] if row["unpriced"]] == [2601]
-        assert "1 with unpriced use" in spa["note"], spa["note"]
+        assert spa["unpriced"] == 1, spa["unpriced"]
 
 print("costs agreement: ok")
