@@ -191,6 +191,7 @@ function bindElements()
                "ringEditSaveTop", "ringEditAddTariffs",
                "hoursGraphState", "refreshHoursGraph", "hoursGraphCanvas",
                "hoursGraphCanvasWrap", "hoursGraphTableWrap", "hoursGraphTable",
+               "hoursGraphCostsWrap", "hoursCostsCurrent", "hoursCostsRecent", "hoursCostsPrevious",
                "daysGraphState", "refreshDaysGraph", "daysGraphCanvas",
                "daysGraphCanvasWrap", "daysGraphTableWrap", "daysGraphTable",
                "daysGraphCostsWrap", "daysCostsToday", "daysCostsRecent", "daysCostsPrevious",
@@ -6133,6 +6134,11 @@ function showPeriodGraphView(viewId)
     el.daysGraphCostsWrap.hidden = !costsMode;
   }
 
+  if (viewId === "hoursGraph")
+  {
+    el.hoursGraphCostsWrap.hidden = !costsMode;
+  }
+
   if (graph.records.length === 0)
   {
     setPeriodGraphState(viewId, graph.available
@@ -6148,7 +6154,7 @@ function showPeriodGraphView(viewId)
     // retained period.
     // The Costs tables reach back two blocks before the current period.
     const shown = costsMode
-                ? Math.min(graph.records.length, (viewId === "monthsGraph") ? 25 : 15)
+                ? Math.min(graph.records.length, {hoursGraph: 49, daysGraph: 15, monthsGraph: 25}[viewId])
                 : ((viewId === "monthsGraph")
                    ? periodGraphWindow(viewId, graph.records).length
                    : graph.records.length);
@@ -6157,7 +6163,11 @@ function showPeriodGraphView(viewId)
                                 " records shown, newest first · " + config.api +
                                 (graph.available ? "" : " (the device walk did not finish)"));
 
-    if (costsMode && (viewId === "daysGraph"))
+    if (costsMode && (viewId === "hoursGraph"))
+    {
+      renderHoursCostsTables();
+    }
+    else if (costsMode && (viewId === "daysGraph"))
     {
       renderDaysCostsTables();
     }
@@ -7120,6 +7130,61 @@ function fillCostsTable(table, entries, labelOf)
       {text: graphCellEuro(costs && costs.total), cls: "valueNumeric costsTotal"},
     ]);
   });
+}
+
+// The hours ring key (YYMMDDhh) `hours` clock hours before `key`. Plain
+// calendar arithmetic on the wall clock, so every day has the same 24 rows:
+// the skipped spring hour stays empty and the repeated autumn hour is the one
+// record the ring keeps for it.
+function hoursKeyBack(key, hours)
+{
+  const value = Number(key);
+  const date = new Date(Date.UTC(2000 + Math.floor(value / 1000000),
+                                 (Math.floor(value / 10000) % 100) - 1,
+                                 Math.floor(value / 100) % 100, (value % 100) - hours));
+
+  return ((date.getUTCFullYear() % 100) * 1000000) + ((date.getUTCMonth() + 1) * 10000) +
+         (date.getUTCDate() * 100) + date.getUTCHours();
+}
+
+// The Hours Costs layout: the newest record is the current hour, then the 24
+// hours before it and the 24 before those, picked by key, so row n of both
+// blocks is the same clock hour.
+function hoursCostsLayout(records)
+{
+  if (records.length === 0)
+  {
+    return null;
+  }
+
+  const byKey = new Map(records.map((record) => [Number(record.key), record]));
+  const current = Number(records[records.length - 1].key);
+  const entry = (back) =>
+  {
+    const key = hoursKeyBack(current, back);
+
+    return {key: key, record: byKey.get(key) || null};
+  };
+  const day = (first) => Array.from({length: 24}, (unused, index) => entry(first + index));
+
+  return {current: entry(0), recent: day(1), previous: day(25)};
+}
+
+function renderHoursCostsTables()
+{
+  const layout = hoursCostsLayout(periodGraphs.hoursGraph.records);
+
+  if (layout === null)
+  {
+    return;
+  }
+
+  // "31-12 09:00": the table heading already says these are hours.
+  const labelOf = (entry) => periodGraphTableLabel("hours", entry.key).split(" - ")[0];
+
+  fillCostsTable(el.hoursCostsCurrent, [layout.current], labelOf);
+  fillCostsTable(el.hoursCostsRecent, layout.recent, labelOf);
+  fillCostsTable(el.hoursCostsPrevious, layout.previous, labelOf);
 }
 
 // The Months Costs layout: the newest record is the current month, then the

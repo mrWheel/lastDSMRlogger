@@ -550,6 +550,7 @@
           <span class="graphModeCaption">Presentation:</span>
           <label><input type="radio" name="hoursGraphMode" value="graph" checked> Graph</label>
           <label><input type="radio" name="hoursGraphMode" value="table"> Table</label>
+          <label><input type="radio" name="hoursGraphMode" value="costs"> Costs</label>
         </div>
         <button id="refreshHoursGraph" type="button">Refresh</button>
       </div>
@@ -588,6 +589,35 @@
           </thead>
           <tbody></tbody>
         </table>
+      </div>
+      <!-- Costs of the hours ring: the current hour, then two blocks of 24. -->
+      <div id="hoursGraphCostsWrap" class="costsCompare" hidden>
+        <div class="costsCurrent">
+          <div class="tableWrap">
+            <table id="hoursCostsToday">
+              <caption>Current hour (incomplete)</caption>
+              <thead><tr><th>Hour</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network<br>and other</th><th class="valueNumeric">Grand<br>total</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="costsPeriods">
+          <div class="tableWrap">
+            <table id="hoursCostsRecent">
+              <caption>Last 24 hours</caption>
+              <thead><tr><th>Hour</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network<br>and other</th><th class="valueNumeric">Grand<br>total</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="tableWrap">
+            <table id="hoursCostsPrevious">
+              <caption>24 hours before</caption>
+              <thead><tr><th>Hour</th><th class="valueNumeric">Electricity</th><th class="valueNumeric">Gas</th><th class="valueNumeric">Network<br>and other</th><th class="valueNumeric">Grand<br>total</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <p class="costsFootnote">⚠ Part of this period had no price, so its amounts are incomplete.<br>⚡ Dynamic tariffs were used.</p>
       </div>
     </section>
 
