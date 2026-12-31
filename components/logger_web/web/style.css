@@ -2344,19 +2344,19 @@ button:disabled
 
 /* Days view, Costs: the current day on its own, then the two weeks side by
    side; they stack when the screen is too narrow. */
-#daysGraphCostsWrap .tableWrap
-{
-  flex: 0 1 auto;
-  max-width: 100%;
-}
-
 .daysCostsToday,
 .daysCostsWeeks
 {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 1rem 2rem;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  align-items: start;
+  gap: 1rem 1.25rem;
+}
+
+#daysGraphCostsWrap table
+{
+  width: 100%;
+  font-size: 0.9em;
 }
 
 .daysCostsToday
@@ -2375,12 +2375,13 @@ button:disabled
 #daysGraphCostsWrap th,
 #daysGraphCostsWrap td
 {
-  padding-left: 0.4rem;
-  padding-right: 0.4rem;
+  padding-left: 0.2rem;
+  padding-right: 0.2rem;
 }
 
 #daysGraphCostsWrap td
 {
+  height: 2.4em;
   white-space: nowrap;
 }
 
