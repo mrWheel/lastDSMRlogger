@@ -7099,7 +7099,8 @@ function renderDaysCostsTables()
     tbody.textContent = "";
     entries.forEach((entry) =>
     {
-      const label = periodGraphTableLabel("days", entry.key);
+      const label = periodGraphTableLabel("days", entry.key)
+                      .replace(/^(\w{3})\w* (\d\d-\d\d)-\d{4}$/, "$1 $2");
       const costs = (entry.record === null) ? null : periodCostsOf(entry.record);
 
       appendGraphTableRow(tbody, [

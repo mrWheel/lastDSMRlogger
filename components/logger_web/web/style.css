@@ -2375,6 +2375,12 @@ button:disabled
 #daysGraphCostsWrap th,
 #daysGraphCostsWrap td
 {
+  padding-left: 0.4rem;
+  padding-right: 0.4rem;
+}
+
+#daysGraphCostsWrap td
+{
   white-space: nowrap;
 }
 
