@@ -45,6 +45,7 @@
 //-- ==========================================================================
 
 #include "logger_telnet.h"
+#include "telnet_guard.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -678,6 +679,8 @@ static void printHelp(int fd)
       "                     LittleFS volume: list files with sizes, capacity\r\n"
       "                     and free space; delete and rename ask the file\r\n"
       "                     names (and an Are you sure (N/y) confirmation);\r\n"
+      "                     deleting a state file of the logger explains\r\n"
+      "                     what is lost and takes only yes, not y;\r\n"
       "                     deleting a live ring file (the logger holds it\r\n"
       "                     open) asks one more question and then removes\r\n"
       "                     it and freezes the ring for a minute, so a\r\n"
@@ -2244,7 +2247,19 @@ static bool answerFsDeleteName(int fd, const char* name)
   fsConfirmIsRename = false;
   fsAwaitingConfirm = true;
   loggerControlConsoleSetPrompt(NULL);
-  telnetPrintf(fd, "\r\ndelete '%s' from the volume.\r\nAre you sure (N/y)? ", fsPendingName);
+  const char* warning = telnetGuardWarning(fsPendingName);
+
+  if (warning != NULL)
+  {
+    telnetPrintf(fd, "\r\n'%s' is a state file of the logger.\r\n", fsPendingName);
+    telnetSendText(fd, warning);
+    telnetPrintf(fd, "\r\nAre you sure? Type yes to delete it: ");
+  }
+  else
+  {
+    telnetPrintf(fd, "\r\ndelete '%s' from the volume.\r\nAre you sure (N/y)? ", fsPendingName);
+  }
+
   return true;
 }
 
@@ -3220,7 +3235,11 @@ static bool handleLine(int fd, char* line)
   {
     fsAwaitingConfirm = false;
 
-    if ((strcasecmp(line, "y") == 0) || (strcasecmp(line, "yes") == 0))
+    bool confirmed = fsConfirmIsRename
+                         ? ((strcasecmp(line, "y") == 0) || (strcasecmp(line, "yes") == 0))
+                         : telnetGuardConfirmed(fsPendingName, line);
+
+    if (confirmed)
     {
       char path[TELNET_PATH_BYTES];
       snprintf(path, sizeof path, "%s/%s", loggerStoreMountPoint(), fsPendingName);
@@ -3269,6 +3288,10 @@ static bool handleLine(int fd, char* line)
           telnetPrintf(fd, "rename of '%s' failed (errno %d)\r\n", fsPendingName, errno);
         }
       }
+    }
+    else if (!fsConfirmIsRename && (telnetGuardWarning(fsPendingName) != NULL))
+    {
+      telnetPrintf(fd, "cancelled - nothing deleted, only yes confirms this file\r\n");
     }
     else
     {
