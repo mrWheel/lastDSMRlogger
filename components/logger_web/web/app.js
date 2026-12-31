@@ -6146,9 +6146,12 @@ function showPeriodGraphView(viewId)
   {
     //-- The months tables show the drawn twelve, the other views every
     // retained period.
-    const shown = (viewId === "monthsGraph")
-                ? periodGraphWindow(viewId, graph.records).length
-                : graph.records.length;
+    // The Costs tables reach back two blocks before the current period.
+    const shown = costsMode
+                ? Math.min(graph.records.length, (viewId === "monthsGraph") ? 25 : 15)
+                : ((viewId === "monthsGraph")
+                   ? periodGraphWindow(viewId, graph.records).length
+                   : graph.records.length);
 
     setPeriodGraphState(viewId, shown + " " + config.unitWord +
                                 " records shown, newest first · " + config.api +
