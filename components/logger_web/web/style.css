@@ -2381,11 +2381,18 @@ button:disabled
 
 #daysGraphCostsWrap td
 {
-  height: 2.4em;
+  height: 3em;
+  line-height: 1.2;
   white-space: nowrap;
 }
 
 #daysGraphCostsWrap .daysCostsTotal
 {
   font-weight: bold;
+}
+
+/* The current day keeps the width of one week, at the top left. */
+.daysCostsToday
+{
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
 }
