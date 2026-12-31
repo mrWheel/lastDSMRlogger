@@ -2361,3 +2361,20 @@ button:disabled
   font-weight: 600;
   border-top: 1px solid var(--hairline);
 }
+
+/* A vertical line between the two comparison blocks, only while they stand
+   side by side (two columns of 22rem and their gap). */
+.costsCompare
+{
+  container-type: inline-size;
+}
+
+@container (min-width: 45.25rem)
+{
+  .costsPeriods .tableWrap + .tableWrap
+  {
+    border-left: 2px solid currentColor;
+    border-radius: 0;
+    padding-left: 1.25rem;
+  }
+}
