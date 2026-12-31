@@ -2,7 +2,7 @@
 <!--
 fileVersion: [150] - 28-12-2026 - 11:37
 
-Buildnumber: 136
+Buildnumber: 137
 ring_file_store 0.1.4 (registry dependency and cache fix)
 1497b15 (Bump parserDSMR to 0.10.0: undeclared M-Bus channels decode)
 Last update-date: 2026-12-30
@@ -724,7 +724,7 @@ restart, with the popup saying so.
   over plain HTTP when the view opens and on **Refresh** (like the API
   view the tariff table needs no WebSocket command; the graph's fixed
   reference lines come from the `config` frame, derived from the contract), so it always shows
-  what the tariff store holds right now.
+  what the tariff store holds right now. Both Costs views end with a footnote explaining the ⚠ and ⚡ marks.
 
 On-device TFT debug lines show the parserDSMR version, the active browser
 screen, the P1 input note, and the Wi-Fi portal/connected state with the
