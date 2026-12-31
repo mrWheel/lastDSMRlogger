@@ -75,3 +75,10 @@ for (const [now, missing] of [[27032905, 27032802], [27110105, null], [27010105,
 """
 subprocess.run(["node", "-e", script], check=True)
 print("days costs tests passed")
+
+# every Costs element app.js asks for exists in the page
+page = (Path(__file__).resolve().parents[2] / "components/logger_web/web/index.html").read_text()
+wanted = set(re.findall(r'"((?:hours|days|months)(?:Graph)?Costs\w+)"', app))
+missing = [ident for ident in wanted if 'id="%s"' % ident not in page]
+assert len(wanted) >= 12 and not missing, (wanted, missing)
+print("costs elements exist")
