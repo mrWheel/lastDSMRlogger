@@ -1489,9 +1489,7 @@ button:disabled
 #daysGraphTable th,
 #daysGraphTable td,
 #monthsGraphTable th,
-#monthsGraphTable td,
-#monthsGraphCostsTable th,
-#monthsGraphCostsTable td
+#monthsGraphTable td
 {
   white-space: nowrap;
 }
@@ -1550,25 +1548,10 @@ button:disabled
   border-left: 1px solid var(--hairline);
 }
 
-/* The Costs table's dividers: one behind the Month column (in the
-   Average monthly amount row its merged first label opens that split
-   too) and one separating the drawn month's Total from the year-ago
-   half (the header and data rows count their eleven cells; the footer
-   row counts five, its second label opening that half). */
-#monthsGraphCostsTable thead th:nth-child(2),
-#monthsGraphCostsTable tbody td:nth-child(2),
-#monthsGraphCostsTable thead th:nth-child(7),
-#monthsGraphCostsTable tbody td:nth-child(7),
-#monthsGraphCostsTable tr.tableFooterRow td:nth-child(4)
-{
-  border-left: 1px solid var(--hairline);
-}
-
 /* The Total, Balance and Average monthly amount rows closing the months
    tables: bold over a hairline, like the summary rows of the old
    DSMRlogger32 history pages. */
-#monthsGraphTable tr.tableFooterRow td,
-#monthsGraphCostsTable tr.tableFooterRow td
+#monthsGraphTable tr.tableFooterRow td
 {
   font-weight: 600;
   border-top: 1px solid var(--hairline);
@@ -1582,30 +1565,8 @@ button:disabled
    the table, and what a very narrow screen still cannot show clips
    inside its own cell. */
 #monthsGraphTable,
-#monthsGraphCostsTable
-{
-  table-layout: fixed;
-}
-
-/* The Average monthly amount labels of the Costs footer span the four
-   columns of their half: keep the words on one line (the amount itself
-   keeps its own single Total column). */
-#monthsGraphCostsTable tr.tableFooterRow td[colspan]
-{
-  white-space: nowrap;
-}
-
-/* The Costs Total columns ride bold beside their euro sign, like the
-   Totaal column of the old DSMRlogger32 costs page. */
-#monthsGraphCostsTable td.graphMoneyTotal
-{
-  font-weight: 700;
-}
-
 #monthsGraphTable th,
-#monthsGraphTable td,
-#monthsGraphCostsTable th,
-#monthsGraphCostsTable td
+#monthsGraphTable td
 {
   padding: 6px 3px;
   font-size: clamp(0.62rem, 1.1vw, 0.78rem);
@@ -1613,9 +1574,7 @@ button:disabled
 }
 
 #monthsGraphTable thead th,
-#monthsGraphCostsTable thead th,
-#monthsGraphTable tr.tableFooterRow td,
-#monthsGraphCostsTable tr.tableFooterRow td
+#monthsGraphTable tr.tableFooterRow td
 {
   white-space: normal;
 }
@@ -2340,4 +2299,88 @@ button:disabled
 {
   opacity: 0.5;
   cursor: default;
+}
+
+/* Days and Months views, Costs: the current period on its own, then the two
+   comparison blocks side by side; they stack when the screen is too narrow. */
+.costsCurrent,
+.costsPeriods
+{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  align-items: start;
+  gap: 1rem 1.25rem;
+}
+
+.costsCompare table
+{
+  width: 100%;
+  font-size: 0.9em;
+}
+
+.costsCurrent
+{
+  margin-bottom: 1.5rem;
+  padding-bottom: 1rem;
+  border-bottom: 2px solid currentColor;
+}
+
+.costsCompare caption
+{
+  text-align: left;
+  font-weight: bold;
+}
+
+.costsCompare th,
+.costsCompare td
+{
+  padding-left: 0.2rem;
+  padding-right: 0.2rem;
+}
+
+.costsCompare td
+{
+  height: 3em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.costsCompare .costsTotal
+{
+  font-weight: bold;
+}
+
+/* The current period keeps the width of one block, at the top left. */
+.costsCurrent
+{
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+}
+
+.costsCompare tfoot td
+{
+  font-weight: 600;
+  border-top: 1px solid var(--hairline);
+}
+
+/* A vertical line between the two comparison blocks, only while they stand
+   side by side (two columns of 22rem and their gap). */
+.costsCompare
+{
+  container-type: inline-size;
+}
+
+@container (min-width: 45.25rem)
+{
+  .costsPeriods .tableWrap + .tableWrap
+  {
+    border-left: 2px solid currentColor;
+    border-radius: 0;
+    padding-left: 1.25rem;
+  }
+}
+
+.costsFootnote
+{
+  margin-top: 1rem;
+  font-size: 0.85em;
 }
